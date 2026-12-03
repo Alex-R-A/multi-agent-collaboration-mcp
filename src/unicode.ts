@@ -24,9 +24,6 @@ export function assertWellFormedUtf16(value: string, field: string): void {
  * the defense-in-depth walk for everyone else.
  */
 export function assertWellFormedJsonValue(value: unknown, field: string): void {
-  if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new Error(`${field} number must be finite`);
-  }
   if (typeof value === "string") {
     assertWellFormedUtf16(value, `${field} string`);
     return;
@@ -45,8 +42,8 @@ export function assertWellFormedJsonValue(value: unknown, field: string): void {
 
 /**
  * Serialize structured content while rejecting nonfinite numbers and lone
- * surrogates in every JSON string value and object key. A plain JSON.stringify would escape a lone
- * surrogate to ASCII (for example, "\\ud800"), hiding it from the storage
+ * surrogates in every JSON string value and object key. A plain JSON.stringify
+ * would escape a lone surrogate to ASCII (for example, "\\ud800"), hiding it from the storage
  * guard; JSON.parse would then recreate the malformed value for readers.
  *
  * The replacer validates values during JSON.stringify's own traversal, before
