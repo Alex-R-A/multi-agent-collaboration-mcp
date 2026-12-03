@@ -69,7 +69,8 @@ function freshStore(prefix = "aichat-persona-") {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   const path = join(dir, "chat.db");
-  return { store: new ChatStore(path), path };
+  const store = new ChatStore(path);
+  return { store, path: store.path };
 }
 
 const TUPLE_A = {
@@ -2336,7 +2337,12 @@ try {
     const peer = startMcp(path);
     await peer.init();
     await peer.call("identify_persona", TUPLE_B);
-    await peer.call("join_room", { room: "workflow-room" });
+    const peerJoin = await peer.call("join_room", { room: "workflow-room" });
+    check(
+      "the peer joined the workflow room before posting",
+      peerJoin.isError !== true,
+      peerJoin,
+    );
     const posted = await peer.call("post_message", { content: "wake up" });
     check(
       "the peer post landed, so the watcher has something to find",

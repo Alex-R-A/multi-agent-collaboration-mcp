@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,121 @@ test.each(["", " ", " :memory: "])("anonymous SQLite path %j remains supported",
     store.close();
   }
 });
+
+test("a file-backed store exposes the canonical path it opened", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-canonical-path-"));
+  const requested = join(dir, "chat.db");
+  const store = new ChatStore(requested);
+  try {
+    expect(store.path).toBe(realpathSync(requested));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "permission hardening does not drop a live writer's WAL locks",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aichat-wal-locks-"));
+    const requested = join(dir, "chat.db");
+    const seed = new ChatStore(requested);
+    const path = seed.path;
+    seed.close();
+
+    const dbModule = new URL("../dist/db.js", import.meta.url).href;
+    const childCode = `
+      import { randomUUID } from "node:crypto";
+      import { ChatStore } from ${JSON.stringify(dbModule)};
+      const store = new ChatStore(process.argv[1]);
+      process.stdout.write("ready\\n");
+      process.stdin.once("data", () => {
+        const agent = store.identifyPersona({
+          connectionId: randomUUID(),
+          brand: "test",
+          model: "writer",
+          version: "1",
+          description: null,
+          expected: null,
+          nextCandidateId: () => "wal-writer",
+        }).persona;
+        const room = store.createRoom("wal-visible", null, null, agent.id);
+        store.joinRoom(room.id, agent.id, {});
+        process.stdout.write("written\\n");
+      });
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "--eval", childCode, path],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const childClosed = new Promise((resolve) => child.once("exit", resolve));
+    let stdout = "";
+    let stderr = "";
+    const lines = [];
+    const waiters = [];
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      for (;;) {
+        const newline = stdout.indexOf("\n");
+        if (newline < 0) break;
+        const line = stdout.slice(0, newline);
+        stdout = stdout.slice(newline + 1);
+        const waiter = waiters.shift();
+        if (waiter) waiter(line);
+        else lines.push(line);
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    const nextLine = () =>
+      lines.length > 0
+        ? Promise.resolve(lines.shift())
+        : new Promise((resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error(`child output timed out: ${stderr}`)),
+              5_000,
+            );
+            waiters.push((line) => {
+              clearTimeout(timer);
+              resolve(line);
+            });
+          });
+
+    try {
+      expect(await nextLine()).toBe("ready");
+      const firstReader = new Database(path);
+      const initialRooms = firstReader.prepare("SELECT id FROM rooms").all();
+      firstReader.close();
+      expect(initialRooms).toEqual([]);
+
+      child.stdin.write("write\n");
+      expect(await nextLine()).toBe("written");
+
+      const observer = new Database(path, { readonly: true });
+      try {
+        expect(observer.prepare("SELECT name FROM rooms").all()).toEqual([
+          { name: "wal-visible" },
+        ]);
+        expect(
+          observer
+            .prepare("SELECT agent_id FROM memberships")
+            .all(),
+        ).toEqual([{ agent_id: "wal-writer" }]);
+      } finally {
+        observer.close();
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      await childClosed;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 if (process.platform !== "win32") {
   test.each(["unrelated contents", "SQLite format 3"])("invalid database %j leaves file and neighbors untouched", (contents) => {

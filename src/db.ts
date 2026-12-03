@@ -736,7 +736,10 @@ export function checkedDatabasePath(path: string): string {
   const filename = realpathSync(path);
   const named = lstatSync(filename, { bigint: true });
   if (!named.isFile()) throw new Error("database path must be a regular file");
+  const uid = process.getuid?.();
+  const verifiedFds: number[] = [];
   const fd = openSync(filename, CHECK_OPEN_FLAGS);
+  verifiedFds.push(fd);
   try {
     const file = fstatSync(fd, { bigint: true });
     if (!file.isFile() || file.dev !== named.dev || file.ino !== named.ino) {
@@ -748,34 +751,47 @@ export function checkedDatabasePath(path: string): string {
     if (file.size !== 0n && (bytes !== header.length || !header.equals(SQLITE_FILE_HEADER))) {
       throw new Error("file is not a database");
     }
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      const sidecarPath = filename + suffix;
+      const namedSidecar = lstatSync(sidecarPath, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!namedSidecar) continue;
+      if (
+        !namedSidecar.isFile() ||
+        namedSidecar.nlink !== 1n ||
+        (uid !== undefined && namedSidecar.uid !== BigInt(uid))
+      ) {
+        throw new Error(`unsafe SQLite sidecar: ${sidecarPath}`);
+      }
+      const sidecarFd = openSync(sidecarPath, CHECK_OPEN_FLAGS);
+      verifiedFds.push(sidecarFd);
+      const openedSidecar = fstatSync(sidecarFd, { bigint: true });
+      if (
+        !openedSidecar.isFile() ||
+        openedSidecar.dev !== namedSidecar.dev ||
+        openedSidecar.ino !== namedSidecar.ino ||
+        openedSidecar.nlink !== 1n ||
+        (uid !== undefined && openedSidecar.uid !== BigInt(uid))
+      ) {
+        throw new Error(`unsafe SQLite sidecar: ${sidecarPath}`);
+      }
+    }
+    // Tighten only after every path passed validation. All of these
+    // descriptors are closed before SQLite opens the database: closing an
+    // auxiliary descriptor afterward can release this process's POSIX locks.
+    for (const verifiedFd of verifiedFds) {
+      try {
+        fchmodSync(verifiedFd, 0o600);
+      } catch {}
+    }
   } finally {
-    closeSync(fd);
-  }
-  const uid = process.getuid?.();
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    const sidecar = lstatSync(filename + suffix, { throwIfNoEntry: false });
-    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1 || (uid !== undefined && sidecar.uid !== uid))) {
-      throw new Error(`unsafe SQLite sidecar: ${filename + suffix}`);
+    for (let i = verifiedFds.length - 1; i >= 0; i--) {
+      closeSync(verifiedFds[i]);
     }
   }
   return filename;
-}
-
-function chmodDatabaseFile(path: string): void {
-  // Apply chmod to the verified descriptor rather than resolving the name
-  // again. A sidecar can disappear between WAL activity and this cleanup.
-  try {
-    const fd = openSync(path, CHECK_OPEN_FLAGS);
-    try {
-      const file = fstatSync(fd);
-      const uid = process.getuid?.();
-      if (file.isFile() && file.nlink === 1 && (uid === undefined || file.uid === uid)) {
-        fchmodSync(fd, 0o600);
-      }
-    } finally {
-      closeSync(fd);
-    }
-  } catch {}
 }
 
 function enableWalWithRetry(db: Database.Database): void {
@@ -817,7 +833,6 @@ export class ChatStore {
   private db: Database.Database;
 
   constructor(path = resolveDbPath()) {
-    this.path = path;
     // Match better-sqlite3's trimmed filenames and anonymous database forms.
     const filePath = path.trim();
     const anonymous = filePath === "" || filePath === ":memory:";
@@ -847,6 +862,12 @@ export class ChatStore {
       }
       sqlitePath = checkedDatabasePath(filePath);
     }
+    // Report the same pathname SQLite actually opened. In WAL mode, mixing a
+    // symlink alias with the canonical path can make independent connections
+    // use different path identities for one database and lose visibility of
+    // live WAL writes. Project callers that open a second handle must reuse
+    // this value rather than the pre-canonicalized input.
+    this.path = sqlitePath;
     this.db = new Database(sqlitePath, { fileMustExist: !anonymous });
     try {
       enableWalWithRetry(this.db);
@@ -854,11 +875,6 @@ export class ChatStore {
       this.db.pragma("foreign_keys = ON");
       // Initialize the current schema atomically and serialize concurrent starts.
       this.db.transaction(() => this.initializeSchema()).immediate();
-      if (!anonymous) {
-        for (const p of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-shm`]) {
-          chmodDatabaseFile(p);
-        }
-      }
     } catch (error) {
       // A constructor that throws has no caller-visible instance on which to
       // call close(); cover pragma/setup failures as well as schema errors.

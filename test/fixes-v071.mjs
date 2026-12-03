@@ -18,7 +18,7 @@
 //  13 lone surrogates are rejected at write
 import { ChatStore } from "../dist/db.js";
 import Database from "better-sqlite3";
-import { mkdtempSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -266,6 +266,8 @@ if (process.platform !== "win32") {
 
   const faultDb = join(base, "fault.db");
   new Database(faultDb).close();
+  writeFileSync(faultDb + "-wal", "");
+  writeFileSync(faultDb + "-shm", "");
   const faultProbe = spawnSync(
     process.execPath,
     [
@@ -275,21 +277,20 @@ if (process.platform !== "win32") {
         import fs from "node:fs";
         import { syncBuiltinESMExports } from "node:module";
         const dbPath = process.env.TEST_DB_PATH;
-        const realChmod = fs.chmodSync;
-        const realExists = fs.existsSync;
+        const realFchmod = fs.fchmodSync;
         const calls = [];
+        const targets = [dbPath, dbPath + "-wal", dbPath + "-shm"];
         let failedDb = false;
-        fs.existsSync = (candidate) =>
-          String(candidate).startsWith(dbPath) ? true : realExists(candidate);
-        fs.chmodSync = (candidate, mode) => {
-          const value = String(candidate);
+        fs.fchmodSync = (fd, mode) => {
+          const value = targets[calls.length];
+          if (value === undefined) return realFchmod(fd, mode);
           calls.push(value);
           if (value === dbPath && !failedDb) {
             failedDb = true;
             throw new Error("forced chmod failure");
           }
           if (value === dbPath + "-wal" || value === dbPath + "-shm") return;
-          realChmod(candidate, mode);
+          realFchmod(fd, mode);
         };
         syncBuiltinESMExports();
         const { ChatStore } = await import(process.env.TEST_DB_MODULE);
