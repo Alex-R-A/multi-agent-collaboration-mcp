@@ -11,7 +11,8 @@ import { mkAgent, mkRoom } from "./persona-helpers.mjs";
 
 import { expect, test } from "vitest";
 
-test("mcp-lifecycle-v0121.mjs", async () => {
+const stopModes = ["EOF", ...(process.platform === "win32" ? [] : ["SIGINT", "SIGTERM", "SIGHUP"])];
+test.each(stopModes)("MCP lifecycle preserves data through %s", async (mode) => {
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failures = 0;
@@ -215,6 +216,18 @@ try {
     },
   );
 
+  client.sendBatch([client.tool(101, "post_message", { content: "oversized recipients", to: Array(101).fill(null) })]);
+  client.child.stdin.write('{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"post_message","arguments":{"content":{"measurement":1e400}}}}\n');
+  client.sendBatch([client.tool(103, "post_message", { content: { measurement: 12.5, absent: null } })]);
+  const [oversized, overflowed, valid] = await Promise.all([101, 102, 103].map((id) => client.waitFor(id)));
+  expect(oversized.result?.isError).toBe(true);
+  expect(oversized.result?.content?.[0]?.text).toContain("at most 100 ids");
+  expect(overflowed.result?.isError).toBe(true);
+  expect(overflowed.result?.content?.[0]?.text).toContain("number must be finite");
+  const stored = store.readHistory(roomA, 10).messages;
+  expect(stored).toHaveLength(1);
+  expect(stored[0]).toMatchObject({ seq: client.data(valid).seq, content: { measurement: 12.5, absent: null } });
+
   // FIFO covers only the synchronous state-capture prefix: a long wait must
   // not serialize the later join, and it must remain bound to room A.
   const joinStarted = Date.now();
@@ -253,8 +266,11 @@ try {
   }
   const markerBefore = store.getMembership(roomB, orderedId).last_read_seq;
   store.claimResource(roomB, "eof-claim", orderedId, 600, "shutdown cleanup");
-  client.child.stdin.end();
-  const exitCode = await client.waitForExit(5_000);
+  const exited = client.waitForExit(5_000);
+  if (mode === "EOF") client.child.stdin.end();
+  else client.child.kill(mode);
+  const exitCode = await exited;
+  const expectedExitCode = { EOF: 0, SIGHUP: 129, SIGINT: 130, SIGTERM: 143 }[mode];
   const raw = new Database(DB, { readonly: true });
   const leasesAfter = raw.prepare("SELECT COUNT(*) AS c FROM wait_leases").get().c;
   const retiredAfter = raw
@@ -277,15 +293,15 @@ try {
     null,
     null,
   );
-  check("EOF test established an active wait lease", leases > 0, leases);
+  check(`${mode} test established an active wait lease`, leases > 0, leases);
   check(
-    "EOF aborts waits, removes leases, and preserves the unread peer post",
-    exitCode === 0 && leasesAfter === 0 && markerAfter === markerBefore &&
+    `${mode} aborts waits, removes leases, and preserves the unread peer post`,
+    exitCode === expectedExitCode && leasesAfter === 0 && markerAfter === markerBefore &&
       markerAfter < peerPost.seq,
     { exitCode, leasesAfter, markerBefore, markerAfter, peerSeq: peerPost.seq },
   );
   check(
-    "EOF retires the exact identity, leaves its membership, and clears claims",
+    `${mode} retires the exact identity, leaves its membership, and clears claims`,
     retiredAfter?.connection_id === null &&
       retiredAfter?.retired_at !== null &&
       retiredAfter?.left_at !== null &&

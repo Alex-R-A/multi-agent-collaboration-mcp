@@ -23,7 +23,9 @@ import {
   MAX_AGENT_ID_CHARS,
   MAX_CLIENT_MESSAGE_ID_CHARS,
   MAX_CROSSED_PREVIEW_CHARS,
+  MAX_LIST_ROOMS,
   MAX_MESSAGE_BODY_BYTES,
+  MAX_RECIPIENT_IDS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
 import type { ExpectedBinding } from "./db.js";
@@ -779,6 +781,14 @@ server.server.setRequestHandler = ((
     toolStartTickets.set(extra.signal, ticket);
     const pending = (async () => {
       try {
+        // Zod's array length bound still validates each element. Reject
+        // oversized recipient lists before it allocates per-element issues.
+        if (request.params.name === "post_message") {
+          const to = request.params.arguments?.to;
+          if (Array.isArray(to) && to.length > MAX_RECIPIENT_IDS) {
+            return fail(`message recipients must contain at most ${MAX_RECIPIENT_IDS} ids`);
+          }
+        }
         return await sdkHandler(request, extra);
       } finally {
         ticket.release();
@@ -1012,7 +1022,7 @@ server.registerTool(
           .number()
           .int()
           .positive()
-          .max(1000)
+          .max(MAX_LIST_ROOMS)
           .optional()
           .describe("Max rooms to return (default 200)"),
         after_id: z
@@ -1602,7 +1612,7 @@ server.registerTool(
               message: "control characters are not allowed in agent ids",
             }),
         )
-        .max(100)
+        .max(MAX_RECIPIENT_IDS)
         .optional()
         .describe("agent_ids this message is directed at (mentions); max 100"),
       reply_to_seq: z
@@ -2923,6 +2933,7 @@ server.registerTool(
         .number()
         .int()
         .positive()
+        .max(Number.MAX_SAFE_INTEGER)
         .describe("How many of the newest messages to keep"),
       force: z
         .boolean()
@@ -3161,13 +3172,14 @@ async function main(): Promise<void> {
   diag("ready", {});
 }
 
-// SIGINT/SIGTERM go through the SAME bounded shutdown path as stdin EOF, so a
+// Termination signals go through the same shutdown path as stdin EOF, so a
 // terminated process retires its identity instead of leaving a bound row with
 // present memberships behind. Without these, every Ctrl-C and every supervisor
 // stop produced the ghost that only a hard kill is supposed to produce.
 // SIGKILL remains uncatchable and stays the accepted crash case.
 process.once("SIGINT", () => void shutdown(130));
 process.once("SIGTERM", () => void shutdown(143));
+if (process.platform !== "win32") process.on("SIGHUP", () => void shutdown(129));
 
 main().catch((e) => {
   void shutdown(1, `fatal: ${asMessage(e)}`);

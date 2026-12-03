@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { mkHuman } from "./persona-helpers.mjs";
-import { ChatStore, DEFAULT_MAX_BYTES } from "../src/db.ts";
+import { ChatStore, DEFAULT_MAX_BYTES, MAX_LIST_ROOMS, MAX_RECIPIENT_IDS } from "../src/db.ts";
 
 function withStore(fn) {
   const store = new ChatStore(":memory:");
@@ -25,6 +25,77 @@ function identifyPersona(store, seed, connectionId = randomUUID()) {
 }
 
 describe("ChatStore edge behavior", () => {
+  it("rejects invalid prune counts without deleting messages", () => {
+    withStore((store) => {
+      const id = identifyPersona(store, "prune-count").persona.id;
+      const room = store.createRoom("prune-count", null, null, id);
+      store.joinRoom(room.id, id);
+      for (const body of ["one", "two", "three"]) {
+        store.postMessage(room.id, id, body, "text", null, null, null);
+      }
+      for (const limit of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(() => store.pruneMessages(room.id, id, limit, true)).toThrow(/keep_last/);
+        expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq).sort()).toEqual([1, 2, 3]);
+      }
+      expect(store.pruneMessages(room.id, id, 1, true)).toEqual({ deleted: 2, kept: 1 });
+      expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([3]);
+    });
+  });
+
+  it("enforces direct recipient and room page limits before fetching or inserting rows", () => {
+    withStore((store) => {
+      const id = identifyPersona(store, "store-caps").persona.id;
+      const room = store.createRoom("store-caps", null, null, id);
+      store.joinRoom(room.id, id);
+      expect(() => store.listRooms(MAX_LIST_ROOMS + 1)).toThrow(/list_rooms limit/);
+      expect(store.listRooms(MAX_LIST_ROOMS).rooms).toHaveLength(1);
+      const recipients = Array.from({ length: MAX_RECIPIENT_IDS }, (_, i) => `person-${i}`);
+      expect(() => store.postMessage(
+        room.id, id, "oversized", "text", [...recipients, "overflow"], null, null,
+      )).toThrow(/at most 100 ids/);
+      expect(store.readHistory(room.id, 10).messages).toEqual([]);
+      const posted = store.postMessage(room.id, id, "at limit", "text", recipients, null, null);
+      expect(store.getMessage(room.id, posted.seq)?.to).toEqual(recipients);
+    });
+  });
+
+  it("uses the retained reply author after the parent body is pruned", () => {
+    withStore((store) => {
+      const author = identifyPersona(store, "parent").persona.id;
+      const responder = identifyPersona(store, "responder").persona.id;
+      const room = store.createRoom("retain-reply-author", null, null, author);
+      store.joinRoom(room.id, author);
+      store.joinRoom(room.id, responder);
+      const parent = store.postMessage(room.id, author, "parent body", "text", null, null, null);
+      const reply = store.postMessage(room.id, responder, "reply body", "text", null, parent.seq, null);
+      expect(store.getMessage(room.id, parent.seq)?.reply_to).toBeNull();
+      expect(store.getMessage(room.id, reply.seq)?.reply_to).toMatchObject({ from: author, preview: "parent body" });
+      store.pruneMessages(room.id, author, 1, true);
+      expect(store.getMessage(room.id, parent.seq)).toBeUndefined();
+      expect(store.getMessage(room.id, reply.seq)?.reply_to).toMatchObject({ from: author, seq: parent.seq });
+    });
+  });
+
+  it("ignores future last_seen for activity while honoring a live wait lease", () => {
+    withStore((store) => {
+      const id = identifyPersona(store, "future-seen").persona.id;
+      const room = store.createRoom("future-seen", null, null, id);
+      store.joinRoom(room.id, id);
+      const setSeen = store.db.prepare("UPDATE memberships SET last_seen = datetime('now', ?) WHERE room_id = ? AND agent_id = ?");
+      const roster = () => store.listAgents(room.id, 5).agents[0];
+      const status = () => store.recipientStatus(room.id, [id], 5)[0];
+      for (const [offset, active] of [["-1 day", false], ["+1 day", false], ["-1 minute", true]]) {
+        setSeen.run(offset, room.id, id);
+        expect(roster()).toMatchObject({ active, watching: false });
+        expect(status()?.status).toBe(active ? "active" : "idle");
+      }
+      setSeen.run("+1 day", room.id, id);
+      store.beginWaitLease(room.id, id, 60);
+      expect(roster()).toMatchObject({ active: true, watching: true });
+      expect(status()).toMatchObject({ status: "active", watching: true });
+    });
+  });
+
   it("does not retire human identities through retireConnection", () => {
     withStore((store) => {
       const bootstrap = identifyPersona(store, "bootstrap");

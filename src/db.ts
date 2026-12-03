@@ -36,7 +36,8 @@ const MAX_BULK_RESULT_CHARS = 400_000;
 const MIN_NONADVANCING_RESULT_CHARS = 1_000;
 const MAX_BULK_READ_ROWS = 500;
 const MAX_GET_MESSAGE_CHARS = 400_000;
-const MAX_RECIPIENT_IDS = 100;
+export const MAX_RECIPIENT_IDS = 100;
+export const MAX_LIST_ROOMS = 1_000;
 /** Caller-supplied post idempotency keys are opaque, room/author scoped, and
  * intentionally small enough to keep the sparse unique index cheap. */
 export const MAX_CLIENT_MESSAGE_ID_CHARS = 200;
@@ -682,7 +683,7 @@ function messageCols(bodyCap: number): string {
           (SELECT MAX(s.seq)
              FROM messages s INDEXED BY idx_messages_supersedes
             WHERE s.room_id = g.room_id AND s.supersedes_seq = g.seq) AS superseded_by,
-          p.agent_id AS reply_from, substr(p.body, 1, 101) AS reply_preview`;
+          g.reply_to_agent AS reply_from, substr(p.body, 1, 101) AS reply_preview`;
 }
 
 // No join to agents: a message envelope carries the author id and nothing else
@@ -1337,7 +1338,7 @@ export class ChatStore {
     afterId = 0,
   ): { rooms: RoomSummary[]; total: number; next_id?: number; size_trimmed?: boolean } {
     const PREVIEW = 300;
-    const lim = Math.max(1, Math.floor(limit));
+    const lim = requireIntegerInRange(limit, "list_rooms limit", 1, MAX_LIST_ROOMS);
     const cursor = requireIntegerInRange(
       afterId,
       "list_rooms after_id",
@@ -2264,7 +2265,7 @@ export class ChatStore {
           !retired &&
           left_at === null &&
           (isWatching ||
-            (r.idle_seconds !== null && r.idle_seconds <= threshold)),
+            (r.idle_seconds !== null && r.idle_seconds >= 0 && r.idle_seconds <= threshold)),
         watching: isWatching,
         retired,
       };
@@ -2435,6 +2436,9 @@ export class ChatStore {
       if (parsed !== undefined) assertWellFormedJsonValue(parsed, "message body");
     }
     if (mentions) {
+      if (mentions.length > MAX_RECIPIENT_IDS) {
+        throw new Error(`message recipients must contain at most ${MAX_RECIPIENT_IDS} ids`);
+      }
       for (const m of mentions) {
         assertStorable(m, "mention id");
         assertMaxLen(m, "mention id", 200);
@@ -3137,7 +3141,7 @@ export class ChatStore {
       const active =
         present &&
         (isWatching ||
-          (r.idle_seconds !== null && r.idle_seconds <= threshold));
+          (r.idle_seconds !== null && r.idle_seconds >= 0 && r.idle_seconds <= threshold));
       return {
         id,
         status: present ? (active ? "active" : "idle") : "left",
@@ -4120,10 +4124,7 @@ export class ChatStore {
     would_delete_unread?: number;
     min_read_seq?: number;
   } {
-    // Keep at least the newest message: keepLast=0 would hit OFFSET -1
-    // (clamped to 0 by SQLite, silently keeping one row anyway), and deleting
-    // ALL rows would reset MAX(seq), breaking the monotonic-seq invariant.
-    keepLast = Math.max(1, Math.floor(keepLast));
+    requireIntegerInRange(keepLast, "prune_messages keep_last", 1, Number.MAX_SAFE_INTEGER);
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       // Pruning requires presence, including when force skips unread checks.

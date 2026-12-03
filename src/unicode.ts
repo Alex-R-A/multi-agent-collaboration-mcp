@@ -24,6 +24,9 @@ export function assertWellFormedUtf16(value: string, field: string): void {
  * the defense-in-depth walk for everyone else.
  */
 export function assertWellFormedJsonValue(value: unknown, field: string): void {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new Error(`${field} number must be finite`);
+  }
   if (typeof value === "string") {
     assertWellFormedUtf16(value, `${field} string`);
     return;
@@ -41,8 +44,8 @@ export function assertWellFormedJsonValue(value: unknown, field: string): void {
 }
 
 /**
- * Serialize structured content while rejecting lone surrogates in every JSON
- * string value and object key. A plain JSON.stringify would escape a lone
+ * Serialize structured content while rejecting nonfinite numbers and lone
+ * surrogates in every JSON string value and object key. A plain JSON.stringify would escape a lone
  * surrogate to ASCII (for example, "\\ud800"), hiding it from the storage
  * guard; JSON.parse would then recreate the malformed value for readers.
  *
@@ -50,7 +53,7 @@ export function assertWellFormedJsonValue(value: unknown, field: string): void {
  * they are escaped. This covers nested objects, arrays, keys, and toJSON output
  * without a second recursive walk or a second in-memory representation.
  * Embedded NUL is deliberately allowed here: JSON escapes it for storage and
- * it is valid Unicode. Only malformed UTF-16 is a reader-interoperability risk.
+ * it is valid Unicode. Nonfinite numbers would otherwise serialize as null.
  */
 export function stringifyWellFormedJson(value: unknown, field: string): string {
   const encoded = JSON.stringify(value, function (key, child) {
@@ -58,6 +61,12 @@ export function stringifyWellFormedJson(value: unknown, field: string): string {
     // UTF-16. Avoid running the regex on every element of a wide array.
     if (!Array.isArray(this)) {
       assertWellFormedUtf16(key, `${field} object key`);
+    }
+    const numberValue = typeof child === "number"
+      ? child
+      : child instanceof Number ? Number.prototype.valueOf.call(child) : null;
+    if (numberValue !== null && !Number.isFinite(numberValue)) {
+      throw new Error(`${field} number must be finite`);
     }
     // JSON.stringify unboxes String objects only AFTER the replacer runs.
     // They cannot arrive over JSON-RPC, but handling them keeps this shared

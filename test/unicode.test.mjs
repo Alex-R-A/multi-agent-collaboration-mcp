@@ -56,6 +56,16 @@ describe("unicode validation and serialization", () => {
     );
   });
 
+  it("rejects numbers that JSON.stringify would silently turn into null", () => {
+    for (const content of ['{"nested":[1e400]}', '{"nested":[-1e400]}']) {
+      const value = JSON.parse(content);
+      expect(() => stringifyWellFormedJson(value, "payload")).toThrow(/must be finite/);
+      expect(() => assertWellFormedJsonValue(value, "payload")).toThrow(/must be finite/);
+    }
+    expect(() => stringifyWellFormedJson({ n: new Number(Infinity) }, "payload")).toThrow(/must be finite/);
+    expect(stringifyWellFormedJson({ n: [1e100, null, 0] }, "payload")).toBe('{"n":[1e+100,null,0]}');
+  });
+
   it("checks UTF-16 on String objects passed into JSON stringify", () => {
     expect(() =>
       stringifyWellFormedJson({ value: new String("\uD800") }, "payload"),
