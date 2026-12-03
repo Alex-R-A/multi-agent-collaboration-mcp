@@ -1256,6 +1256,10 @@
       const PAGE = 400;
       const MAX_RENDERED_MESSAGES = 2400;
       const TRIM_RENDERED_TO = 1600;
+      // A full wire page is at most about 2 MB, so this keeps multiple pages
+      // of long messages while bounding the text retained by the DOM window.
+      const MAX_RENDERED_BODY_CHARS = 4_000_000;
+      const TRIM_RENDERED_BODY_TO = 3_000_000;
       const FETCH_TIMEOUT_MS = 10000;
       const GROUP_GAP_MS = 3 * 60 * 1000;
 
@@ -1282,6 +1286,7 @@
         // cursor. Freeze it until the user explicitly returns to the tail so
         // polling cannot walk and rebuild every intervening 400-row page.
         historicalWindow: false,
+        jumpSeq: 0,
         failures: 0,
         // Truthy for the full lifetime of a message load and awaitable by jumps.
         msgsLoad: null,
@@ -1764,21 +1769,24 @@
       // via textContent/append (never innerHTML); href is only ever the
       // regex-matched http(s) token, so no javascript: vectors.
       function linkify(node, text) {
-        for (const part of text.split(/(https?:\/\/[^\s<>"')\]]+)/g)) {
-          if (/^https?:\/\//.test(part)) {
-            const trail = part.match(/[.,;:!?]+$/)?.[0] ?? "";
-            const url = trail ? part.slice(0, -trail.length) : part;
-            const a = document.createElement("a");
-            a.href = url;
-            a.textContent = url;
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            node.append(a);
-            if (trail) node.append(trail);
-          } else if (part) {
-            node.append(part);
-          }
+        let offset = 0;
+        let links = 0;
+        for (const match of text.matchAll(/https?:\/\/[^\s<>"')\]]+/g)) {
+          const part = match[0];
+          if (match.index > offset) node.append(text.slice(offset, match.index));
+          const trail = part.match(/[.,;:!?]+$/)?.[0] ?? "";
+          const url = trail ? part.slice(0, -trail.length) : part;
+          const a = document.createElement("a");
+          a.href = url;
+          a.textContent = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          node.append(a);
+          if (trail) node.append(trail);
+          offset = match.index + part.length;
+          if (++links === 16) break;
         }
+        if (offset < text.length) node.append(text.slice(offset));
       }
 
       /** True when the message is aimed at this human: an @mention of their
@@ -2039,10 +2047,10 @@
       // Exact JSON.stringify(value, null, 2).length for JSON.parse output,
       // without allocating indentation. Iteration also avoids a recursive
       // size walk overflowing on a deeply nested but compact message.
-      function prettyJsonLength(value) {
+      function prettyJsonLength(value, limit = Infinity) {
         let length = 0;
         const pending = [{ value, depth: 0 }];
-        while (pending.length) {
+        while (pending.length && length <= limit) {
           const { value: node, depth } = pending.pop();
           if (node === null || typeof node !== "object") {
             length += JSON.stringify(node).length;
@@ -2056,6 +2064,7 @@
           // Each entry has a newline, indentation, and (except the last) a
           // comma. The closing newline cancels that last absent comma.
           length += count * (2 * (depth + 1) + 2) + 2 * depth;
+          if (length > limit) break;
           for (let i = count - 1; i >= 0; i--) {
             if (!array) length += JSON.stringify(keys[i]).length + 2; // colon + space
             pending.push({ value: array ? node[i] : node[keys[i]], depth: depth + 1 });
@@ -2065,35 +2074,46 @@
       }
 
       function renderBody(container, m) {
-        if (m.format === "json") {
-          let parsed;
-          try {
-            parsed = JSON.parse(m.body);
-          } catch {
-            parsed = undefined;
-          }
-          if (parsed !== undefined) {
-            const prettyLength = prettyJsonLength(parsed);
-            const pre = document.createElement("pre");
-            pre.className = "json";
-            if (prettyLength > 600) {
-              const fold = document.createElement("details");
-              fold.className = "json-fold";
-              const sum = document.createElement("summary");
-              sum.textContent = "json  /  " + prettyLength + " chars";
-              let expanded = false;
-              fold.addEventListener("toggle", () => {
-                if (!fold.open || expanded) return;
-                pre.textContent = JSON.stringify(parsed, null, 2);
-                parsed = undefined;
-                expanded = true;
-              });
-              fold.append(sum, pre);
-              container.append(fold);
-            } else {
-              pre.textContent = JSON.stringify(parsed, null, 2);
-              container.append(pre);
+        if (m.format === "json" && !m.body_truncated) {
+          const pre = document.createElement("pre");
+          pre.className = "json";
+          let valid = true;
+          if (m.body.length <= 600) {
+            try {
+              const value = JSON.parse(m.body);
+              if (prettyJsonLength(value, 600) <= 600) {
+                pre.textContent = JSON.stringify(value, null, 2);
+                container.append(pre);
+                return;
+              }
+            } catch {
+              valid = false;
             }
+          }
+          if (valid) {
+            const fold = document.createElement("details");
+            fold.className = "json-fold";
+            const sum = document.createElement("summary");
+            sum.textContent = "json  /  " + m.body.length + " raw chars";
+            fold.addEventListener("toggle", () => {
+              if (!fold.open) {
+                pre.textContent = "";
+                return;
+              }
+              let text = m.body;
+              // Bound both one disclosure and the multiplier over the raw
+              // body budget, even if many disclosures stay open.
+              const limit = Math.min(24_000, m.body.length * 4);
+              try {
+                const value = JSON.parse(m.body);
+                if (prettyJsonLength(value, limit) <= limit) {
+                  text = JSON.stringify(value, null, 2);
+                }
+              } catch {}
+              pre.textContent = text;
+            });
+            fold.append(sum, pre);
+            container.append(fold);
             return;
           }
         }
@@ -2101,21 +2121,28 @@
         wrap.className = "body-wrap";
         const body = document.createElement("div");
         body.className = "body";
-        linkify(body, m.body);
         wrap.append(body);
-        const lines = (m.body.match(/\n/g) || []).length + 1;
-        if (m.body.length > 1600 || lines > 20) {
+        if (m.body.length > 1600 || (m.body.match(/\n/g) || []).length >= 20) {
+          const last = m.body.charCodeAt(1599);
+          const preview = m.body.length <= 1600
+            ? m.body
+            : m.body.slice(0, last >= 0xd800 && last <= 0xdbff ? 1599 : 1600) + "...";
+          body.textContent = preview;
           wrap.classList.add("clamped");
           const btn = document.createElement("button");
           btn.className = "expand";
           btn.textContent = "Show all (" + m.body.length + " chars)";
           btn.addEventListener("click", () => {
             const clamped = wrap.classList.toggle("clamped");
+            body.textContent = clamped ? preview : "";
+            if (!clamped) linkify(body, m.body);
             btn.textContent = clamped
               ? "Show all (" + m.body.length + " chars)"
               : "Collapse";
           });
           wrap.append(btn);
+        } else {
+          linkify(body, m.body);
         }
         if (m.body_truncated) {
           // The server caps very large bodies per page; label the cut so the
@@ -2145,11 +2172,14 @@
         const room = state.current;
         const epoch = state.roomEpoch;
         if (!room || !Number.isSafeInteger(seq) || seq < 1) return;
+        const jump = ++state.jumpSeq;
+        const stillCurrent = () =>
+          jump === state.jumpSeq && sameView(room, epoch) && !state.searchMode;
         let target = el.msgs.querySelector(`[data-seq="${seq}"]`);
         if (!target) {
           // Wait for the real load lifetime, not an unrelated fixed delay.
           while (state.msgsLoad) await state.msgsLoad;
-          if (!sameView(room, epoch)) return;
+          if (!stillCurrent()) return;
           target = el.msgs.querySelector(`[data-seq="${seq}"]`);
         }
         if (!target) {
@@ -2158,7 +2188,7 @@
           try {
             const anchor = seq === 1 ? "before=2&limit=1" : `after=${seq - 1}&limit=${PAGE}`;
             const data = await fetchJson(`/api/messages?room=${room.id}&${anchor}`);
-            if (!sameView(room, epoch) || data.error || !data.messages) return;
+            if (!stillCurrent() || data.error || !data.messages) return;
             // Both anchors put an existing target at row zero. Check before
             // freezing or replacing the live stream because targets can prune.
             if (data.messages[0]?.seq !== seq) return;
@@ -2181,7 +2211,7 @@
           }
           target = el.msgs.querySelector(`[data-seq="${seq}"]`);
         }
-        if (!sameView(room, epoch) || !target) return;
+        if (!stillCurrent() || !target) return;
         target.scrollIntoView({ block: "center" });
         target.classList.remove("flash");
         void target.offsetWidth; // restart the animation
@@ -2347,21 +2377,41 @@
         chips.append(chip);
       }
 
-      function appendMsgs(rows, fresh) {
-        let prev = state.msgs[state.msgs.length - 1] || null;
-        const frag = document.createDocumentFragment();
-        for (const m of rows) {
-          for (const n of buildMsg(m, prev, fresh)) frag.append(n);
-          state.msgs.push(m);
-          prev = m;
+      function fitMessageWindow(rows, keepNewest) {
+        if (
+          rows.length <= MAX_RENDERED_MESSAGES &&
+          rows.reduce((total, row) => total + row.body.length, 0) <= MAX_RENDERED_BODY_CHARS
+        ) return rows;
+        let count = 0;
+        let chars = 0;
+        while (count < rows.length && count < TRIM_RENDERED_TO) {
+          const row = rows[keepNewest ? rows.length - 1 - count : count];
+          if (count > 0 && chars + row.body.length > TRIM_RENDERED_BODY_TO) break;
+          chars += row.body.length;
+          count++;
         }
-        el.msgs.append(frag);
-        if (state.msgs.length > MAX_RENDERED_MESSAGES) {
-          state.msgs = state.msgs.slice(-TRIM_RENDERED_TO);
+        return keepNewest ? rows.slice(-count) : rows.slice(0, count);
+      }
+
+      function appendMsgs(rows, fresh) {
+        if (!rows.length) return;
+        const combined = state.msgs.concat(rows);
+        const kept = fitMessageWindow(combined, true);
+        if (kept !== combined) {
+          state.msgs = kept;
           state.noOlderHistory = false;
           rebuildStream();
-          updateOlderButton();
+        } else {
+          let prev = state.msgs[state.msgs.length - 1] || null;
+          const frag = document.createDocumentFragment();
+          for (const m of rows) {
+            for (const n of buildMsg(m, prev, fresh)) frag.append(n);
+            state.msgs.push(m);
+            prev = m;
+          }
+          el.msgs.append(frag);
         }
+        updateOlderButton();
         if (fresh) {
           for (const m of rows) {
             if (m.supersedes_seq) patchSuperseded(m.supersedes_seq, m.seq);
@@ -2377,8 +2427,8 @@
         el.older.hidden =
           !first ||
           first.seq <= 1 ||
-          state.noOlderHistory ||
-          state.msgs.length >= MAX_RENDERED_MESSAGES;
+          state.searchMode ||
+          state.noOlderHistory;
       }
 
       function updateTitle() {
@@ -2509,27 +2559,35 @@
           !room ||
           !first ||
           state.msgsLoad ||
-          state.msgs.length >= MAX_RENDERED_MESSAGES
+          state.searchMode ||
+          state.noOlderHistory
         ) return;
         let releaseLoad;
         state.msgsLoad = new Promise((r) => (releaseLoad = r));
         el.older.disabled = true;
         try {
-          const pageLimit = Math.min(
-            PAGE,
-            MAX_RENDERED_MESSAGES - state.msgs.length,
-          );
+          const pageLimit = PAGE;
           const data = await fetchJson(
             `/api/messages?room=${room.id}&before=${first.seq}&limit=${pageLimit}`,
           );
-          if (!sameView(room, epoch) || data.error || !data.messages) return;
+          if (!sameView(room, epoch) || state.searchMode || data.error || !data.messages) return;
           if (data.messages.length) {
             const prevHeight = el.stream.scrollHeight;
             const prevTop = el.stream.scrollTop;
-            state.msgs = data.messages.concat(state.msgs);
+            const combined = data.messages.concat(state.msgs);
+            state.msgs = fitMessageWindow(combined, false);
             rebuildStream();
-            el.stream.scrollTop =
-              el.stream.scrollHeight - prevHeight + prevTop;
+            if (state.msgs !== combined) {
+              // Reaching the cap moves the window backward and drops its
+              // latest rows. Pause live polling until the user returns.
+              state.historicalWindow = true;
+              state.follow = false;
+              state.newCount = 0;
+              el.stream.scrollTop = 0;
+              updateJump();
+            } else {
+              el.stream.scrollTop = el.stream.scrollHeight - prevHeight + prevTop;
+            }
           }
           // A short, untrimmed page proves the history floor immediately;
           // avoid one more request that must return empty.
@@ -3197,7 +3255,7 @@
           state.marker >= 0 &&
           first.seq > state.marker + 1 &&
           !state.noOlderHistory;
-        el.markall.hidden = !state.gap;
+        el.markall.hidden = state.searchMode || !state.gap;
         el.older.classList.toggle("gapped", state.gap);
         el.older.textContent = state.gap
           ? "Load earlier messages (unread above)"
@@ -3268,7 +3326,7 @@
         // the RESULTS layout, and the stream tail was never on screen, so
         // marking it read here would claim unseen messages (monotonically,
         // unrecoverably) as read.
-        if (state.searchMode) return;
+        if (state.searchMode || state.historicalWindow) return;
         // The marker baseline must belong to THIS identity: after another
         // tab renames, marker/gap state still describes the old name until
         // fetchMarker re-baselines; posting meanwhile would graft the old
@@ -3514,7 +3572,7 @@
         const last = state.msgs.length
           ? state.msgs[state.msgs.length - 1].seq
           : 0;
-        if (!room || !agentId || !joinedHere() || !Number.isSafeInteger(last) || last <= 0) return;
+        if (!room || !agentId || !joinedHere() || state.searchMode || !Number.isSafeInteger(last) || last <= 0) return;
         // Same identity guard as maybeMarkRead: never advance a marker whose
         // baseline was fetched for a different (pre-rename) identity.
         if (state.markerIdent !== agentId || !Number.isSafeInteger(state.marker) || state.marker < 0) return;

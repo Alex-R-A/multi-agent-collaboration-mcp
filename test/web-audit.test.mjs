@@ -305,6 +305,102 @@ test.each(["hidden", "search", "identity", "not-following", "gap"])("quiet poll 
   expect(h.replies).toHaveLength(0);
 });
 
+test("a read action delivered during search cannot acknowledge hidden history", async () => {
+  const h = makeReadHarness();
+  h.state.searchMode = true;
+  h.computeGap();
+  const marking = h.markAll();
+  for (const request of h.replies) request.resolve({ last_read_seq: 400 });
+  await marking;
+  expect(h.replies).toHaveLength(0);
+});
+
+test("paging history at capacity moves the window backward and defers live polling", async () => {
+  const body = "abcdef";
+  const state = {
+    current: { id: 1 }, roomEpoch: 1, searchMode: false, follow: true,
+    msgs: [5, 6, 7, 8].map((seq) => ({ seq, body })), noOlderHistory: false,
+  };
+  const el = { older: {}, stream: { scrollTop: 0, scrollHeight: 100 } };
+  const caps = {
+    MAX_RENDERED_MESSAGES: 4, TRIM_RENDERED_TO: 3,
+    MAX_RENDERED_BODY_CHARS: 24, TRIM_RENDERED_BODY_TO: 18,
+  };
+  const fitMessageWindow = compile("fitMessageWindow", "function fitMessageWindow(", "function appendMsgs(", caps);
+  const updateOlderButton = compile("updateOlderButton", "function updateOlderButton(", "function updateTitle(", {
+    state, el, ...caps,
+  });
+  const response = deferred();
+  const requests = [];
+  const loadOlder = compile("loadOlder", "async function loadOlder()", "// ---- search mode", {
+    state, el, ...caps, fitMessageWindow, updateOlderButton, PAGE: 2,
+    sameView: () => true, fetchJson: (url) => { requests.push(url); return response.promise; },
+    rebuildStream() {}, updateJump() {}, computeGap() {}, maybeMarkRead() {},
+    noteFail: () => { throw new Error("history load failed"); },
+  });
+  updateOlderButton();
+  expect(el.older.hidden).toBe(false);
+  const paging = loadOlder();
+  expect(requests).toEqual(["/api/messages?room=1&before=5&limit=2"]);
+  response.resolve({ messages: [3, 4].map((seq) => ({ seq, body })) });
+  await paging;
+  expect(state.msgs.map(({ seq }) => seq)).toEqual([3, 4, 5]);
+  expect(state.historicalWindow).toBe(true);
+  expect(state.follow).toBe(false);
+  expect(el.older.hidden).toBe(false);
+  const dense = [{ seq: 1, body: "x".repeat(16) }, { seq: 2, body: "y".repeat(16) }];
+  expect(fitMessageWindow(dense, true)).toEqual([dense[1]]);
+  expect(fitMessageWindow(dense, false)).toEqual([dense[0]]);
+});
+
+test("older history completion leaves search controls hidden", async () => {
+  const response = deferred();
+  const state = { current: { id: 1 }, roomEpoch: 1, msgs: [{ seq: 5, body: "current" }], searchMode: false };
+  const el = { older: { hidden: false }, stream: { scrollTop: 0, scrollHeight: 50 } };
+  let rebuilds = 0;
+  let gapChecks = 0;
+  const loadOlder = compile("loadOlder", "async function loadOlder()", "// ---- search mode", {
+    state, el, PAGE: 2, MAX_RENDERED_MESSAGES: 4, sameView: () => true,
+    fetchJson: () => response.promise, fitMessageWindow: (rows) => rows,
+    rebuildStream: () => rebuilds++, computeGap: () => gapChecks++,
+    updateOlderButton: () => { el.older.hidden = false; },
+    noteFail: () => { throw new Error("history load failed"); },
+  });
+  const paging = loadOlder();
+  state.searchMode = true;
+  el.older.hidden = true;
+  response.resolve({ messages: [{ seq: 4, body: "older" }] });
+  await paging;
+  expect(el.older.hidden).toBe(true);
+  expect(state.msgs.map(({ seq }) => seq)).toEqual([5]);
+  expect(rebuilds).toBe(0);
+  expect(gapChecks).toBe(0);
+});
+
+test("a newer already-visible reply jump supersedes an in-flight history jump", async () => {
+  const response = deferred();
+  const state = { current: { id: 1 }, roomEpoch: 1, jumpSeq: 0, msgs: [{ seq: 10 }] };
+  const scrolled = [];
+  const el = { msgs: { querySelector(selector) {
+    const seq = Number(selector.match(/"(\d+)"/)?.[1]);
+    return state.msgs.some((row) => row.seq === seq)
+      ? { classList: { add() {}, remove() {} }, scrollIntoView: () => scrolled.push(seq) }
+      : null;
+  } } };
+  const jumpToSeq = compile("jumpToSeq", "async function jumpToSeq(", "function buildMsg(", {
+    state, el, PAGE: 2, sameView: () => true, fetchJson: () => response.promise,
+    rebuildStream() {}, updateOlderButton() {}, computeGap() {}, hidePlaceholder() {}, updateJump() {},
+    noteFail: () => { throw new Error("reply jump failed"); },
+  });
+  const first = jumpToSeq(4);
+  await jumpToSeq(10);
+  response.resolve({ messages: [{ seq: 4 }] });
+  await first;
+  expect(scrolled).toEqual([10]);
+  expect(state.msgs).toEqual([{ seq: 10 }]);
+  expect(state.historicalWindow).toBeFalsy();
+});
+
 test.each(["automatic", "explicit"])("%s read acknowledgements cannot regress the marker", async (kind) => {
   const h = makeReadHarness();
   const first = kind === "automatic" ? h.maybeMarkRead() : h.markAll();
@@ -606,49 +702,115 @@ test("HTTP mentions retain distinct tokens in order and cap recipients at 100", 
   expect(JSON.parse(row.mentions)).toEqual(ids.slice(0, 100));
 });
 
-function makeRenderHarness() {
+function makeRenderHarness(rejectFormat = false) {
   const expanded = [];
-  const createElement = (tag) => ({
-    tag, children: [], listeners: {}, textContent: "", open: false,
-    classList: { add() {}, toggle() {} },
-    append(...children) { this.children.push(...children); },
-    addEventListener(event, listener) { this.listeners[event] = listener; },
-  });
+  let parsed = 0;
+  const createElement = (tag) => {
+    const classes = new Set();
+    let text = "";
+    return {
+      tag, children: [], listeners: {}, open: false,
+      get textContent() { return text; },
+      set textContent(value) { text = value; this.children.length = 0; },
+      classList: {
+        add(name) { classes.add(name); },
+        toggle(name) {
+          if (classes.delete(name)) return false;
+          classes.add(name);
+          return true;
+        },
+      },
+      append(...children) { this.children.push(...children); },
+      addEventListener(event, listener) { this.listeners[event] = listener; },
+    };
+  };
   const json = {
-    parse: JSON.parse,
+    parse(text) { parsed++; return JSON.parse(text); },
     stringify(value, replacer, space) {
-      if (space === 2) expanded.push(value);
+      if (space === 2) {
+        expanded.push(value);
+        if (rejectFormat) throw new RangeError("formatting failed");
+      }
       return JSON.stringify(value, replacer, space);
     },
   };
+  const document = { createElement };
+  const linkify = compile("linkify", "function linkify(", "/** True when the message", { document });
   const renderBody = compile("renderBody", "function prettyJsonLength(", "// Fetch one anchored page", {
-    document: { createElement }, JSON: json,
-    linkify: (node, text) => { node.textContent = text; },
+    document, JSON: json, linkify,
   });
-  return { renderBody, expanded, container: createElement("article") };
+  return { renderBody, expanded, parsed: () => parsed, container: createElement("article") };
 }
 
-test("collapsed deep JSON keeps its exact count without constructing indentation until opened", () => {
+test("collapsed deep JSON is parsed on demand and cannot multiply the displayed text", () => {
   const h = makeRenderHarness();
   const body = "[".repeat(1000) + "0" + "]".repeat(1000);
-  const expected = JSON.stringify(JSON.parse(body), null, 2);
   h.renderBody(h.container, { format: "json", body });
   expect(h.expanded).toHaveLength(0);
+  expect(h.parsed()).toBe(0);
   const [fold] = h.container.children;
   expect(fold.tag).toBe("details");
   const [summary, pre] = fold.children;
-  expect(summary.textContent).toBe(`json  /  ${expected.length} chars`);
+  expect(summary.textContent).toContain(String(body.length));
   expect(pre.textContent).toBe("");
   fold.listeners.toggle();
-  expect(h.expanded).toHaveLength(0);
+  expect(h.parsed()).toBe(0);
   fold.open = true;
   fold.listeners.toggle();
-  expect(pre.textContent).toBe(expected);
+  expect(pre.textContent).toBe(body);
+  expect(h.parsed()).toBe(1);
+  expect(h.expanded).toHaveLength(0);
   fold.open = false;
   fold.listeners.toggle();
+  expect(pre.textContent).toBe("");
+});
+
+test.each([false, true])("JSON disclosure clears its text on collapse when formatting fails=%s", (rejectFormat) => {
+  const h = makeRenderHarness(rejectFormat);
+  const body = JSON.stringify({ message: "x".repeat(1500) });
+  h.renderBody(h.container, { format: "json", body });
+  expect(h.parsed()).toBe(0);
+  const [fold] = h.container.children;
+  const [, pre] = fold.children;
   fold.open = true;
   fold.listeners.toggle();
-  expect(h.expanded).toHaveLength(1);
+  expect(pre.textContent).toBe(rejectFormat ? body : JSON.stringify(JSON.parse(body), null, 2));
+  fold.open = false;
+  fold.listeners.toggle();
+  expect(pre.textContent).toBe("");
+  fold.open = true;
+  fold.listeners.toggle();
+  expect(h.expanded).toHaveLength(2);
+});
+
+test("URL-dense messages keep a bounded preview and link count while preserving expanded text", () => {
+  const h = makeRenderHarness();
+  const body = "https://a.test/a! ".repeat(4000);
+  h.renderBody(h.container, { format: "text", body });
+  const [wrap] = h.container.children;
+  const [text, button] = wrap.children;
+  expect(text.children).toHaveLength(0);
+  expect(text.textContent.length).toBeLessThan(2000);
+  button.listeners.click();
+  expect(text.children.length).toBeLessThan(65);
+  expect(text.children.filter((child) => child.tag === "a").length).toBeGreaterThan(0);
+  expect(text.children.map((child) => typeof child === "string" ? child : child.textContent).join("")).toBe(body);
+  button.listeners.click();
+  expect(text.children).toHaveLength(0);
+  expect(text.textContent.length).toBeLessThan(2000);
+});
+
+test("viewer distinguishes astral length from its SQL preview cutoff", async () => {
+  const target = mkRoom(store, "astral-preview");
+  const author = mkMember(store, target.id, "astral-author");
+  for (const body of ["\u{1f600}".repeat(55_000), "\u{1f600}" + "a".repeat(100_000)]) {
+    store.postMessage(target.id, author, body, "text", null, null, null);
+  }
+  const { messages } = await (await fetch(`${base}/api/messages?room=${target.id}`)).json();
+  expect(messages[0].body).toHaveLength(110_000);
+  expect(messages[0]).not.toHaveProperty("body_truncated");
+  expect(messages[1]).toMatchObject({ body_length: 100_002, body_truncated: true });
+  expect(messages[1].body).toHaveLength(100_001);
 });
 
 const prettyJsonLength = compile("prettyJsonLength", "function prettyJsonLength(", "function renderBody(", {});
@@ -684,5 +846,5 @@ test.each(["{broken", "[1,2", "plain text"])("invalid JSON retains text fallback
   const h = makeRenderHarness();
   h.renderBody(h.container, { format: "json", body });
   expect(h.expanded).toHaveLength(0);
-  expect(h.container.children[0].children[0].textContent).toBe(body);
+  expect(h.container.children[0].children[0].children.join("")).toBe(body);
 });

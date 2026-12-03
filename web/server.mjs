@@ -183,8 +183,7 @@ const MAX_BODY_CHARS = 100_000; // matches the agents' per-page read budget
 const MSG_COLS = `g.seq, g.agent_id AS "from",
               a.brand, a.model, a.version, a.is_human,
               substr(g.body, 1, ${MAX_BODY_CHARS}) AS body,
-              CASE WHEN length(g.body) > ${MAX_BODY_CHARS}
-                   THEN g.body_len ELSE NULL END AS body_length,
+              g.body_len AS body_length,
               g.format, g.priority,
               g.mentions, g.reply_to_seq, g.reply_to_agent, g.supersedes_seq,
               g.created_at AS at,
@@ -281,11 +280,10 @@ function listMessages(roomId, afterSeq, beforeSeq, limit) {
   return taken;
 }
 
-// Expose the SQL-side body cap as a flag the client can render. The decision
-// is made in SQL (both sides in codepoints); body_length is non-NULL exactly
-// when the body was cut, and carries the full character count.
+// Compare the bounded prefix with the stamped full UTF-16 length. SQLite's
+// length(TEXT) would scan the hidden remainder just to decide this flag.
 function finishBodyCap(r) {
-  if (r.body_length != null) {
+  if (r.body.length < r.body_length) {
     r.body_truncated = true;
   } else {
     delete r.body_length;
