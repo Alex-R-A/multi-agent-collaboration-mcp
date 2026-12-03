@@ -3492,23 +3492,28 @@ export class ChatStore {
       );
 
       const replies_capped = rows.length > cap;
-      // Below a stub allowance boundByBytes cannot guarantee even its head row
-      // fits; omit the replies instead of delivering an over-budget response
-      // (byte_limited says they exist; get_thread on a reply seq fetches them).
       let replies: (MessageRow & { depth: number })[] = [];
       let byteLimited = false;
-      if (rows.length > 0 && remaining < STUB_ALLOWANCE + 2) {
-        byteLimited = true;
-      } else if (rows.length > 0) {
-        ({ messages: replies, byteLimited } = this.boundByBytes(
-          rows.slice(0, cap),
-          previewChars,
-          remaining,
-          (r, pc) => ({
-            ...this.rowToMessage(r, pc),
-            depth: (r as RawMessage & { depth: number }).depth,
-          }),
-        ));
+      if (rows.length > 0) {
+        const mapReply = (r: RawMessage, pc?: number) => ({
+          ...this.rowToMessage(r, pc),
+          depth: (r as RawMessage & { depth: number }).depth,
+        });
+        // STUB_ALLOWANCE is a worst-case guarantee, not the minimum size of
+        // every row. A short real reply can fit below it, so measure the first
+        // candidate before deciding the entire reply list must be omitted.
+        const firstReplySize =
+          JSON.stringify(mapReply(rows[0], previewChars)).length + 2;
+        if (remaining < STUB_ALLOWANCE + 2 && firstReplySize > remaining) {
+          byteLimited = true;
+        } else {
+          ({ messages: replies, byteLimited } = this.boundByBytes(
+            rows.slice(0, cap),
+            previewChars,
+            remaining,
+            mapReply,
+          ));
+        }
       }
       // If fetchBounded stopped on the raw-byte budget (exhausted:false), replies
       // were left unfetched even when boundByBytes fit everything it got (a
@@ -4219,42 +4224,75 @@ export class ChatStore {
       DEFAULT_MAX_BYTES,
     );
     const off = Math.max(0, Math.floor(offset));
-    // Fetch one MORE than asked: a full `limit` page does not by itself prove
-    // more exist, so the extra row is the definitive "there is a next page"
-    // probe (a page of exactly `limit` matches used to emit a false
-    // next_offset that returned nothing).
-    const { rows, exhausted } = this.fetchBounded<RawMessage>(
-      this.db.prepare(
+    const tx = this.db.transaction(() => {
+      // Rank only numeric ids first. Projecting body previews in this ordered
+      // query makes SQLite prepare every row in the LIMIT window before the JS
+      // byte budget can stop iteration. The transaction keeps this id window
+      // and the lazy row fetches on one read snapshot.
+      const ranked = this.db
+        .prepare(
+          `SELECT g.id AS id
+           FROM messages_fts f
+           JOIN messages g ON g.id = f.rowid
+           WHERE f.body MATCH ? AND g.room_id = ?
+           ORDER BY rank, g.id LIMIT ? OFFSET ?`,
+        )
+        .all(query, roomId, limit + 1, off) as { id: number }[];
+      const hasExtra = ranked.length > limit;
+      const pageIds = (hasExtra ? ranked.slice(0, limit) : ranked).map(
+        (row) => row.id,
+      );
+      const rowStatement = this.db.prepare(
         `SELECT ${messageCols(maxBytes)}
-         FROM messages_fts f
-         JOIN messages g ON g.id = f.rowid
+         FROM messages g
          LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
-         WHERE f.body MATCH ? AND g.room_id = ?
-         ORDER BY rank, g.id LIMIT ? OFFSET ?`,
-      ),
-      [query, roomId, limit + 1, off],
-      maxBytes,
-    );
-    const hasExtra = rows.length > limit;
-    const page = hasExtra ? rows.slice(0, limit) : rows;
-    const { messages, byteLimited } = this.boundByBytes(
-      page,
-      undefined,
-      maxBytes - SEARCH_ENVELOPE,
-      (r, pc) => this.rowToMessage(r, pc),
-    );
-    // More remain if the byte bound cut the page, a genuine extra match exists
-    // beyond `limit`, OR fetchBounded stopped on the raw byte budget with
-    // matches unfetched (!exhausted) -- the last case is invisible to
-    // byteLimited when a compact JSON reparse shrinks matches below their raw
-    // size, which silently dropped rows with no next_offset before.
-    const more =
-      byteLimited || !exhausted || (hasExtra && messages.length === limit);
-    return {
-      matches: messages,
-      ...(byteLimited ? { byte_limited: true } : {}),
-      ...(more && messages.length > 0 ? { next_offset: off + messages.length } : {}),
-    };
+         WHERE g.id = ?`,
+      );
+      const budget = maxBytes - SEARCH_ENVELOPE;
+      const matches: MessageRow[] = [];
+      let used = 2;
+      let byteLimited = false;
+      for (const id of pageIds) {
+        const row = rowStatement.get(id) as RawMessage | undefined;
+        if (!row) {
+          throw new Error("ranked search row disappeared inside its read snapshot");
+        }
+        const message = this.rowToMessage(row);
+        const size =
+          JSON.stringify(message).length + (matches.length > 0 ? 1 : 0);
+        if (matches.length === 0 && used + size > budget) {
+          matches.push(
+            this.shrinkToFit(
+              row,
+              undefined,
+              budget - 2,
+              (candidate, pc) => this.rowToMessage(candidate, pc),
+            ),
+          );
+          byteLimited = pageIds.length > 1;
+          break;
+        }
+        if (used + size > budget) {
+          byteLimited = true;
+          break;
+        }
+        matches.push(message);
+        used += size;
+      }
+      // A full `limit` page does not by itself prove more exist. ranked holds
+      // one extra id as the definitive next-page probe, without projecting its
+      // body. A byte cut resumes at the first id that did not fit.
+      const more =
+        byteLimited || (hasExtra && matches.length === limit);
+      return {
+        matches,
+        ...(byteLimited ? { byte_limited: true as const } : {}),
+        ...(more && matches.length > 0
+          ? { next_offset: off + matches.length }
+          : {}),
+      };
+    });
+    return tx.deferred();
   }
 
   /**

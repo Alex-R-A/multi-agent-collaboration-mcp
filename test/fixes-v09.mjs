@@ -1,8 +1,9 @@
 // Regression tests for the NINTH-round fixes, each reproducing an issue an
 // external reviewer confirmed against v0.7.2:
 //   1  bulk reads silently omitted rows when preview_chars / a compact JSON
-//      reparse shrank them below their raw size: get_thread and search now flag
-//      byte_limited / next_offset via fetchBounded's `exhausted` signal.
+//      reparse shrank them below their raw size: get_thread flags a partial
+//      result, while search lazily projects enough rows to return every result
+//      that fits and emits next_offset only when results remain.
 //   (3 covered the cursored NUL heal, which repaired rows written by builds
 //    predating the write-time NUL rejection. The schema is fresh-only now, no
 //    such rows can exist, and the heal was deleted with them.)
@@ -60,11 +61,11 @@ const check = (n, c, x) => {
   }
   const sr = s.searchMessages(r, "needle", 20, 0);
   check(
-    "search emits next_offset when a JSON reparse hides matches",
-    sr.matches.length < 10 && typeof sr.next_offset === "number",
+    "search returns all compact JSON matches without a false continuation",
+    sr.matches.length === 10 && sr.next_offset === undefined,
     { matches: sr.matches.length, next_offset: sr.next_offset },
   );
-  // Paging with the emitted next_offset actually reaches the rest (no loss).
+  // Paging still reaches the whole result set if a continuation is emitted.
   const seen = new Set();
   let off = 0, guard = 0;
   for (;;) {
