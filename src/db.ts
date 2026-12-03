@@ -885,6 +885,29 @@ export class ChatStore {
     }
   }
 
+  /** Temporarily bound SQLite's synchronous lock wait for one synchronous
+   * operation. JavaScript cannot observe cancellation while better-sqlite3 is
+   * waiting, so abort-sensitive callers use zero and retry after yielding. */
+  withBusyTimeout<T>(milliseconds: number, operation: () => T): T {
+    if (
+      !Number.isSafeInteger(milliseconds) ||
+      milliseconds < 0 ||
+      milliseconds > 2_147_483_647
+    ) {
+      throw new Error("busy timeout must be an integer from 0 to 2147483647");
+    }
+    const previous = this.db.pragma("busy_timeout", {
+      simple: true,
+    }) as number;
+    if (previous === milliseconds) return operation();
+    this.db.pragma(`busy_timeout = ${milliseconds}`);
+    try {
+      return operation();
+    } finally {
+      this.db.pragma(`busy_timeout = ${previous}`);
+    }
+  }
+
   /**
    * Create the current schema. NOT a migration: there is exactly one schema,
    * every statement is CREATE ... IF NOT EXISTS, and a database written by an
@@ -2171,14 +2194,38 @@ export class ChatStore {
    * Return the furthest cursor that can be reached after `afterSeq` without
    * crossing a message from another author. A cursor need not name a surviving
    * row (pruning can leave sequence gaps), so one before the next peer row is
-   * safe. Called only inside an IMMEDIATE transaction: no writer can insert a
-   * peer row between this proof and the cursor update.
+   * safe. Called inside catchUp's transaction. The ordinary path reserves the
+   * writer lock up front; a cutoff-bounded deferred path fails its later cursor
+   * update with SQLITE_BUSY_SNAPSHOT if another writer changed its snapshot.
    */
   private ownOnlyFloor(
     roomId: number,
     agentId: string,
     afterSeq: number,
+    throughSeq?: number,
   ): number {
+    if (throughSeq !== undefined) {
+      const { floor } = this.db
+        .prepare(
+          `SELECT COALESCE(
+             (SELECT seq - 1 FROM messages
+              WHERE room_id = ? AND seq > ? AND seq <= ? AND agent_id != ?
+              ORDER BY seq ASC LIMIT 1),
+             (SELECT max(?, COALESCE(MAX(seq), 0)) FROM messages
+              WHERE room_id = ? AND seq <= ?)
+           ) AS floor`,
+        )
+        .get(
+          roomId,
+          afterSeq,
+          throughSeq,
+          agentId,
+          afterSeq,
+          roomId,
+          throughSeq,
+        ) as { floor: number };
+      return floor;
+    }
     const { floor } = this.db
       .prepare(
         `SELECT COALESCE(
@@ -3514,7 +3561,10 @@ export class ChatStore {
    * this method already means "the room or membership is gone" -- a wrong and
    * actively misleading diagnosis. Anchoring on agents keeps the two apart.
    */
-  unreadProbe(roomId: number, agentId: string): number {
+  unreadProbeSnapshot(
+    roomId: number,
+    agentId: string,
+  ): { unread: number; cutoff_seq: number } {
     const row = this.db
       .prepare(
         `SELECT a.retired_at, mb.last_read_seq, mb.left_at
@@ -3540,17 +3590,28 @@ export class ChatStore {
         `persona "${agentId}" LEFT room ${roomId} while waiting; rejoin before waiting on it again`,
       );
     }
-    // A wait only needs a yes/no wake signal. COUNT(*) rescanned the complete
-    // unread tail twice per second per wait (including a large self-authored
-    // tail that never advances); the room/seq index lets this stop at one row.
+    // Capture both the yes/no wake signal and a room cutoff in one read
+    // snapshot. A later advancing retry can then exclude traffic committed
+    // after the wait deadline without holding a SQLite transaction open while
+    // it sleeps.
     return this.db
       .prepare(
-        `SELECT 1 FROM messages
-         WHERE room_id = ? AND seq > ? AND agent_id != ? LIMIT 1`,
+        `SELECT EXISTS(
+                  SELECT 1 FROM messages
+                  WHERE room_id = @room AND seq > @after AND agent_id != @agent
+                  LIMIT 1
+                ) AS unread,
+                (SELECT COALESCE(MAX(seq), 0) FROM messages
+                 WHERE room_id = @room) AS cutoff_seq`,
       )
-      .get(roomId, row.last_read_seq, agentId)
-      ? 1
-      : 0;
+      .get({ room: roomId, after: row.last_read_seq, agent: agentId }) as {
+      unread: number;
+      cutoff_seq: number;
+    };
+  }
+
+  unreadProbe(roomId: number, agentId: string): number {
+    return this.unreadProbeSnapshot(roomId, agentId).unread;
   }
 
   /**
@@ -3627,6 +3688,7 @@ export class ChatStore {
     unreadSummary: {
       priorityOnly?: boolean;
     } | null = null,
+    maxSeq?: number,
   ): {
     messages: MessageRow[];
     new_last_read_seq: number;
@@ -3661,14 +3723,24 @@ export class ChatStore {
     if (!Number.isFinite(limit)) {
       throw new Error("catch_up limit must be finite");
     }
+    if (
+      maxSeq !== undefined &&
+      (!Number.isSafeInteger(maxSeq) || maxSeq < 0)
+    ) {
+      throw new Error("catch_up max seq must be a non-negative safe integer");
+    }
+    if (maxSeq !== undefined && unreadSummary?.priorityOnly === true) {
+      throw new Error("catch_up max seq cannot be combined with priority-only mode");
+    }
     const pageLimit = Math.min(
       MAX_BULK_READ_ROWS,
       Math.max(1, Math.floor(limit)),
     );
-    // Advancing path: read the cursor, fetch, and advance inside one IMMEDIATE
-    // transaction. A deferred WAL transaction could let another writer commit
-    // after this read snapshot, then fail the cursor update with
-    // SQLITE_BUSY_SNAPSHOT.
+    // The ordinary advancing path reserves the writer lock before reading the
+    // cursor. A cutoff-bounded call starts deferred so an empty historical
+    // snapshot remains read-only; if another writer invalidates a snapshot that
+    // does need a cursor update, SQLite returns SQLITE_BUSY_SNAPSHOT and the
+    // abort-aware MCP caller retries it.
     // The byte bound trims BEFORE the advance, so the cursor never covers an
     // undelivered peer row (it may later normalize across own rows, which are
     // never returned): a response the client rejects as oversized can no
@@ -3681,7 +3753,7 @@ export class ChatStore {
       // Advancing reads require presence; read_history remains non-advancing.
       const from = this.requirePresent(roomId, agentId).last_read_seq;
       const priorityOnly = unreadSummary?.priorityOnly === true;
-      // Captured under the same IMMEDIATE snapshot as the filtered scan. Own
+      // Captured under the same transaction snapshot as the filtered scan. Own
       // rows count toward the cutoff but never toward skipped/remaining.
       const snapshotLatest = priorityOnly
         ? (
@@ -3693,17 +3765,24 @@ export class ChatStore {
           ).latest
         : from;
       const priorityPredicate = `(g.priority > 0 OR ${directedAt("g")})`;
+      const maxSeqPredicate = maxSeq === undefined ? "" : " AND g.seq <= ?";
       const pageSql = priorityOnly
         ? `SELECT ${messageCols(maxBytes)} FROM ${MESSAGE_FROM}
            WHERE g.room_id = ? AND g.seq > ? AND g.agent_id != ?
              AND ${priorityPredicate}
            ORDER BY g.seq ASC LIMIT ?`
         : `SELECT ${messageCols(maxBytes)} FROM ${MESSAGE_FROM}
-           WHERE g.room_id = ? AND g.seq > ? AND g.agent_id != ?
+           WHERE g.room_id = ? AND g.seq > ? AND g.agent_id != ?${maxSeqPredicate}
            ORDER BY g.seq ASC LIMIT ?`;
       const pageParams = priorityOnly
         ? [roomId, from, agentId, agentId, agentId, pageLimit]
-        : [roomId, from, agentId, pageLimit];
+        : [
+            roomId,
+            from,
+            agentId,
+            ...(maxSeq === undefined ? [] : [maxSeq]),
+            pageLimit,
+          ];
       const { rows, exhausted } = this.fetchBounded<RawMessage>(
         this.db.prepare(pageSql),
         pageParams,
@@ -3733,7 +3812,7 @@ export class ChatStore {
       // This makes an empty historical self-tail a one-time scan instead of a
       // permanent hot path for the poller and blocking wait.
       if (!priorityOnly) {
-        lastSeq = this.ownOnlyFloor(roomId, agentId, lastSeq);
+        lastSeq = this.ownOnlyFloor(roomId, agentId, lastSeq, maxSeq);
       }
       let skippedCount = 0;
       let qualifyingRemaining = 0;
@@ -3798,7 +3877,11 @@ export class ChatStore {
         ...(byteLimited || !exhausted ? { byte_limited: true } : {}),
       };
     });
-    const result = tx.immediate();
+    // A captured cutoff makes the read snapshot independent of later posts.
+    // Start deferred so an empty bounded final check does not require the
+    // writer lock; a real cursor update can still fail with SQLITE_BUSY and be
+    // retried by an abort-aware caller.
+    const result = maxSeq === undefined ? tx.immediate() : tx.deferred();
     if (unreadSummary === null || result.messages.length > 0) return result;
 
     // Keep the potentially large all-room aggregate outside IMMEDIATE. The

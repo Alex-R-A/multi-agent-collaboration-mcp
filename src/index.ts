@@ -12,6 +12,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
   closeSync,
@@ -249,7 +250,7 @@ ROUTING
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up).
 
 IN-CALL WAIT
-- catch_up wait_seconds (0..${WAIT_CAP_SECONDS} effective max) blocks that one call until a message from another agent lands in the target room, then returns it and advances. The safe default max is 25s; an operator may set AGENT_CHAT_MAX_WAIT_SECONDS up to 120 only after measuring end-to-end behavior on that host. wait_seconds bounds the polling deadline, not total RPC wall time: SQLite contention, lease cleanup, and serialization can add several bounded busy-timeout windows. On timeout: timed_out:true, call_again:true, rooms_with_unread. Normal hit/timeout responses carry waited_ms; cancellation/deletion errors may not.
+- catch_up wait_seconds (0..${WAIT_CAP_SECONDS} effective max) blocks that one call until a message from another agent lands in the target room, then returns it and advances. The safe default max is 25s; an operator may set AGENT_CHAT_MAX_WAIT_SECONDS up to 120 only after measuring end-to-end behavior on that host. wait_seconds bounds the monotonic polling and advancing-lock deadline, not complete transport delivery: final read-only reporting, cleanup, and serialization can add time. On timeout: timed_out:true, call_again:true, rooms_with_unread. Normal hit/timeout responses carry waited_ms; cancellation/deletion errors may not.
 - A best-effort watching lease expires at the furthest deadline of the overlapping waits it represents, including 5s grace. Raising the cap therefore also lengthens the maximum stale watching:true window after a hard-killed host; this is part of the operator opt-in.
 - While your wait is open and its lease write succeeds, peers see watching:true for you (list_agents, post_message recipients): evidence that a blocking call was open, not a delivery guarantee. It drops on normal return/cancellation; TTL bounds a hard-kill ghost. A detached poller never produces it -- an armed watcher refreshes last_seen only, which is the weaker signal.
 - A wait is fenced: every 500ms probe re-reads your identity's live state, so a retirement ends the wait with terminal persona_lost within one probe rather than at the deadline.
@@ -560,6 +561,9 @@ function disclosureReserve(d: LossDisclosure | null): number {
 
 /** Cadence of the non-advancing unread probe during a blocking wait. */
 const WAIT_PROBE_INTERVAL_MS = 500;
+const WAIT_DB_RETRY_MS = 25;
+const WAIT_DEADLINE_GUARD_MS = 10;
+const ABORTABLE_WRITE_BUSY_TIMEOUT_MS = 5_000;
 /** Bound aggregate timer/SQLite pressure when a client accidentally dispatches
  * many blocking catch_up calls in parallel. */
 const MAX_CONCURRENT_WAITS = 4;
@@ -586,6 +590,18 @@ const WAIT_LEASE_GRACE_SECONDS = 5;
  * different keys and different lease rows.
  */
 const openWaits = new Map<string, number>();
+const waitGenerations = new Map<string, number>();
+
+function invalidateRoomWaits(roomId: number, agentId: string): void {
+  const key = roomKey(roomId, agentId);
+  if (!openWaits.has(key)) return;
+  waitGenerations.set(key, (waitGenerations.get(key) ?? 0) + 1);
+}
+
+function isSqliteBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code.startsWith("SQLITE_BUSY");
+}
 
 /** Sleep that wakes EARLY on abort (never rejects; callers re-check
  *  signal.aborted, which is also the correct behavior for an already-aborted
@@ -708,7 +724,9 @@ function touchCapturedRoom(roomId: number, agentId: string): void {
   capturedTouchMs.set(key, now);
   try {
     // touch refreshes only a present membership and cannot rejoin a room.
-    store.touch(roomId, agentId);
+    // It is advisory and must never hold the event loop inside SQLite's
+    // connection-wide busy timeout while cancellation is waiting to run.
+    store.withBusyTimeout(0, () => store.touch(roomId, agentId));
   } catch {
     // Best-effort: a briefly-locked database must not fail the tool call this
     // piggybacks on. The throttle entry already advanced, so failures back off
@@ -1499,6 +1517,7 @@ server.registerTool(
       touchSession();
       const { agentId, roomId } = requireActive();
       const left = store.leaveRoom(roomId, agentId);
+      if (left) invalidateRoomWaits(roomId, agentId);
       // Keep the persona bound: the runtime is still this persona, and
       // my_mentions (memberships elsewhere) must keep working after leaving one
       // room. The membership row survives too, so its read position and role
@@ -2074,7 +2093,9 @@ server.registerTool(
     { room, wait_seconds, priority_only, limit, preview_chars, max_bytes },
     extra,
   ) => {
-    const startedMs = Date.now();
+    const startedAt = performance.now();
+    const waitedMs = (): number =>
+      Math.max(0, Math.round(performance.now() - startedAt));
     let heldWaitSlot = false;
     try {
       touchSession();
@@ -2086,6 +2107,7 @@ server.registerTool(
         );
       }
       const waitSeconds = wait_seconds ?? 0;
+      const deadlineMs = startedAt + waitSeconds * 1000;
       // Acquire the bounded-wait slot before room resolution or liveness
       // writes. Otherwise a burst of rejected waits aimed at distinct rooms
       // could still perform an unbounded burst of synchronous DB work.
@@ -2150,7 +2172,10 @@ server.registerTool(
           ...result,
           ...extraFields,
         });
-      const advancingRead = (includeUnreadSummary: boolean) =>
+      const advancingRead = (
+        includeUnreadSummary: boolean,
+        maxSeq?: number,
+      ) =>
         store.catchUp(
           roomId,
           agentId,
@@ -2161,6 +2186,14 @@ server.registerTool(
           includeUnreadSummary
             ? { priorityOnly: priority_only === true }
             : null,
+          maxSeq,
+        );
+      const nonblockingAdvancingRead = (
+        includeUnreadSummary: boolean,
+        maxSeq?: number,
+      ) =>
+        store.withBusyTimeout(0, () =>
+          advancingRead(includeUnreadSummary, maxSeq),
         );
       // Retirement is the only way this call's authority can change under it.
       // Every advancingRead re-verifies the captured identity's live state
@@ -2184,24 +2217,32 @@ server.registerTool(
       // A blocking wait discards an initial empty result. Do not compute its
       // exact cross-room unread summary only to throw it away; the timeout read
       // below includes the summary that is actually returned.
-      let first: ReturnType<typeof advancingRead>;
+      let first: ReturnType<typeof advancingRead> | null = null;
       try {
-        first = advancingRead(waitSeconds === 0);
+        first =
+          waitSeconds === 0
+            ? advancingRead(true)
+            : performance.now() < deadlineMs
+              ? nonblockingAdvancingRead(false)
+              : null;
       } catch (e) {
-        if (e instanceof PersonaLostError) throw e;
-        if (!store.getRoom(roomId)) return roomDeletedResult();
-        throw e;
+        if (waitSeconds > 0 && isSqliteBusy(e)) {
+          first = null;
+        } else {
+          if (e instanceof PersonaLostError) throw e;
+          if (!store.getRoom(roomId)) return roomDeletedResult();
+          throw e;
+        }
       }
-      if (first.messages.length > 0 || waitSeconds === 0) {
+      if (first !== null && (first.messages.length > 0 || waitSeconds === 0)) {
         return respond(
           first,
-          waitSeconds > 0 ? { waited_ms: Date.now() - startedMs } : {},
+          waitSeconds > 0 ? { waited_ms: waitedMs() } : {},
         );
       }
 
       // --- Blocking wait: abort-aware timer, non-advancing read-only probe
       // with catchUp's exact predicate, advancing read only on a hit.
-      const deadlineMs = startedMs + waitSeconds * 1000;
       // Presence lease: when its best-effort write succeeds, `watching`
       // records that this call was open. TTL bounds a hard-kill ghost; a lease
       // failure must not break the wait (the probe surfaces a deleted room).
@@ -2209,72 +2250,156 @@ server.registerTool(
       // cleanup in the finally below can only ever reach this identity's own
       // row; a successor identity is a DIFFERENT id with its own key.
       const leaseKey = roomKey(roomId, agentId);
+      const waitGeneration = waitGenerations.get(leaseKey) ?? 0;
+      const waitInvalidated = (): boolean =>
+        (waitGenerations.get(leaseKey) ?? 0) !== waitGeneration;
+      const invalidatedResult = (): ToolResult =>
+        fail(
+          `wait ended because persona "${agentId}" LEFT room ${roomId}; ` +
+            "rejoining starts a new visit and cannot revive the earlier wait",
+        );
       openWaits.set(leaseKey, (openWaits.get(leaseKey) ?? 0) + 1);
       try {
-        store.beginWaitLease(
-          roomId,
-          agentId,
-          waitSeconds + WAIT_LEASE_GRACE_SECONDS,
+        store.withBusyTimeout(0, () =>
+          store.beginWaitLease(
+            roomId,
+            agentId,
+            waitSeconds + WAIT_LEASE_GRACE_SECONDS,
+          ),
         );
       } catch {}
+      let finalCutoff = first?.new_last_read_seq ?? 0;
       try {
-        while (Date.now() < deadlineMs) {
+        waitLoop: while (performance.now() < deadlineMs) {
+          const remainingBeforeSleep = deadlineMs - performance.now();
+          const sleepMs =
+            remainingBeforeSleep > WAIT_DEADLINE_GUARD_MS
+              ? Math.min(
+                  WAIT_PROBE_INTERVAL_MS,
+                  remainingBeforeSleep - WAIT_DEADLINE_GUARD_MS,
+                )
+              : remainingBeforeSleep;
           await abortableSleep(
-            Math.min(WAIT_PROBE_INTERVAL_MS, deadlineMs - Date.now()),
+            sleepMs,
             signal,
           );
           if (signal?.aborted) return respond({ aborted: true });
-          // The final advancing read below is the deadline check. Do not start
-          // a heartbeat/probe after the requested wait has elapsed: either can
-          // consume SQLite's busy timeout and needlessly extend total RPC time.
-          if (Date.now() >= deadlineMs) break;
+          if (waitInvalidated()) return invalidatedResult();
+          // Keep the last read snapshot just before the deadline. The bounded
+          // final read below may run just after the timer, but it cannot consume
+          // any sequence committed beyond this cutoff.
+          if (performance.now() >= deadlineMs) break;
           // Self-throttled heartbeat: a genuinely-waiting agent reads as
           // `active` to peers instead of indistinguishable from a dormant one.
           touchCapturedRoom(roomId, agentId);
-          let unread: number;
-          try {
-            // Fenced: a retirement surfaces here, within one probe interval,
-            // instead of waiting for traffic or the deadline.
-            unread = store.unreadProbe(roomId, agentId);
-          } catch (e) {
-            // A lost persona is NOT a deleted room. Rethrow it before the
-            // room-existence fallback, or a retirement would be reported as
-            // "the room was deleted".
-            if (e instanceof PersonaLostError) throw e;
-            if (!store.getRoom(roomId)) return roomDeletedResult(true);
-            throw e;
+          let snapshot: { unread: number; cutoff_seq: number };
+          for (;;) {
+            if (signal?.aborted) return respond({ aborted: true });
+            if (waitInvalidated()) return invalidatedResult();
+            const remaining = deadlineMs - performance.now();
+            if (remaining <= 0) break waitLoop;
+            try {
+              // Fenced: a retirement surfaces here, within one probe interval,
+              // instead of waiting for traffic or the deadline. Keep even this
+              // read-only lock attempt nonblocking because a snapshot acquired
+              // after the deadline cannot define the final delivery cutoff.
+              snapshot = store.withBusyTimeout(0, () =>
+                store.unreadProbeSnapshot(roomId, agentId),
+              );
+              break;
+            } catch (e) {
+              // A lost persona is NOT a deleted room. Rethrow it before the
+              // room-existence fallback, or a retirement would be reported as
+              // "the room was deleted".
+              if (e instanceof PersonaLostError) throw e;
+              if (isSqliteBusy(e)) {
+                await abortableSleep(
+                  Math.min(WAIT_DB_RETRY_MS, remaining),
+                  signal,
+                );
+                continue;
+              }
+              if (!store.getRoom(roomId)) return roomDeletedResult(true);
+              throw e;
+            }
           }
-          if (unread === 0) continue;
-          if (signal?.aborted) return respond({ aborted: true });
-          let hit;
-          try {
-            // A probe/read race may make this empty too; its result is discarded,
-            // so omit the cross-room exact-count summary here as well.
-            hit = advancingRead(false);
-          } catch (e) {
-            if (e instanceof PersonaLostError) throw e;
-            if (!store.getRoom(roomId)) return roomDeletedResult(true);
-            throw e;
+          if (performance.now() >= deadlineMs) break;
+          finalCutoff = snapshot.cutoff_seq;
+          if (snapshot.unread === 0) continue;
+
+          for (;;) {
+            if (signal?.aborted) return respond({ aborted: true });
+            if (waitInvalidated()) return invalidatedResult();
+            const remaining = deadlineMs - performance.now();
+            if (remaining <= 0) break waitLoop;
+            let hit;
+            try {
+              // Zero busy timeout yields to cancellation and deadline checks
+              // instead of blocking Node inside better-sqlite3 for five seconds.
+              hit = nonblockingAdvancingRead(false, finalCutoff);
+            } catch (e) {
+              if (e instanceof PersonaLostError) throw e;
+              if (isSqliteBusy(e)) {
+                await abortableSleep(
+                  Math.min(WAIT_DB_RETRY_MS, remaining),
+                  signal,
+                );
+                continue;
+              }
+              if (!store.getRoom(roomId)) return roomDeletedResult(true);
+              throw e;
+            }
+            // Cursor normalization may advance across an own-only suffix while
+            // returning no messages. That is maintenance, not a wake result.
+            if (hit.messages.length > 0) {
+              return respond(hit, { waited_ms: waitedMs() });
+            }
+            finalCutoff = Math.max(finalCutoff, hit.new_last_read_seq);
+            continue waitLoop;
           }
-          // Cursor normalization may advance across an own-only suffix while
-          // returning no messages. That is maintenance, not a wake result.
-          if (hit.messages.length > 0) {
-            return respond(hit, { waited_ms: Date.now() - startedMs });
-          }
-          // The cursor advanced between probe and read (an own-only
-          // normalization): keep waiting, never refire stale rows.
         }
         if (signal?.aborted) return respond({ aborted: true });
+        if (waitInvalidated()) return invalidatedResult();
         let last;
         try {
-          last = advancingRead(true);
+          // finalCutoff came from a pre-deadline read snapshot. This one
+          // nonblocking transaction may deliver that snapshot, never later
+          // traffic and never after waiting for a contended writer.
+          last = nonblockingAdvancingRead(true, finalCutoff);
         } catch (e) {
           if (e instanceof PersonaLostError) throw e;
-          if (!store.getRoom(roomId)) return roomDeletedResult(true);
-          throw e;
+          if (!isSqliteBusy(e)) {
+            if (!store.getRoom(roomId)) return roomDeletedResult(true);
+            throw e;
+          }
+          // A pre-deadline message that still needs a cursor write remains
+          // unread. Return a truthful non-advancing core rather than extend the
+          // wait or consume it after the deadline.
+          try {
+            last = store.withBusyTimeout(0, () => {
+              store.unreadProbeSnapshot(roomId, agentId);
+              const cursor = store.getCursor(roomId, agentId);
+              if (!cursor) return null;
+              return {
+                messages: [],
+                new_last_read_seq: cursor.last_read_seq,
+                remaining: store.unreadCount(
+                  roomId,
+                  cursor.last_read_seq,
+                  agentId,
+                ),
+                advanced: false,
+              };
+            });
+          } catch (stateError) {
+            if (stateError instanceof PersonaLostError) throw stateError;
+            if (!store.getRoom(roomId)) return roomDeletedResult(true);
+            throw stateError;
+          }
+          if (last === null) return roomDeletedResult(true);
         }
         return respond(last, {
-          waited_ms: Date.now() - startedMs,
+          waited_ms: waitedMs(),
           ...(last.messages.length === 0
             ? { timed_out: true, call_again: true }
             : {}),
@@ -2285,8 +2410,11 @@ server.registerTool(
           openWaits.set(leaseKey, remaining);
         } else {
           openWaits.delete(leaseKey);
+          waitGenerations.delete(leaseKey);
           try {
-            store.endWaitLease(roomId, agentId);
+            store.withBusyTimeout(0, () =>
+              store.endWaitLease(roomId, agentId),
+            );
           } catch {}
         }
       }
@@ -3077,7 +3205,7 @@ server.registerTool(
         .describe("Must be true; a guard against accidental deletion"),
     }).strict(),
   },
-  async ({ room, confirm }) => {
+  async ({ room, confirm }, extra) => {
     try {
       touchSession();
       const { agentId } = requirePersona();
@@ -3086,7 +3214,29 @@ server.registerTool(
       if (confirm !== true) {
         return fail(`pass confirm:true to delete room ${target.id} ("${target.name}")`);
       }
-      const result = store.deleteRoom(target.id, agentId);
+      const signal = extra?.signal;
+      const lockDeadline =
+        performance.now() + ABORTABLE_WRITE_BUSY_TIMEOUT_MS;
+      let result: ReturnType<ChatStore["deleteRoom"]>;
+      for (;;) {
+        if (signal?.aborted) {
+          return fail("request cancelled before room deletion");
+        }
+        try {
+          // Never pin the event loop inside SQLite's connection-wide busy
+          // timeout. Cancellation can be observed between lock attempts while
+          // the irreversible transaction has not started.
+          result = store.withBusyTimeout(0, () =>
+            store.deleteRoom(target.id, agentId),
+          );
+          break;
+        } catch (e) {
+          if (!isSqliteBusy(e)) throw e;
+          const remaining = lockDeadline - performance.now();
+          if (remaining <= 0) throw e;
+          await abortableSleep(Math.min(WAIT_DB_RETRY_MS, remaining), signal);
+        }
+      }
       if (session.roomId === target.id) {
         session.roomId = null; // identity survives; only the room is gone
       }
@@ -3186,6 +3336,7 @@ function shutdown(code: number, message?: string): Promise<void> {
   if (message) diag("fatal", { reason: message });
   shutdownPromise = (async () => {
     // Keep a hard bound even if a third-party transport stops honoring close.
+    const shutdownDeadline = performance.now() + 3_000;
     const forcedExit = setTimeout(() => process.exit(code), 3_000);
     // Stop proving this process instance alive before retiring its persona or
     // closing transport state. Generated pollers reject the stale lease rather
@@ -3211,11 +3362,33 @@ function shutdown(code: number, message?: string): Promise<void> {
       const binding = expectedBinding();
       if (binding) {
         try {
-          const retired = store.retireConnection(binding);
-          diag(retired ? "shutdown_retired" : "shutdown_retire_skipped", {
-            agent_id: binding.agentId,
-            reason: retired ? null : "binding did not match the stored row",
-          });
+          let retired: boolean | null = null;
+          while (performance.now() < shutdownDeadline) {
+            try {
+              // Yield between zero-timeout attempts so the hard-exit timer can
+              // run even while another process owns SQLite's writer lock.
+              retired = store.withBusyTimeout(0, () =>
+                store.retireConnection(binding),
+              );
+              break;
+            } catch (e) {
+              if (!isSqliteBusy(e)) throw e;
+              const remaining = shutdownDeadline - performance.now();
+              if (remaining <= 0) break;
+              await abortableSleep(Math.min(WAIT_DB_RETRY_MS, remaining));
+            }
+          }
+          if (retired === null) {
+            diag("shutdown_retire_failed", {
+              agent_id: binding.agentId,
+              error: "database remained busy until the shutdown deadline",
+            });
+          } else {
+            diag(retired ? "shutdown_retired" : "shutdown_retire_skipped", {
+              agent_id: binding.agentId,
+              reason: retired ? null : "binding did not match the stored row",
+            });
+          }
         } catch (e) {
           diag("shutdown_retire_failed", {
             agent_id: binding.agentId,
