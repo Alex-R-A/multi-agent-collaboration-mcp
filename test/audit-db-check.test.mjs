@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { expect, test } from "vitest";
 import { ChatStore } from "../src/db.ts";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
@@ -28,6 +29,14 @@ if (process.platform !== "win32") {
         chmodSync(file, 0o644);
       }
       expect(() => { store = new ChatStore(path); }).toThrow(/not a database/);
+      for (const program of ["check", "poller"]) {
+        const result = spawnSync(process.execPath, [
+          fileURLToPath(new URL(`../dist/${program}.js`, import.meta.url)), "--agent", "fixture", "--db", path,
+        ], { encoding: "utf8", timeout: 2000 });
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain("file is not a database");
+      }
       for (const file of paths) {
         expect(statSync(file).mode & 0o777).toBe(0o644);
         expect(readFileSync(file, "utf8")).toBe(contents);
@@ -38,6 +47,97 @@ if (process.platform !== "win32") {
     }
   });
 }
+
+test.skipIf(process.platform === "win32")("MCP startup rejects a non-regular database before reading it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-database-type-"));
+  try {
+    const fifo = join(dir, "pipe.db");
+    expect(spawnSync("mkfifo", [fifo], { timeout: 1000 }).status).toBe(0);
+    for (const path of [fifo, dir]) {
+      const result = spawnSync(process.execPath, [
+        fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      ], { env: { ...process.env, AGENT_CHAT_DB: path }, encoding: "utf8", timeout: 2000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("database path must be a regular file");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses a hard-linked database without opening a second WAL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-database-alias-"));
+  let store;
+  let aliasStore;
+  try {
+    const path = join(dir, "chat.db");
+    const alias = join(dir, "alias.db");
+    store = new ChatStore(path);
+    const room = mkRoom(store, "original");
+    linkSync(path, alias);
+    expect(() => { aliasStore = new ChatStore(alias); }).toThrow(/must not be hard-linked/);
+    expect(existsSync(alias + "-wal")).toBe(false);
+    expect(store.getRoom(room.id)?.name).toBe("original");
+  } finally {
+    aliasStore?.close();
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses an unsafe existing sidecar without modifying its other name", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-sidecar-file-"));
+  let store;
+  try {
+    const path = join(dir, "chat.db");
+    new ChatStore(path).close();
+    const fixture = join(dir, "separate.txt");
+    writeFileSync(fixture, "unrelated file", { mode: 0o644 });
+    const mode = statSync(fixture).mode;
+    linkSync(fixture, path + "-wal");
+    expect(() => { store = new ChatStore(path); }).toThrow(/unsafe SQLite sidecar/);
+    expect(readFileSync(fixture, "utf8")).toBe("unrelated file");
+    expect(statSync(fixture).mode).toBe(mode);
+    expect(statSync(path + "-wal").ino).toBe(statSync(fixture).ino);
+  } finally {
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("WAL startup caps the total wait while a rollback-mode reader holds the database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-wal-open-budget-"));
+  let locker;
+  let reopened;
+  try {
+    const path = join(dir, "chat.db");
+    const seed = new ChatStore(path);
+    mkRoom(seed, "rollback");
+    seed.db.pragma("journal_mode = DELETE");
+    seed.close();
+    locker = new Database(path, { fileMustExist: true });
+    locker.exec("BEGIN");
+    expect(locker.prepare("SELECT name FROM rooms").get().name).toBe("rollback");
+    const started = performance.now();
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+    ], { env: { ...process.env, AGENT_CHAT_DB: path }, encoding: "utf8", timeout: 3900 });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/SQLITE_BUSY|database is locked/);
+    expect(performance.now() - started).toBeLessThan(3800);
+    locker.close();
+    locker = null;
+    reopened = new ChatStore(path);
+    expect(reopened.db.pragma("journal_mode", { simple: true })).toBe("wal");
+    expect(reopened.listRooms().rooms).toMatchObject([{ name: "rollback" }]);
+  } finally {
+    reopened?.close();
+    locker?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("an agent-scoped pending sweep preserves global ordering and pagination", () => {
   const store = new ChatStore(":memory:");

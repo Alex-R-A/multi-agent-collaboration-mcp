@@ -18,7 +18,7 @@ import Database from "better-sqlite3";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { directedAt } from "./db.js";
+import { checkedDatabasePath, directedAt } from "./db.js";
 
 type Args = {
   room?: string;
@@ -132,6 +132,9 @@ if (args.since !== undefined && args.room === undefined) {
 if (args.mentionsOnly && !args.agent) {
   fail("--mentions-only requires --agent");
 }
+if (args.room && args.since === undefined && !args.agent) {
+  fail("--agent is required unless --since is given");
+}
 
 const path = resolveDbPath(args.db);
 if (!existsSync(path)) fail(`db not found: ${path}`);
@@ -143,7 +146,7 @@ try {
   // Read-write open (not readonly): readonly connections to a WAL database fail
   // when the -wal/-shm sidecars are absent. query_only enforces the read-only
   // contract structurally instead of by convention.
-  const db = new Database(path);
+  const db = new Database(checkedDatabasePath(path), { fileMustExist: true });
   db.pragma("busy_timeout = 2000");
   db.pragma("query_only = ON");
 
@@ -302,9 +305,6 @@ try {
     process.exit(hasUpdates ? 0 : 1);
   }
 
-  if (args.since === undefined && !args.agent) {
-    fail("--agent is required unless --since is given");
-  }
   const roomRef = args.room;
   if (!roomRef) fail("--room is required for a scoped probe");
   // Room resolution, baseline, and counts share one snapshot. Resolving before

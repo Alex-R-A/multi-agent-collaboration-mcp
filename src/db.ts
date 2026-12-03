@@ -1,5 +1,8 @@
 import Database from "better-sqlite3";
-import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, openSync, readSync } from "node:fs";
+import {
+  chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync,
+  mkdirSync, openSync, readSync, realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { assertWellFormedUtf16, assertWellFormedJsonValue } from "./unicode.js";
@@ -724,16 +727,72 @@ function chmodBestEffort(path: string, mode: number): void {
   } catch {}
 }
 
+const CHECK_OPEN_FLAGS =
+  constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+const SQLITE_FILE_HEADER = Buffer.from("SQLite format 3\0");
+
+/** Preflight before SQLite can open or clean up neighboring files. */
+export function checkedDatabasePath(path: string): string {
+  const filename = realpathSync(path);
+  const named = lstatSync(filename, { bigint: true });
+  if (!named.isFile()) throw new Error("database path must be a regular file");
+  const fd = openSync(filename, CHECK_OPEN_FLAGS);
+  try {
+    const file = fstatSync(fd, { bigint: true });
+    if (!file.isFile() || file.dev !== named.dev || file.ino !== named.ino) {
+      throw new Error("database path changed during preflight");
+    }
+    if (file.nlink !== 1n) throw new Error("database file must not be hard-linked");
+    const header = Buffer.alloc(SQLITE_FILE_HEADER.length);
+    const bytes = readSync(fd, header, 0, header.length, 0);
+    if (file.size !== 0n && (bytes !== header.length || !header.equals(SQLITE_FILE_HEADER))) {
+      throw new Error("file is not a database");
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const uid = process.getuid?.();
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const sidecar = lstatSync(filename + suffix, { throwIfNoEntry: false });
+    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1 || (uid !== undefined && sidecar.uid !== uid))) {
+      throw new Error(`unsafe SQLite sidecar: ${filename + suffix}`);
+    }
+  }
+  return filename;
+}
+
+function chmodDatabaseFile(path: string): void {
+  // Apply chmod to the verified descriptor rather than resolving the name
+  // again. A sidecar can disappear between WAL activity and this cleanup.
+  try {
+    const fd = openSync(path, CHECK_OPEN_FLAGS);
+    try {
+      const file = fstatSync(fd);
+      const uid = process.getuid?.();
+      if (file.isFile() && file.nlink === 1 && (uid === undefined || file.uid === uid)) {
+        fchmodSync(fd, 0o600);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {}
+}
+
 function enableWalWithRetry(db: Database.Database): void {
   // Switching a brand-new rollback-journal file to WAL needs an exclusive
   // lock, and SQLite can return SQLITE_BUSY here WITHOUT consulting the
-  // busy handler (better-sqlite3's default 5s timeout does not cover this
+  // busy handler (better-sqlite3's default timeout does not cover this
   // path), so two fresh processes racing to convert the same file
   // intermittently crashed on startup (reproduced ~1 in 24 synchronized
   // opens). This is a STARTUP RACE, not a compatibility path: retry with a
   // short synchronous backoff and the loser finds the file already in WAL
   // and succeeds immediately. A no-op on already-WAL files, i.e. every
   // startup after the first.
+  // The retry loop owns the entire two-second budget. Letting SQLite apply
+  // its ordinary busy timeout on each try would multiply the startup delay.
+  const deadline = performance.now() + 2_000;
+  const sleepWord = new Int32Array(new SharedArrayBuffer(4));
+  db.pragma("busy_timeout = 0");
   for (let attempt = 1; ; attempt++) {
     try {
       db.pragma("journal_mode = WAL");
@@ -744,11 +803,11 @@ function enableWalWithRetry(db: Database.Database): void {
       // plausible in exactly this conversion race), and all of them mean
       // the same thing here: someone else holds the file, try again.
       const code = (e as { code?: string }).code ?? "";
-      if (attempt >= 20 || !code.startsWith("SQLITE_BUSY")) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || !code.startsWith("SQLITE_BUSY")) {
         throw e;
       }
-      // Synchronous sleep (constructor context); ~4.75s worst-case total.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
+      Atomics.wait(sleepWord, 0, 0, Math.min(remaining, 25 * attempt, 200));
     }
   }
 }
@@ -761,7 +820,9 @@ export class ChatStore {
     this.path = path;
     // Match better-sqlite3's trimmed filenames and anonymous database forms.
     const filePath = path.trim();
-    if (filePath !== "" && filePath !== ":memory:") {
+    const anonymous = filePath === "" || filePath === ":memory:";
+    let sqlitePath = filePath;
+    if (!anonymous) {
       // Owner-only: chat content is not for other local users. Tighten only
       // what is OURS: the database file and its WAL sidecars, and a directory
       // ONLY IF WE CREATED IT. An earlier version chmod'd dirname(path)
@@ -783,30 +844,19 @@ export class ChatStore {
         closeSync(fd);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        // Even closing an invalid SQLite handle can remove WAL/SHM-named
-        // neighbors. Reject unrelated nonempty files before SQLite sees them.
-        const fd = openSync(filePath, "r");
-        try {
-          const header = Buffer.alloc(16);
-          const bytes = readSync(fd, header, 0, header.length, 0);
-          if (bytes !== 0 && (bytes !== header.length || !header.equals(Buffer.from("SQLite format 3\0")))) {
-            throw new Error("file is not a database");
-          }
-        } finally {
-          closeSync(fd);
-        }
       }
+      sqlitePath = checkedDatabasePath(filePath);
     }
-    this.db = new Database(path);
+    this.db = new Database(sqlitePath, { fileMustExist: !anonymous });
     try {
       enableWalWithRetry(this.db);
       this.db.pragma("busy_timeout = 5000");
       this.db.pragma("foreign_keys = ON");
       // Initialize the current schema atomically and serialize concurrent starts.
       this.db.transaction(() => this.initializeSchema()).immediate();
-      if (filePath !== "" && filePath !== ":memory:") {
-        for (const p of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
-          if (existsSync(p)) chmodBestEffort(p, 0o600);
+      if (!anonymous) {
+        for (const p of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-shm`]) {
+          chmodDatabaseFile(p);
         }
       }
     } catch (error) {

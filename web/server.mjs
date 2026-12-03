@@ -14,7 +14,10 @@
 //   DB:   AGENT_CHAT_DB           (default ~/.agent-chat-mcp/chat.db)
 
 import { createServer } from "node:http";
-import { readFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, fstatSync, lstatSync, openSync,
+  readFileSync, readSync, realpathSync, statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,8 +80,40 @@ let dbFile = null;
 
 function currentDbFile() {
   const path = realpathSync(DB_PATH);
-  const { dev, ino } = statSync(path, { bigint: true });
+  const file = statSync(path, { bigint: true });
+  if (!file.isFile() || file.nlink !== 1n) {
+    throw new Error("database path must be a regular file without hard links");
+  }
+  const { dev, ino } = file;
   return { path, dev, ino };
+}
+
+// Mirror the TypeScript preflight without requiring built output just to
+// start the viewer. SQLite can touch journals even on an invalid open.
+function checkDbFiles(file) {
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(file.path, flags);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== file.dev || stat.ino !== file.ino) {
+      throw new Error("database path changed during preflight");
+    }
+    const signature = Buffer.from("SQLite format 3\0");
+    const header = Buffer.alloc(signature.length);
+    const bytes = readSync(fd, header, 0, header.length, 0);
+    if (stat.size !== 0n && (bytes !== header.length || !header.equals(signature))) {
+      throw new Error("file is not a database");
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const uid = process.getuid?.();
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const sidecar = lstatSync(file.path + suffix, { throwIfNoEntry: false });
+    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1 || (uid !== undefined && sidecar.uid !== uid))) {
+      throw new Error(`unsafe SQLite sidecar: ${file.path + suffix}`);
+    }
+  }
 }
 
 function requireCurrentDbFile(file) {
@@ -99,6 +134,7 @@ function getDb() {
   if (db) return db;
   if (!existsSync(DB_PATH)) return null;
   const file = currentDbFile();
+  checkDbFiles(file);
   const reader = new Database(file.path, { fileMustExist: true });
   try {
     requireCurrentDbFile(file);
@@ -299,6 +335,7 @@ function getWriteDb() {
   // An open viewer must never accept a mutation against a replaced file.
   requireCurrentDbFile(dbFile);
   if (wdb) return wdb;
+  checkDbFiles(dbFile);
   // A synchronous busy wait here stalls every HTTP request. Return 503
   // immediately on contention so a later request can retry the mutation.
   const writer = new Database(dbFile.path, { fileMustExist: true, timeout: 0 });

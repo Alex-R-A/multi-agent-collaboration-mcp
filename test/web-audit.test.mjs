@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -574,6 +574,21 @@ test.skipIf(process.platform === "win32").each([false, true])(
     }
   },
 );
+
+test("the viewer rejects a non-database file before SQLite can touch its neighbors", async () => {
+  const path = join(directory, "not-a-database");
+  const files = [path, path + "-wal", path + "-shm"];
+  for (const file of files) writeFileSync(file, "fixture file");
+  const viewer = await startViewer(path);
+  try {
+    const response = await fetch(viewer.url + "/api/rooms");
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toContain("file is not a database");
+    for (const file of files) expect(readFileSync(file, "utf8")).toBe("fixture file");
+  } finally {
+    await stopViewer(viewer.child);
+  }
+});
 
 test.each([false, true])("a poll from zero starts at the head with size trimming=%s", async (trimmed) => {
   const burst = mkRoom(store, `burst-${trimmed}`);

@@ -10,13 +10,13 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  realpathSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { checkedDatabasePath } from "./db.js";
 
 type Args = {
   agent: string;
@@ -305,9 +305,9 @@ try {
   }
   // Canonicalize symlinks before deriving the singleton key, so aliases of
   // the same SQLite file cannot acquire separate watcher locks.
-  const path = realpathSync(requestedPath);
+  const path = checkedDatabasePath(requestedPath);
 
-  database = new Database(path);
+  database = new Database(path, { fileMustExist: true });
   database.pragma("busy_timeout = 2000");
   // A GENERATED runtime watcher -- one this server's wait_for_messages handed
   // out, identified by carrying --owner-pid -- refreshes its

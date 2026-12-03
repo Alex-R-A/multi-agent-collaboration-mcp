@@ -1,6 +1,8 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -23,9 +25,19 @@ describe("CLI argument validation for check", () => {
     expect(emptyAgent.status).toBe(2);
     expect(emptyAgent.stderr).toContain("requires a non-empty value");
 
-    const missingAgent = run(CHECK, ["--room", "main"]);
-    expect(missingAgent.status).toBe(2);
-    expect(missingAgent.stderr).toContain("--agent is required");
+    const dir = mkdtempSync(join(tmpdir(), "aichat-argument-check-"));
+    try {
+      const missing = join(dir, "missing.db");
+      const missingAgent = run(CHECK, ["--room", "main", "--db", missing]);
+      expect(missingAgent.status).toBe(2);
+      expect(missingAgent.stderr).toContain("--agent is required");
+      const absent = run(CHECK, ["--room", "main", "--since", "0", "--db", missing]);
+      expect(absent.status).toBe(2);
+      expect(absent.stderr).toContain("db not found");
+      expect(existsSync(missing)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
 
     const mentionsOnlyNeedsAgent = run(CHECK, ["--mentions-only", "--room", "main"]);
     expect(mentionsOnlyNeedsAgent.status).toBe(2);
