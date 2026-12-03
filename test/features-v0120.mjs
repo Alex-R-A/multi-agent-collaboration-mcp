@@ -694,11 +694,11 @@ const mcpFixtureRun = (async () => {
   check(
     "P3 claim/list can target another joined room without changing active room",
     claimed.data.granted === true && claimed.data.room_id === otherRoom &&
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(claimed.data.expires_at) &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(claimed.data.expires_at) &&
       listedOther.data.room_id === otherRoom &&
       listedOther.data.claims.some((c) =>
         c.key === "probe:cross-room" &&
-        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(c.expires_at),
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(c.expires_at),
       ) &&
       listedActive.data.room_name === "mcp-priority" &&
       !listedActive.data.claims.some((c) => c.key === "probe:cross-room"),

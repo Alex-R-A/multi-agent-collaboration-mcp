@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
 import { mkHuman } from "./persona-helpers.mjs";
 import { ChatStore, DEFAULT_MAX_BYTES, MAX_LIST_ROOMS, MAX_RECIPIENT_IDS } from "../src/db.ts";
 
@@ -179,6 +183,74 @@ describe("ChatStore edge behavior", () => {
       ).toEqual({ released: true, key: "claim:exclusive" });
       expect(store.listClaims(room.id).total).toBe(0);
     });
+  });
+
+  it("distinguishes an expired reacquisition from a live renewal", () => {
+    withStore((store) => {
+      const id = identifyPersona(store, "renewal").persona.id;
+      const room = store.createRoom("renewal", null, null, id);
+      store.joinRoom(room.id, id);
+      const acquire = (key) => store.claimResource(room.id, key, id, 60, null);
+      expect(acquire("first")).toMatchObject({ granted: true, renewed: false });
+      expect(acquire("first")).toMatchObject({ granted: true, renewed: true });
+      expect(acquire("second")).toMatchObject({ granted: true, renewed: false });
+      store.db.prepare("UPDATE claims SET expires_at = datetime('now', '-1 second')").run();
+      expect(store.listClaims(room.id)).toMatchObject({ claims: [], total: 0 });
+      expect(store.db.prepare("SELECT count(*) AS n FROM claims").get().n).toBe(2);
+      expect(acquire("first")).toMatchObject({ granted: true, renewed: false });
+      expect(store.db.prepare("SELECT key FROM claims ORDER BY key").all()).toEqual([{ key: "first" }]);
+    });
+  });
+
+  it("a one-second claim includes the fraction of the second in which it was granted", async () => {
+    const store = new ChatStore(":memory:");
+    try {
+      const holder = identifyPersona(store, "claim-holder").persona.id;
+      const peer = identifyPersona(store, "claim-peer").persona.id;
+      const room = store.createRoom("claim-precision", null, null, holder);
+      store.joinRoom(room.id, holder);
+      store.joinRoom(room.id, peer);
+      let grantedAt;
+      await vi.waitFor(() => {
+        grantedAt = Date.now();
+        expect(grantedAt % 1000).toBeGreaterThanOrEqual(250);
+        expect(grantedAt % 1000).toBeLessThan(800);
+      }, { timeout: 1600, interval: 20 });
+      const grant = store.claimResource(room.id, "short", holder, 1, null);
+      expect(grant.granted).toBe(true);
+      expect(Date.parse(grant.expires_at) - grantedAt).toBeGreaterThanOrEqual(1000);
+      expect(store.claimResource(room.id, "short", peer, 1, null)).toMatchObject({
+        granted: false, holder, expires_at: grant.expires_at, expires_in_seconds: 1,
+      });
+      expect(store.listClaims(room.id).claims[0]?.expires_at).toBe(grant.expires_at);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("lists claims under a concurrent writer using one expiry cutoff without changing rows", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aichat-claims-reader-"));
+    let store;
+    let blocker;
+    try {
+      const path = join(dir, "chat.db");
+      store = new ChatStore(path);
+      const id = identifyPersona(store, "claims-reader").persona.id;
+      const room = store.createRoom("claims-reader", null, null, id);
+      store.joinRoom(room.id, id);
+      for (const key of ["expired", "held"]) store.claimResource(room.id, key, id, 60, null);
+      store.db.prepare("UPDATE claims SET expires_at = datetime('now', '-1 second') WHERE key = 'expired'").run();
+      blocker = new Database(path, { fileMustExist: true });
+      blocker.exec("BEGIN IMMEDIATE");
+      const listing = store.listClaims(room.id);
+      expect(listing.total).toBe(1);
+      expect(listing.claims.map(({ key }) => key)).toEqual(["held"]);
+      expect(store.db.prepare("SELECT count(*) AS n FROM claims").get().n).toBe(2);
+    } finally {
+      blocker?.close();
+      store?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("orders and filters unread room summaries", () => {

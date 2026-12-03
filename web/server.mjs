@@ -299,10 +299,11 @@ function getWriteDb() {
   // An open viewer must never accept a mutation against a replaced file.
   requireCurrentDbFile(dbFile);
   if (wdb) return wdb;
-  const writer = new Database(dbFile.path, { fileMustExist: true });
+  // A synchronous busy wait here stalls every HTTP request. Return 503
+  // immediately on contention so a later request can retry the mutation.
+  const writer = new Database(dbFile.path, { fileMustExist: true, timeout: 0 });
   try {
     requireCurrentDbFile(dbFile);
-    writer.pragma("busy_timeout = 5000");
     writer.pragma("foreign_keys = ON");
     wdb = writer;
     return wdb;

@@ -4282,8 +4282,8 @@ export class ChatStore {
       const row = this.db
         .prepare(
           `SELECT agent_id, note,
-                  strftime('%Y-%m-%dT%H:%M:%SZ', expires_at) AS expires_at,
-                  (unixepoch(expires_at) - unixepoch('now')) AS remaining
+                  strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
+                  ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
            FROM claims WHERE room_id = ? AND key = ?`,
         )
         .get(roomId, key) as
@@ -4304,10 +4304,15 @@ export class ChatStore {
           expires_in_seconds: row.remaining,
         };
       }
+      // Claim writes already hold the writer lock. The read-only listing
+      // filters expired rows without taking that lock or deleting anything.
+      this.db
+        .prepare("DELETE FROM claims WHERE room_id = ? AND expires_at <= strftime('%Y-%m-%d %H:%M:%f', 'now')")
+        .run(roomId);
       this.db
         .prepare(
           `INSERT INTO claims (room_id, key, agent_id, note, expires_at)
-           VALUES (?, ?, ?, ?, datetime('now', '+' || ? || ' seconds'))
+           VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now', '+' || ? || ' seconds'))
            ON CONFLICT(room_id, key) DO UPDATE SET
              agent_id = excluded.agent_id, note = excluded.note,
              expires_at = excluded.expires_at, updated_at = datetime('now')`,
@@ -4315,7 +4320,7 @@ export class ChatStore {
         .run(roomId, key, agentId, note, ttlSeconds);
       const { expires_at } = this.db
         .prepare(
-          `SELECT strftime('%Y-%m-%dT%H:%M:%SZ', expires_at) AS expires_at
+          `SELECT strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at
            FROM claims WHERE room_id = ? AND key = ?`,
         )
         .get(roomId, key) as { expires_at: string };
@@ -4323,7 +4328,7 @@ export class ChatStore {
         granted: true as const,
         key,
         expires_at,
-        renewed: row !== undefined && row.agent_id === agentId,
+        renewed: row !== undefined && row.remaining > 0 && row.agent_id === agentId,
       };
     });
     return tx.immediate();
@@ -4343,7 +4348,7 @@ export class ChatStore {
       const row = this.db
         .prepare(
           `SELECT agent_id,
-                  (unixepoch(expires_at) - unixepoch('now')) AS remaining
+                  ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
            FROM claims WHERE room_id = ? AND key = ?`,
         )
         .get(roomId, key) as
@@ -4371,7 +4376,7 @@ export class ChatStore {
    *  OFFSET after it and skips a still-live claim; `key > afterKey` is immune to
    *  that (keys are unique per room and are the sort key). Notes are cut to
    *  listing previews and the whole response is trimmed to a serialized-size
-   *  budget. Expired rows are pruned in passing; `total` is the active count. */
+   *  budget. The listing is read-only, and `total` is the active count. */
   listClaims(
     roomId: number,
     limit = 200,
@@ -4393,11 +4398,9 @@ export class ChatStore {
     const lim = Math.max(1, Math.floor(limit));
     const tx = this.db.transaction(() => {
       this.requireRoom(roomId);
-      this.db
-        .prepare(
-          "DELETE FROM claims WHERE room_id = ? AND expires_at <= datetime('now')",
-        )
-        .run(roomId);
+      const { cutoff } = this.db
+        .prepare("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now') AS cutoff")
+        .get() as { cutoff: string };
       // Fetch one MORE than asked to detect a further page without a tail COUNT.
       // key > afterKey is the keyset cursor; afterKey need not still exist (a
       // plain string comparison), so a since-expired cursor key is harmless.
@@ -4406,11 +4409,12 @@ export class ChatStore {
           `SELECT key, agent_id AS holder,
                   substr(note, 1, ${PREVIEW}) AS note,
                   CASE WHEN length(note) > ${PREVIEW} THEN 1 ELSE 0 END AS note_cut,
-                  strftime('%Y-%m-%dT%H:%M:%SZ', expires_at) AS expires_at,
-                  (unixepoch(expires_at) - unixepoch('now')) AS expires_in_seconds
-           FROM claims WHERE room_id = ? AND key > ? ORDER BY key LIMIT ?`,
+                  strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
+                  ceil(unixepoch(expires_at, 'subsec') - unixepoch(@cutoff, 'subsec')) AS expires_in_seconds
+           FROM claims WHERE room_id = @room AND key > @after AND expires_at > @cutoff
+           ORDER BY key LIMIT @limit`,
         )
-        .all(roomId, afterKey, lim + 1) as {
+        .all({ room: roomId, after: afterKey, cutoff, limit: lim + 1 }) as {
         key: string;
         holder: string;
         note: string | null;
@@ -4419,8 +4423,8 @@ export class ChatStore {
         expires_in_seconds: number;
       }[];
       const { c: total } = this.db
-        .prepare("SELECT COUNT(*) AS c FROM claims WHERE room_id = ?")
-        .get(roomId) as { c: number };
+        .prepare("SELECT COUNT(*) AS c FROM claims WHERE room_id = ? AND expires_at > ?")
+        .get(roomId, cutoff) as { c: number };
       const hasMore = rows.length > lim;
       const page = hasMore ? rows.slice(0, lim) : rows;
       const mapped = page.map((r) => {
@@ -4441,7 +4445,7 @@ export class ChatStore {
         ...(sizeTrimmed ? { size_trimmed: true } : {}),
       };
     });
-    return tx.immediate();
+    return tx.deferred();
   }
 
   close(): void {

@@ -117,11 +117,15 @@ try {
     locker.inTransaction,
     { inTransaction: locker.inTransaction },
   );
+  const busyStarted = performance.now();
   const busy = await post(base, "/api/join", {
     room: roomId,
     base_name: "contended",
     operation_id: busyOperation,
   });
+  const busyMs = performance.now() - busyStarted;
+  const readWhileLocked = await fetch(`${base}/api/rooms`, { signal: AbortSignal.timeout(1500) });
+  await readWhileLocked.json();
   const busyRows = locker
     .prepare(
       "SELECT COUNT(*) AS c FROM human_allocations WHERE operation_id = ?",
@@ -133,6 +137,11 @@ try {
       /locked|busy/i.test(busy.data.error) &&
       busyRows === 0,
     { busy, busyRows },
+  );
+  check(
+    "a contended write returns promptly and reads stay available under the lock",
+    busyMs < 1500 && readWhileLocked.status === 200,
+    { busyMs, readStatus: readWhileLocked.status },
   );
   locker.exec("ROLLBACK");
   locker.close();
