@@ -5,7 +5,7 @@
 // - surrogate-safe truncation: previews and offset paging never emit a lone
 //   surrogate; offset walks still reassemble bodies exactly
 // - truthful byte_limited on a lone oversized head row
-// - prune: keepLast clamp, blocking-marker min_read_seq, soft-left refusal
+// - prune: valid keepLast, blocking-marker min_read_seq, soft-left refusal
 // - LIKE wildcard escaping in the agent filter
 // - crossing reports honor the persona's per-room read markers
 // - supersede chains: latest-wins, and pruning old links never breaks reads
@@ -118,7 +118,7 @@ const check = (n, c, x) => {
   s.close();
 }
 
-// --- prune: keepLast clamp + soft-left refusal + blocking min ------------------
+// --- prune: keepLast validation + soft-left refusal + blocking min -------------
 {
   const s = new ChatStore(":memory:");
   const r = mkRoom(s, "r", null, null).id;
@@ -140,11 +140,14 @@ const check = (n, c, x) => {
     refused.min_read_seq === 3,
     refused,
   );
-  const clamped = s.pruneMessages(r, "author", 0, true);
+  expect(() => s.pruneMessages(r, "author", 0, true)).toThrow(/keep_last/);
+  expect(s.readHistory(r, 20).messages).toHaveLength(10);
+  const pruned = s.pruneMessages(r, "author", 1, true);
+  const posted = s.postMessage(r, "author", "after prune", "text", null, null, null);
   check(
-    "keepLast=0 clamps to keeping the newest message (seq monotonicity)",
-    clamped.kept === 1 && clamped.deleted === 9,
-    clamped,
+    "keeping one message preserves sequence monotonicity",
+    pruned.kept === 1 && pruned.deleted === 9 && posted.seq === 11,
+    { pruned, posted },
   );
   s.close();
 }
