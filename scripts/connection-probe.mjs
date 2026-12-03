@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { BoundedLineTransform } from "../dist/bounded-lines.js";
 
 const connectionId = randomUUID();
 const probeStartedAt = new Date().toISOString();
@@ -17,6 +18,9 @@ const MAX_STRING_CHARS = 2_000;
 const MAX_ARRAY_ITEMS = 100;
 const MAX_OBJECT_KEYS = 100;
 const MAX_DEPTH = 6;
+// The probe only reports small diagnostics. Bound the complete JSON frame
+// before parsing or enumerating an arbitrarily wide metadata object.
+const MAX_PROBE_FRAME_BYTES = 256 * 1024;
 
 function fingerprint(value) {
   return createHash("sha256").update(String(value)).digest("hex");
@@ -56,9 +60,17 @@ function sanitize(value, depth = 0) {
     return entries;
   }
   if (typeof value === "object") {
-    const entries = Object.entries(value);
-    const safe = {};
-    for (const [key, entry] of entries.slice(0, MAX_OBJECT_KEYS)) {
+    const safe = Object.create(null);
+    let count = 0;
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (count++ === MAX_OBJECT_KEYS) {
+        let marker = "_truncated_keys";
+        while (Object.hasOwn(safe, marker)) marker += "_";
+        safe[marker] = true;
+        break;
+      }
+      const entry = value[key];
       safe[key] = SENSITIVE_KEY.test(key)
         ? {
             redacted: true,
@@ -67,9 +79,6 @@ function sanitize(value, depth = 0) {
             ),
           }
         : sanitize(entry, depth + 1);
-    }
-    if (entries.length > MAX_OBJECT_KEYS) {
-      safe._truncated_keys = entries.length - MAX_OBJECT_KEYS;
     }
     return safe;
   }
@@ -134,7 +143,6 @@ server.registerTool(
                 probe_started_at: probeStartedAt,
                 working_directory: process.cwd(),
                 executable: process.execPath,
-                argv: sanitize(process.argv),
                 title: process.title,
                 node_version: process.version,
                 platform: process.platform,
@@ -196,19 +204,31 @@ server.registerTool(
 );
 
 let shutdownPromise;
+const input = new BoundedLineTransform(MAX_PROBE_FRAME_BYTES);
 function shutdown(exitCode) {
   if (shutdownPromise) return shutdownPromise;
   process.exitCode = exitCode;
+  process.stdin.unpipe(input);
+  process.stdin.destroy();
+  input.destroy();
   shutdownPromise = server.close().catch(() => undefined);
   return shutdownPromise;
 }
 
-process.stdin.once("end", () => void shutdown(0));
+input.once("error", (error) => {
+  process.stderr.write(`connection probe failed: ${error.message}\n`);
+  void shutdown(1);
+});
+input.once("end", () => void shutdown(0));
+process.stdin.once("error", (error) => input.destroy(error));
+process.stdout.once("error", () => void shutdown(1));
+process.stderr.once("error", () => void shutdown(1));
 process.once("SIGINT", () => void shutdown(130));
 process.once("SIGTERM", () => void shutdown(143));
 
 try {
-  await server.connect(new StdioServerTransport());
+  await server.connect(new StdioServerTransport(input, process.stdout));
+  process.stdin.pipe(input);
   process.stderr.write(
     `connection probe ready (connection_id: ${connectionId}, pid: ${process.pid})\n`,
   );

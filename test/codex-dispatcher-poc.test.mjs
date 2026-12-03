@@ -3,9 +3,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
-import readline from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
 import { windowsJobLaunch } from "../scripts/windows-job.mjs";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
@@ -30,9 +30,9 @@ const CodexWorker = Function(
   `"use strict";\n${sourceBetween("class CodexWorker", "function deliveryPrompt(roomId)")}\nreturn CodexWorker;`,
 )();
 const makeClient = (child, spawnChild = () => child, platform = process.platform, launchWindows = windowsJobLaunch) => Function(
-  "spawn", "readline", "process", "windowsJobLaunch",
+  "spawn", "BoundedLineTransform", "process", "windowsJobLaunch",
   `"use strict";\n${sourceBetween("class AppServerClient", "class CodexWorker")}\nreturn AppServerClient;`,
-)(spawnChild, readline, new Proxy(process, {
+)(spawnChild, BoundedLineTransform, new Proxy(process, {
   get: (target, key) => key === "platform" ? platform : Reflect.get(target, key),
 }), launchWindows);
 
@@ -201,6 +201,46 @@ test("dispatcher follows every target page using the target filter", async () =>
   expect(dispatcher.dispatches.map((entry) => entry.key)).toEqual(["1:1", "2:1"]);
 });
 
+test("dispatcher sends one notice if a room moves between pending pages", async () => {
+  const store = { pendingDirected(_limit, after) {
+    return after
+      ? { pending: [{ room_id: 1, room_name: "line\nfeed", oldest_seq: 4 }] }
+      : { pending: [{ room_id: 1, room_name: "line\nfeed", oldest_seq: 2 }], next_after: { room_id: 1 } };
+  } };
+  const worker = makeWorker();
+  const log = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  const dispatcher = new Dispatcher({ store, worker, agentId: "target", retainDiagnostics: true });
+  await dispatcher.tick();
+  expect(dispatcher.dispatches.map(({ key }) => key)).toEqual(["1:4"]);
+  expect(log.mock.calls[0][0]).toContain('room="line\\nfeed"');
+  expect(log.mock.calls[0][0].split("\n")).toHaveLength(2);
+});
+
+test("a rejected room uses its retry budget without blocking another room", async () => {
+  const pending = [
+    { room_id: 1, room_name: "first", oldest_seq: 1 },
+    { room_id: 2, room_name: "second", oldest_seq: 1 },
+  ];
+  const starts = [];
+  const worker = {
+    activeTurnId: null, completedTurns: new Map(),
+    async startTurn(prompt) {
+      const room = Number(prompt.match(/room (\d+)/)?.[1]);
+      starts.push(room);
+      if (room === 1) throw Object.assign(new Error("declined"), { rpcRejected: true });
+      return "accepted";
+    },
+  };
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  const errors = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const dispatcher = new Dispatcher({ store: { pendingDirected: () => ({ pending }) }, worker, agentId: "target" });
+  await dispatcher.tick();
+  await dispatcher.tick();
+  await dispatcher.tick();
+  expect(starts).toEqual([1, 2, 1]);
+  expect(errors.mock.calls.flat().join(" ")).toContain("retry limit reached");
+});
+
 test("completion before start response leaves the worker idle for directed work", async () => {
   let resolveStart;
   const methods = [];
@@ -327,6 +367,72 @@ test("close clears its timer when the child exits immediately", async () => {
   expect(vi.getTimerCount()).toBe(0);
 });
 
+test.each(["null", "[]", "42", '"status"'])("invalid protocol value %s fails pending calls cleanly", async (line) => {
+  const child = fakeChild();
+  const client = new (makeClient(child))({ cwd: ROOT, env: {} });
+  try {
+    const pending = expect(client.request("initialize")).rejects.toThrow("non-object protocol message");
+    child.stdout.write(line + "\n");
+    await pending;
+    expect((await client.failure).message).toContain("non-object protocol message");
+  } finally {
+    await client.close();
+  }
+});
+
+test("dispatcher bounds partial output and reports a closed response stream", async () => {
+  const overflowing = fakeChild();
+  const first = new (makeClient(overflowing))({ cwd: ROOT, env: {}, maxFrameBytes: 32 });
+  try {
+    const pending = expect(first.request("initialize")).rejects.toThrow("32-byte limit");
+    overflowing.stdout.write(" ".repeat(25));
+    overflowing.stdout.write(" ".repeat(8));
+    await pending;
+    expect((await first.failure).message).toContain("32-byte limit");
+  } finally {
+    await first.close();
+  }
+  const closed = fakeChild();
+  const second = new (makeClient(closed))({ cwd: ROOT, env: {} });
+  try {
+    const request = second.request("initialize");
+    closed.stdout.end('{"id":1,"result":{"ok":true}}\n');
+    await expect(request).resolves.toEqual({ ok: true });
+    expect((await second.failure).message).toContain("output closed");
+    await expect(second.request("thread/start")).rejects.toThrow("output closed");
+  } finally {
+    await second.close();
+  }
+});
+
+test("approval diagnostics remain bounded and preserve the allowed empty form", async () => {
+  const child = fakeChild();
+  const client = new (makeClient(child))({ cwd: ROOT, env: {} });
+  const notes = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const replies = [];
+  child.stdin.on("data", (data) => replies.push(JSON.parse(data.toString())));
+  const meta = { codex_approval_kind: "mcp_tool_call", tool_name: "whoami" };
+  try {
+    const approval = (_meta, properties, id) => child.stdout.write(JSON.stringify({
+      id, method: "mcpServer/elicitation/request", params: {
+        serverName: "agent-chat", mode: "form", requestedSchema: { type: "object", properties }, _meta,
+      },
+    }) + "\n");
+    approval("x".repeat(3000), {}, "bad");
+    approval(meta, "x".repeat(3000), "bad-schema");
+    approval(Object.fromEntries(Array.from({ length: 80 }, (_, i) => [i + "x".repeat(160), 1])), {}, "wide");
+    approval(meta, {}, "good");
+    expect(replies.map(({ result }) => result.action)).toEqual(["decline", "decline", "decline", "accept"]);
+    expect(notes.mock.calls[0][0]).toContain("[invalid metadata]");
+    expect(notes.mock.calls.every(([line]) => line.length < 1600)).toBe(true);
+    const request = client.request("thread/start");
+    child.stdout.write('{"id":1,"error":{"code":-1,"message":"declined"}}\n');
+    await expect(request).rejects.toMatchObject({ rpcRejected: true });
+  } finally {
+    await client.close();
+  }
+});
+
 test("Windows client owns the job wrapper and preserves App Server arguments", async () => {
   const child = fakeChild();
   const spawnChild = vi.fn(() => child);
@@ -382,8 +488,8 @@ function runDispatcher(env, onChild = () => {}) {
     onChild(child);
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).slice(-32_000); });
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-32_000); });
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 5_000);
     child.once("error", (error) => { clearTimeout(timer); rejectPromise(error); });
@@ -445,7 +551,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(result.code).toBe(1);
     expect(result.stdout).toContain("Worker ready");
     expect(result.stdout).toContain("Foreground assignment started");
-    expect(result.stderr).toContain("Codex App Server exited");
+    expect(result.stderr).toMatch(/Codex App Server (?:exited|output closed)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -591,6 +697,93 @@ function processRunning(pid) {
   if (state.error) throw state.error;
   return state.status === 0 && !state.stdout.trim().startsWith("Z");
 }
+
+test.skipIf(process.platform === "win32").each(["SIGHUP", "repeated signals", "closed stdout"])(
+  "dispatcher main reaps a worker tree on %s", async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), "dispatcher-main-stop-"));
+    const path = join(dir, "chat.db");
+    const trace = join(dir, "ready.json");
+    const release = join(dir, "release");
+    let processChild;
+    let workerPid;
+    let descendantPid;
+    let result;
+    try {
+      const store = new ChatStore(path);
+      try {
+        const room = mkRoom(store, "lifecycle");
+        const workerId = mkAgent(store, "z-worker");
+        store.joinRoom(room.id, workerId);
+      } finally {
+        store.close();
+      }
+      const executable = join(dir, "codex");
+      writeFileSync(executable, `#!${process.execPath}
+import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import readline from "node:readline";
+let bootstrapped = false;
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+process.on("SIGTERM", () => {});
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") send({ id: request.id, result: {} });
+  if (request.method === "thread/start") send({ id: request.id, result: { thread: { id: "thread" } } });
+  if (request.method !== "turn/start") return;
+  if (!bootstrapped) {
+    bootstrapped = true;
+    send({ method: "item/completed", params: { threadId: "thread", turnId: "bootstrap", item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=z-worker" } } });
+    send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "bootstrap", status: "completed" } } });
+    send({ id: request.id, result: { turn: { id: "bootstrap" } } });
+    return;
+  }
+  const child = spawn(process.execPath, ["-e", "process.send('ready'); setInterval(() => {}, 1000);"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  child.once("message", () => writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ worker: process.pid, child: child.pid })));
+  const timer = setInterval(() => {
+    if (!existsSync(${JSON.stringify(release)})) return;
+    clearInterval(timer);
+    send({ id: request.id, result: { turn: { id: "foreground" } } });
+  }, 10);
+});
+`);
+      chmodSync(executable, 0o700);
+      result = runDispatcher({ ...process.env, PATH: dir, AGENT_CHAT_DB: path }, (child) => { processChild = child; });
+      await vi.waitFor(() => {
+        const ready = JSON.parse(readFileSync(trace, "utf8"));
+        workerPid = ready.worker;
+        descendantPid = ready.child;
+        expect(processRunning(workerPid) && processRunning(descendantPid)).toBe(true);
+      }, { timeout: 1500, interval: 20 });
+      if (mode === "closed stdout") {
+        processChild.stdout.destroy();
+        writeFileSync(release, "release");
+      } else if (mode === "repeated signals") {
+        processChild.kill("SIGTERM");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        processChild.kill("SIGINT");
+        processChild.kill("SIGTERM");
+      } else {
+        processChild.kill("SIGHUP");
+      }
+      const ended = await result;
+      expect(ended.timedOut).toBe(false);
+      expect(ended.code).toBe(mode === "closed stdout" ? 1 : mode === "SIGHUP" ? 129 : 143);
+      await vi.waitFor(() => {
+        expect(processRunning(workerPid)).toBe(false);
+        expect(processRunning(descendantPid)).toBe(false);
+      }, { timeout: 1500, interval: 20 });
+    } finally {
+      if (processChild?.exitCode === null && processChild?.signalCode === null) processChild.kill("SIGKILL");
+      // Fallback when testing a failed cleanup: the fixture recorded its
+      // process-group leader before the test asked the dispatcher to exit.
+      if (workerPid && (processRunning(workerPid) || processRunning(descendantPid))) {
+        try { process.kill(-workerPid, "SIGKILL"); } catch {}
+      }
+      await result;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test.skipIf(process.platform === "win32").each(["normal", "forced", "already-exited"])("owned process-group cleanup terminates a ready descendant on %s close", async (mode) => {
   const dir = mkdtempSync(join(tmpdir(), "dispatcher-owned-group-"));

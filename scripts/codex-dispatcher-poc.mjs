@@ -5,8 +5,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import readline from "node:readline";
 
+import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
 import { windowsJobLaunch } from "./windows-job.mjs";
 
@@ -75,7 +75,7 @@ function parseArgs(argv) {
 }
 
 class AppServerClient {
-  constructor({ cwd, env, mcpDbPath }) {
+  constructor({ cwd, env, mcpDbPath, maxFrameBytes = 4 * 1024 * 1024 }) {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Set();
@@ -107,8 +107,22 @@ class AppServerClient {
     this.child.stderr.on("data", (chunk) => {
       this.stderr = (this.stderr + chunk).slice(-20_000);
     });
-    this.lines = readline.createInterface({ input: this.child.stdout });
-    this.lines.on("line", (line) => this.receive(line));
+    this.lines = new BoundedLineTransform(maxFrameBytes);
+    this.lines.on("data", (frame) => {
+      try {
+        this.receive(frame.toString("utf8"));
+      } catch (error) {
+        this.fail(error);
+      }
+    });
+    this.lines.once("error", (error) => {
+      this.fail(new Error(`Codex App Server output failed: ${error.message}`));
+    });
+    this.lines.once("end", () => {
+      if (!this.closing) this.fail(new Error("Codex App Server output closed"));
+    });
+    this.child.stdout.once("error", (error) => this.lines.destroy(error));
+    this.child.stdout.pipe(this.lines);
     this.child.once("error", (error) => {
       this.ended = true;
       this.fail(new Error(`Codex App Server failed to start: ${error.message}`));
@@ -142,8 +156,11 @@ class AppServerClient {
     try {
       message = JSON.parse(line);
     } catch {
-      process.stderr.write(`Ignoring non-JSON App Server output: ${line}\n`);
+      process.stderr.write("Ignoring non-JSON App Server output\n");
       return;
+    }
+    if (!AppServerClient.isRecord(message)) {
+      throw new Error("Codex App Server returned a non-object protocol message");
     }
     if (message.method !== undefined) {
       if (message.id !== undefined) {
@@ -155,10 +172,21 @@ class AppServerClient {
     }
     const entry = this.pending.get(message.id);
     if (!entry) return;
+    if (
+      message.error !== undefined &&
+      (!AppServerClient.isRecord(message.error) ||
+        !Number.isInteger(message.error.code) || typeof message.error.message !== "string")
+    ) throw new Error("Codex App Server returned a malformed error response");
     this.pending.delete(message.id);
     clearTimeout(entry.timer);
-    if (message.error) entry.reject(new Error(`${entry.method}: ${JSON.stringify(message.error)}`));
-    else entry.resolve(message.result);
+    if (message.error !== undefined) {
+      const detail = JSON.stringify(message.error.message.slice(0, 500));
+      entry.reject(Object.assign(new Error(`${entry.method}: ${detail}`), { rpcRejected: true }));
+    } else entry.resolve(message.result);
+  }
+
+  static isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
   }
 
   handleServerRequest(message) {
@@ -172,19 +200,27 @@ class AppServerClient {
       ["Post message", "post_message"],
     ]);
     if (message.method === "mcpServer/elicitation/request") {
-      const meta = message.params?._meta;
+      const rawMeta = message.params?._meta;
+      const meta = AppServerClient.isRecord(rawMeta) ? rawMeta : null;
       const tool =
         typeof meta?.tool_name === "string"
           ? meta.tool_name
           : safeAgentChatToolTitles.get(meta?.tool_title);
       const schema = message.params?.requestedSchema;
       const properties = schema?.properties;
+      let emptyProperties = AppServerClient.isRecord(properties);
+      if (emptyProperties) {
+        for (const key in properties) {
+          if (Object.hasOwn(properties, key)) {
+            emptyProperties = false;
+            break;
+          }
+        }
+      }
       const isEmptyForm =
         (message.params?.mode === "form" || message.params?.mode === "openai/form") &&
         schema?.type === "object" &&
-        properties !== null &&
-        typeof properties === "object" &&
-        Object.keys(properties).length === 0;
+        emptyProperties;
       const isAllowed =
         message.params?.serverName === "agent-chat" &&
         meta?.codex_approval_kind === "mcp_tool_call" &&
@@ -194,11 +230,18 @@ class AppServerClient {
         this.send({ id: message.id, result: { action: "accept", content: {} } });
         return;
       }
-      const target = `${message.params?.serverName ?? "unknown"}/${tool ?? "unknown"}`;
+      const field = (value) => typeof value === "string" ? value.slice(0, 100) : "unknown";
+      const target = `${field(message.params?.serverName)}/${field(tool)}`;
+      const keys = [];
+      for (const key in meta) {
+        if (Object.hasOwn(meta, key)) keys.push(key.slice(0, 80));
+        if (keys.length === 12) break;
+      }
       process.stderr.write(
-        `Refused MCP approval target=${target} kind=${meta?.codex_approval_kind ?? "missing"} ` +
-          `mode=${message.params?.mode ?? "missing"} empty_form=${isEmptyForm} ` +
-          `meta_keys=${Object.keys(meta ?? {}).sort().join(",")}\n`,
+        `Refused MCP approval target=${JSON.stringify(target)} ` +
+          `kind=${JSON.stringify(field(meta?.codex_approval_kind))} ` +
+          `mode=${JSON.stringify(field(message.params?.mode))} empty_form=${isEmptyForm} ` +
+          `meta_keys=${meta ? JSON.stringify(keys) : "[invalid metadata]"}\n`,
       );
       this.send({
         id: message.id,
@@ -289,7 +332,8 @@ class AppServerClient {
       this.signalOwned("SIGTERM");
       if (exited) await exited;
       this.signalOwned("SIGKILL");
-      this.lines.close();
+      this.child.stdout.unpipe(this.lines);
+      this.lines.destroy();
       this.child.stdin.destroy();
       this.child.stdout.destroy();
       this.child.stderr.destroy();
@@ -470,15 +514,18 @@ class Dispatcher {
     if (this.running) return;
     this.running = true;
     try {
-      const matches = [];
+      const matches = new Map();
       let after;
       for (;;) {
         const page = this.store.pendingDirected(100, after, this.agentId);
-        matches.push(...page.pending);
+        for (const entry of page.pending) {
+          const prior = matches.get(entry.room_id);
+          if (!prior || prior.oldest_seq <= entry.oldest_seq) matches.set(entry.room_id, entry);
+        }
         if (!page.next_after) break;
         after = page.next_after;
       }
-      const liveKeys = new Set(matches.map((entry) => `${entry.room_id}:${entry.oldest_seq}`));
+      const liveKeys = new Set(Array.from(matches.values(), (entry) => `${entry.room_id}:${entry.oldest_seq}`));
       for (const [key, delivery] of this.deliveries) {
         if (!liveKeys.has(key)) {
           this.deliveries.delete(key);
@@ -498,23 +545,38 @@ class Dispatcher {
           delivery.failureReported = true;
         }
       }
-      for (const entry of matches) {
+      for (const entry of matches.values()) {
         const key = `${entry.room_id}:${entry.oldest_seq}`;
         const prior = this.deliveries.get(key);
-        if (prior?.turnId) continue;
+        if (prior?.turnId || prior?.failureReported) continue;
         const mode = this.worker.activeTurnId ? "steer" : "start";
         const prompt = deliveryPrompt(entry.room_id);
-        const turnId = mode === "steer"
-          ? await this.worker.steer(prompt)
-          : await this.worker.startTurn(prompt);
+        const attempts = (prior?.attempts ?? 0) + 1;
+        let turnId;
+        try {
+          turnId = mode === "steer"
+            ? await this.worker.steer(prompt)
+            : await this.worker.startTurn(prompt);
+        } catch (error) {
+          // A protocol error response means this request was declined.
+          // Transport failure and timeouts have an unknown outcome.
+          if (!error?.rpcRejected) throw error;
+          const failureReported = attempts >= this.maxDeliveryAttempts;
+          this.deliveries.set(key, { attempts, turnId: null, failureReported });
+          process.stderr.write(
+            `Delivery rejected key=${key} attempt=${attempts}: ${error.message}` +
+              (failureReported ? "; retry limit reached with unread work\n" : "\n"),
+          );
+          continue;
+        }
         this.deliveries.set(key, {
-          attempts: (prior?.attempts ?? 0) + 1,
+          attempts,
           turnId,
           failureReported: false,
         });
         if (this.retainDiagnostics) this.dispatches.push({ key, mode, turnId, atMs: Date.now() });
         process.stdout.write(
-          `Dispatched room=${entry.room_name} seq=${entry.oldest_seq} mode=${mode} turn=${turnId}\n`,
+          `Dispatched room=${JSON.stringify(entry.room_name)} seq=${entry.oldest_seq} mode=${mode} turn=${turnId}\n`,
         );
       }
     } catch (error) {
@@ -675,20 +737,30 @@ async function main() {
     ephemeral: args.selfTest,
   });
   let dispatcher;
-  let shuttingDown = false;
+  let shutdownPromise;
   const stopSignal = new AbortController();
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const shutdown = () => shutdownPromise ??= (async () => {
     stopSignal.abort();
     dispatcher?.stop();
-    worker.close();
-    store.close();
-    await client.close();
-    if (isolatedDirectory) rmSync(isolatedDirectory, { recursive: true, force: true });
+    try {
+      worker.close();
+      store.close();
+    } finally {
+      await client.close();
+      if (isolatedDirectory) rmSync(isolatedDirectory, { recursive: true, force: true });
+    }
+  })();
+  let exitRequested = false;
+  const stop = (code) => {
+    if (exitRequested) return;
+    exitRequested = true;
+    void shutdown().then(() => process.exit(code), () => process.exit(code));
   };
-  process.once("SIGINT", () => void shutdown().then(() => process.exit(130)));
-  process.once("SIGTERM", () => void shutdown().then(() => process.exit(143)));
+  process.on("SIGINT", () => stop(130));
+  process.on("SIGTERM", () => stop(143));
+  if (process.platform !== "win32") process.on("SIGHUP", () => stop(129));
+  process.stdout.on("error", () => stop(1));
+  process.stderr.on("error", () => stop(1));
 
   try {
     const run = async () => {
@@ -701,7 +773,7 @@ async function main() {
       });
       worker.finishBootstrap();
       process.stdout.write(
-        `Worker ready thread=${worker.threadId} agent=${agentId} room=${roomRow.name}\n`,
+        `Worker ready thread=${worker.threadId} agent=${agentId} room=${JSON.stringify(roomRow.name)}\n`,
       );
       dispatcher = new Dispatcher({
         store,
