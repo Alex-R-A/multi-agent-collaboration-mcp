@@ -181,22 +181,24 @@ const check = (n, c, x) => {
   const never = await call("wait_for_messages", { room: "nope-never" });
   check("wait_for_messages still refuses a never-existent room", never.isErr, never);
 
-  // #5: generated watches carry their owner process and never a frozen
-  // --since value. Every probe reads the current cursor.
+  // #5: generated watches carry their exact owner process instance and never
+  // a frozen --since value. Every probe reads the current cursor.
   await call("join_room", { room: "watch-me" });
   const scoped = await call("wait_for_messages", { room: "watch-me" });
   check(
-    "scoped watch carries --owner-pid, never --since",
+    "scoped watch carries owner PID and token, never --since",
     !scoped.isErr &&
       /--owner-pid /.test(scoped.data.command || "") &&
+      /--owner-token '[0-9a-f-]+'/.test(scoped.data.command || "") &&
       !/--since /.test(scoped.data.command || ""),
     scoped.data.command,
   );
   const allRooms = await call("wait_for_messages", {});
   check(
-    "all-rooms watch also carries --owner-pid and omits --since",
+    "all-rooms watch also carries owner PID and token and omits --since",
     !allRooms.isErr &&
       /--owner-pid /.test(allRooms.data.command || "") &&
+      /--owner-token '[0-9a-f-]+'/.test(allRooms.data.command || "") &&
       !/--since /.test(allRooms.data.command || ""),
     allRooms.data.command,
   );

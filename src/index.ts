@@ -13,7 +13,17 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import {
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { z } from "zod";
 import {
   ChatStore,
@@ -47,6 +57,7 @@ const POLLER_COMMAND = THIS_MODULE.endsWith(".ts")
       join(MODULE_DIR, "poller.ts"),
     ]
   : [process.execPath, join(MODULE_DIR, "poller.js")];
+const OWNER_INSTANCE_TOKEN = randomUUID();
 
 // Single-quote paths for the copy-pasteable poller command: double quotes
 // would let a path containing $() or backticks execute when pasted into a
@@ -76,13 +87,15 @@ function pollerCmd(
   let cmd = `${POLLER_COMMAND.map(shq).join(" ")} --agent ${shq(agentId)}`;
   // Generated commands belong to this MCP runtime. If the client reconnects
   // and this server exits, the watcher retires within five seconds instead of
-  // accumulating until a long timeout. Direct CLI commands can omit
-  // --owner-pid when independent lifetime is intentional.
+  // accumulating until a long timeout. Direct CLI commands omit both owner
+  // flags when independent lifetime is intentional.
   //
-  // --owner-pid ALONE is what marks a watcher as GENERATED rather than
-  // hand-run, and only a generated watcher refreshes last_seen. A watcher
-  // without it stays strictly read-only.
-  cmd += ` --owner-pid ${shq(String(process.pid))}`;
+  // The PID detects process exit, while the lease token distinguishes a later
+  // process that reuses the same PID. Only this pair marks a generated watcher
+  // and enables its last_seen heartbeat.
+  cmd +=
+    ` --owner-pid ${shq(String(process.pid))}` +
+    ` --owner-token ${shq(OWNER_INSTANCE_TOKEN)}`;
   if (opts.room !== undefined) cmd += ` --room ${shq(opts.room)}`;
   // No tenure argument is baked in. The watcher re-reads the identity's live
   // state on every probe, and an agent_id has exactly one tenure, so there is
@@ -132,6 +145,97 @@ const WAIT_CAP_SECONDS = configuredWaitCapSeconds();
 // database. A typo must fail without mutating production state first.
 const store = new ChatStore();
 
+const OWNER_LEASE_REFRESH_MS = 2_000;
+let ownerLeasePath: string | null = null;
+let ownerLeaseTimer: NodeJS.Timeout | null = null;
+
+function startOwnerLease(): void {
+  if (ownerLeasePath !== null) return;
+  if (store.path === ":memory:") {
+    // The server remains useful for ephemeral tests, although a detached
+    // process cannot observe another process's in-memory SQLite database.
+    return;
+  }
+  const lockDir = join(dirname(store.path), ".agent-chat-pollers");
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(lockDir);
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (!stat.isDirectory()) {
+    throw new Error(`poller lock path is not a directory: ${lockDir}`);
+  }
+  if (uid !== null && stat.uid !== uid) {
+    throw new Error(`poller lock directory is owned by another user: ${lockDir}`);
+  }
+  if (uid !== null && (stat.mode & 0o022) !== 0) {
+    throw new Error(`poller lock directory is group- or world-writable: ${lockDir}`);
+  }
+
+  const path = join(lockDir, `owner-${process.pid}.lease`);
+  const stagingPath = join(
+    lockDir,
+    `.owner-${process.pid}-${OWNER_INSTANCE_TOKEN}.tmp`,
+  );
+  let fd: number | null = openSync(stagingPath, "wx", 0o600);
+  try {
+    writeFileSync(
+      fd,
+      JSON.stringify({ pid: process.pid, token: OWNER_INSTANCE_TOKEN }),
+    );
+    closeSync(fd);
+    fd = null;
+    try {
+      // Atomic replacement on POSIX makes a reused PID publish its new token
+      // without a missing-file window.
+      renameSync(stagingPath, path);
+    } catch {
+      // Windows may refuse replacement of an existing file. No two live
+      // processes can own one PID, so removing this stale slot is safe.
+      try {
+        unlinkSync(path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      renameSync(stagingPath, path);
+    }
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    try {
+      unlinkSync(stagingPath);
+    } catch {}
+    throw error;
+  }
+  ownerLeasePath = path;
+  ownerLeaseTimer = setInterval(() => {
+    if (ownerLeasePath === null) return;
+    const now = new Date();
+    try {
+      utimesSync(ownerLeasePath, now, now);
+    } catch (error) {
+      void shutdown(1, `poller owner lease refresh failed: ${asMessage(error)}`);
+    }
+  }, OWNER_LEASE_REFRESH_MS);
+  ownerLeaseTimer.unref();
+}
+
+function stopOwnerLease(): void {
+  if (ownerLeaseTimer !== null) {
+    clearInterval(ownerLeaseTimer);
+    ownerLeaseTimer = null;
+  }
+  const path = ownerLeasePath;
+  ownerLeasePath = null;
+  if (path !== null) {
+    try {
+      unlinkSync(path);
+    } catch {}
+  }
+}
+process.once("exit", stopOwnerLease);
+
 const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room; my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns the background poller command. server_info holds routing/shared budgets; each tool schema states its cap.`;
 
 // The layered operating manual, served by server_info: stable reference
@@ -175,12 +279,12 @@ IDENTITY
 - Every persona-authored write and every marker-advancing read re-verifies inside its own transaction that the bound identity still exists and is not retired, so a superseded identity cannot commit anything. There is no tenure number: an agent_id is allocated once and never deleted, reinserted, revived, or rebound, so the id itself names the tenure.
 - Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims) still return their normal data and DISCLOSE the loss instead of failing: the response carries persona_lost:true plus missing and retired at top level, the same booleans the persona_lost error uses. missing:true means the persona row is gone; retired:true means it is terminally retired. They are never both true. Reads keep working on purpose -- an identity that has just been retired needs to see what happened -- but nothing it reads can be written back.
 - A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery.
-- The poller command carries --owner-pid, which marks it as generated and enables its liveness heartbeat. A watcher whose identity is missing or retired exits 2 rather than reporting traffic to a seat nobody can sit in; join_room or wait_for_messages hands back a fresh command. Every probe resolves the CURRENT read cursor and never freezes a --since baseline.
+- The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2 rather than reporting traffic to a seat nobody can sit in; join_room or wait_for_messages hands back a fresh command. Every probe resolves the CURRENT read cursor and never freezes a --since baseline.
 - Roles are ROOM-LOCAL: set one on join_room or change/clear it with set_role. They are not stamped into message envelopes, because a role can change after a message was written.
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- Launch the command returned by join_room or wait_for_messages as the tracked BACKGROUND task. The tracked task must remain attached to the poller's stdout and exit; if a wrapper is required, it must stay alive until the poller exits. Before arming, call catch_up until remaining is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. One Node process holds one SQLite connection and runs one indexed LIMIT 1 probe after each sleep; it launches no children. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Direct CLI calls without --ok-on-timeout retain exit 124 on timeout. Exit 2 is an error, a live-PID watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; inspect stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>, --owner-pid <pid>. Your own posts never wake it.
+- Launch the command returned by join_room or wait_for_messages as the tracked BACKGROUND task. The tracked task must remain attached to the poller's stdout and exit; if a wrapper is required, it must stay alive until the poller exits. Before arming, call catch_up until remaining is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. One Node process holds one SQLite connection and runs one indexed LIMIT 1 probe after each sleep; it launches no children. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Direct CLI calls without --ok-on-timeout retain exit 124 on timeout. Exit 2 is an error, a live-PID watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; inspect stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - The poller is an OS-level detector: its exit does NOT by itself schedule your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. Whether you are actually woken depends on your harness's background-task contract; do not report "watcher active" as evidence you will see a message.
 
 RETENTION
@@ -3083,6 +3187,10 @@ function shutdown(code: number, message?: string): Promise<void> {
   shutdownPromise = (async () => {
     // Keep a hard bound even if a third-party transport stops honoring close.
     const forcedExit = setTimeout(() => process.exit(code), 3_000);
+    // Stop proving this process instance alive before retiring its persona or
+    // closing transport state. Generated pollers reject the stale lease rather
+    // than attaching to a later process that reuses this PID.
+    stopOwnerLease();
     try {
       // Transport close synchronously aborts every SDK request signal. Wait for
       // their finally blocks (notably wait-lease deletion) before closing the
@@ -3162,6 +3270,7 @@ async function main(): Promise<void> {
     }
     diag("initialized", {});
   };
+  startOwnerLease();
   const transport = new StdioServerTransport(boundedInput, process.stdout);
   await server.connect(transport);
   process.stdin.once("error", (error) => boundedInput.destroy(error));

@@ -5,23 +5,27 @@
 import Database from "better-sqlite3";
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { checkedDatabasePath } from "./db.js";
 
 type Args = {
   agent: string;
   room?: string;
   ownerPid?: number;
+  ownerToken?: string;
   db?: string;
   mentionsOnly: boolean;
   intervalSeconds: number;
@@ -33,7 +37,8 @@ type Hit = { room_id: number; room_name: string };
 
 const USAGE = `agent-chat-poller: wait for unread work with one SQLite probe every five seconds.
 Usage:
-  poller.js --agent <id> [--room <id|name>] [--owner-pid <pid>]
+  poller.js --agent <id> [--room <id|name>]
+            [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only] [--interval <seconds>] [--timeout <seconds>]
             [--ok-on-timeout]
 
@@ -56,9 +61,9 @@ a read marker, claim, join, or be watched.
 There is no tenure argument. An agent_id is allocated once and never deleted,
 reinserted, revived, or rebound, so it names one identity for the life of the
 database; every probe re-reads that identity's live state, which is the whole
-fence. --owner-pid alone marks a GENERATED watcher owned by an MCP process and
-enables its guarded liveness heartbeat; without it the watcher is strictly
-read-only.
+fence. --owner-pid together with --owner-token marks a GENERATED watcher owned
+by one MCP process instance and enables its guarded liveness heartbeat; without
+both it is strictly read-only.
 `;
 
 function argumentError(message: string): never {
@@ -78,6 +83,7 @@ function parseArgs(argv: string[]): Args {
   let agent: string | undefined;
   let room: string | undefined;
   let ownerPid: number | undefined;
+  let ownerToken: string | undefined;
   let db: string | undefined;
   let mentionsOnly = false;
   let intervalSeconds = 5;
@@ -105,6 +111,16 @@ function parseArgs(argv: string[]): Args {
     else if (flag === "--owner-pid") {
       ownerPid = parseInteger(take(), flag, 1, 2_147_483_647);
     }
+    else if (flag === "--owner-token") {
+      ownerToken = take();
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          ownerToken,
+        )
+      ) {
+        argumentError(`${flag} must be a UUID v4`);
+      }
+    }
     else if (flag === "--db") db = take();
     else if (flag === "--interval") {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
@@ -131,10 +147,14 @@ function parseArgs(argv: string[]): Args {
   if (!agent) argumentError("--agent is required");
   if (agent.length > 200) argumentError("--agent is too long");
   if (room && room.length > 500) argumentError("--room is too long");
+  if ((ownerPid === undefined) !== (ownerToken === undefined)) {
+    argumentError("--owner-pid and --owner-token must be supplied together");
+  }
   return {
     agent,
     room,
     ownerPid,
+    ownerToken,
     db,
     mentionsOnly,
     intervalSeconds,
@@ -153,9 +173,6 @@ function dbPath(override?: string): string {
 }
 
 function processIsAlive(pid: number): boolean {
-  // Existence only, not process identity. A recycled PID is indistinguishable
-  // here from the process that originally owned it; closing that portability
-  // gap requires a process-instance protocol rather than another PID check.
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try {
     process.kill(pid, 0);
@@ -167,6 +184,110 @@ function processIsAlive(pid: number): boolean {
 
 const LOCK_METADATA_READ_ATTEMPTS = 5;
 const LOCK_METADATA_RETRY_DELAY_MS = 25;
+const MAX_PRIVATE_METADATA_BYTES = 1024;
+const OWNER_LEASE_MAX_AGE_MS = 15_000;
+const OWNER_LEASE_FUTURE_TOLERANCE_MS = 5_000;
+
+type PrivateMetadata = {
+  value: unknown;
+  mtimeMs: number;
+};
+
+/** Read only a small, private, stable regular file. */
+function readPrivateMetadata(path: string): PrivateMetadata {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const before = lstatSync(path);
+  if (!before.isFile() || before.nlink !== 1) {
+    argumentError(`metadata path is not a single-link regular file: ${path}`);
+  }
+  if (uid !== null && before.uid !== uid) {
+    argumentError(`metadata file is owned by another user: ${path}`);
+  }
+  if (uid !== null && (before.mode & 0o077) !== 0) {
+    argumentError(`metadata file is not private: ${path}`);
+  }
+  if (before.size > MAX_PRIVATE_METADATA_BYTES) {
+    argumentError(
+      `metadata file exceeds ${MAX_PRIVATE_METADATA_BYTES} bytes: ${path}`,
+    );
+  }
+
+  const fd = openSync(
+    path,
+    constants.O_RDONLY |
+      constants.O_NONBLOCK |
+      (constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const opened = fstatSync(fd);
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1 ||
+      opened.dev !== before.dev ||
+      opened.ino !== before.ino ||
+      (uid !== null && opened.uid !== uid) ||
+      (uid !== null && (opened.mode & 0o077) !== 0) ||
+      opened.size > MAX_PRIVATE_METADATA_BYTES
+    ) {
+      argumentError(`metadata file changed or is unsafe: ${path}`);
+    }
+    const content = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < content.length) {
+      const bytesRead = readSync(fd, content, offset, content.length - offset, null);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return {
+      value: JSON.parse(content.subarray(0, offset).toString("utf8")),
+      mtimeMs: opened.mtimeMs,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function pollerDirectory(databasePath: string): string {
+  const path = join(dirname(databasePath), ".agent-chat-pollers");
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(path);
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (!stat.isDirectory()) {
+    argumentError(`watcher lock path is not a directory: ${path}`);
+  }
+  if (uid !== null && stat.uid !== uid) {
+    argumentError(`watcher lock directory is owned by another user: ${path}`);
+  }
+  if (uid !== null && (stat.mode & 0o022) !== 0) {
+    argumentError(`watcher lock directory is group- or world-writable: ${path}`);
+  }
+  return path;
+}
+
+function ownerLeasePath(lockDir: string, pid: number): string {
+  return join(lockDir, `owner-${pid}.lease`);
+}
+
+type Owner = { pid: number; token: string; lockDir: string };
+
+function ownerIsAlive(owner: Owner): boolean {
+  if (!processIsAlive(owner.pid)) return false;
+  try {
+    const metadata = readPrivateMetadata(
+      ownerLeasePath(owner.lockDir, owner.pid),
+    );
+    const value = metadata.value as { pid?: unknown; token?: unknown };
+    const ageMs = Date.now() - metadata.mtimeMs;
+    return (
+      value.pid === owner.pid &&
+      value.token === owner.token &&
+      ageMs >= -OWNER_LEASE_FUTURE_TOLERANCE_MS &&
+      ageMs <= OWNER_LEASE_MAX_AGE_MS
+    );
+  } catch {
+    return false;
+  }
+}
 
 function acquireLock(path: string, token: string): void {
   try {
@@ -187,7 +308,7 @@ function acquireLock(path: string, token: string): void {
     const retrySignal = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < LOCK_METADATA_READ_ATTEMPTS; attempt++) {
       try {
-        const metadata = JSON.parse(readFileSync(path, "utf8")) as {
+        const metadata = readPrivateMetadata(path).value as {
           pid?: unknown;
           token?: unknown;
         };
@@ -235,11 +356,11 @@ const sleep = (milliseconds: number) =>
 
 async function sleepWhileOwnerAlive(
   milliseconds: number,
-  ownerPid: number | undefined,
+  owner: Owner | undefined,
 ): Promise<boolean> {
   // A watcher with no owner has nothing to check for; let its single timer
   // sleep the whole interval instead of waking every five seconds to ask.
-  if (ownerPid === undefined) {
+  if (owner === undefined) {
     await sleep(milliseconds);
     return true;
   }
@@ -247,12 +368,12 @@ async function sleepWhileOwnerAlive(
   // five seconds rather than at the next probe, which may be an hour away. This
   // is a liveness CHECK of another process, unrelated to the last_seen
   // heartbeat this watcher writes for its own persona.
-  const deadline = Date.now() + milliseconds;
+  const deadline = performance.now() + milliseconds;
   for (;;) {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) return true;
     await sleep(Math.min(5_000, remaining));
-    if (!processIsAlive(ownerPid)) return false;
+    if (!ownerIsAlive(owner)) return false;
   }
 }
 
@@ -268,7 +389,7 @@ function cleanup(): void {
   } catch {}
   for (const lockPath of lockPaths) {
     try {
-      const current = JSON.parse(readFileSync(lockPath, "utf8")) as {
+      const current = readPrivateMetadata(lockPath).value as {
         token?: string;
       };
       if (current.token === lockToken) unlinkSync(lockPath);
@@ -294,11 +415,6 @@ process.stderr.once("error", () => terminate(2));
 let exitCode = 2;
 try {
   const args = parseArgs(process.argv.slice(2));
-  if (args.ownerPid !== undefined && !processIsAlive(args.ownerPid)) {
-    argumentError(
-      `owner MCP process ${args.ownerPid} has ended; regenerate the poller command`,
-    );
-  }
   const requestedPath = dbPath(args.db);
   if (requestedPath === ":memory:" || !existsSync(requestedPath)) {
     argumentError(`database not found: ${requestedPath}`);
@@ -306,11 +422,21 @@ try {
   // Canonicalize symlinks before deriving the singleton key, so aliases of
   // the same SQLite file cannot acquire separate watcher locks.
   const path = checkedDatabasePath(requestedPath);
+  const lockDir = pollerDirectory(path);
+  const owner =
+    args.ownerPid === undefined
+      ? undefined
+      : { pid: args.ownerPid, token: args.ownerToken!, lockDir };
+  if (owner && !ownerIsAlive(owner)) {
+    argumentError(
+      `owner MCP process instance ${owner.pid} has ended; regenerate the poller command`,
+    );
+  }
 
   database = new Database(path, { fileMustExist: true });
   database.pragma("busy_timeout = 2000");
   // A GENERATED runtime watcher -- one this server's wait_for_messages handed
-  // out, identified by carrying --owner-pid -- refreshes its
+  // out, identified by carrying the paired owner PID and token -- refreshes its
   // persona's last_seen so an armed seat does not read as offline while the
   // model is between turns. Nothing else the watcher does may write, and a
   // watcher without it (a hand-run diagnostic watch) stays strictly
@@ -332,23 +458,6 @@ try {
     if (!resolvedRoom) argumentError(`no room "${args.room}"`);
   }
 
-  // ONE lock directory, per OS user. A shared /tmp/agent-chat-pollers would make
-  // the first user to create it the 0700 owner and lock every other user out of
-  // running a watcher at all, so POSIX gets a uid suffix. Elsewhere tmpdir() is
-  // already per-user.
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  const lockDir = join(
-    tmpdir(),
-    uid === null ? "agent-chat-pollers" : `agent-chat-pollers-${uid}`,
-  );
-  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-  const lockStat = lstatSync(lockDir);
-  if (!lockStat.isDirectory()) {
-    argumentError(`watcher lock path is not a directory: ${lockDir}`);
-  }
-  if (uid !== null && lockStat.uid !== uid) {
-    argumentError(`watcher lock directory is owned by another user: ${lockDir}`);
-  }
   // Owned and diagnostic watches have different functions: the owned watcher
   // maintains liveness while the diagnostic watcher is read-only. Keep their
   // locks separate so a stray diagnostic cannot block the generated wake
@@ -576,7 +685,21 @@ try {
     // Anchor on the persona so every quiet probe still returns retirement and
     // membership state. A vanished persona yields no row.
     const statement = database.prepare(
-      `SELECT a.retired_at AS retired_at,
+      `WITH candidate AS (
+         SELECT mb.room_id AS room_id, r.name AS room_name
+         FROM memberships mb
+         JOIN rooms r ON r.id = mb.room_id
+         WHERE mb.agent_id = @agent AND mb.left_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM messages g
+             WHERE g.room_id = mb.room_id
+               AND g.seq > mb.last_read_seq
+               AND g.agent_id != @agent${directed}
+             LIMIT 1
+           )
+         LIMIT 1
+       )
+       SELECT a.retired_at AS retired_at,
               EXISTS (
                 SELECT 1 FROM memberships all_mb
                 WHERE all_mb.agent_id = @agent
@@ -586,19 +709,12 @@ try {
                 WHERE present_mb.agent_id = @agent
                   AND present_mb.left_at IS NULL
               ) AS has_present,
-              (SELECT mb.room_id FROM memberships mb
-                WHERE mb.agent_id = @agent AND mb.left_at IS NULL
-                  AND EXISTS (
-                    SELECT 1 FROM messages g
-                    WHERE g.room_id = mb.room_id
-                      AND g.seq > mb.last_read_seq
-                      AND g.agent_id != @agent${directed}
-                    LIMIT 1
-                  )
-                LIMIT 1) AS room_id
-       FROM agents a WHERE a.id = @agent`,
+              candidate.room_id AS room_id,
+              candidate.room_name AS room_name
+       FROM agents a
+       LEFT JOIN candidate ON TRUE
+       WHERE a.id = @agent`,
     );
-    const roomName = database.prepare("SELECT name FROM rooms WHERE id = ?");
     probe = () => {
       const row = statement.get(params) as
         | {
@@ -606,6 +722,7 @@ try {
             has_membership: number;
             has_present: number;
             room_id: number | null;
+            room_name: string | null;
           }
         | undefined;
       // No row means the persona itself is gone; that is terminal, not quiet.
@@ -628,10 +745,10 @@ try {
         );
       }
       if (row!.room_id === null) return undefined;
-      // Name lookup only on a HIT, so the quiet path stays one statement.
-      const named = roomName.get(row!.room_id) as { name: string } | undefined;
-      if (!named) return undefined; // deleted between the two reads
-      return { room_id: row!.room_id, room_name: named.name };
+      if (row!.room_name === null) {
+        argumentError(`room ${row!.room_id} has no name`);
+      }
+      return { room_id: row!.room_id, room_name: row!.room_name };
     };
   }
 
@@ -650,6 +767,7 @@ try {
    * reads. Its contention impact is UNMEASURED.
    */
   const HEARTBEAT_INTERVAL_MS = 120_000;
+  const HEARTBEAT_RETRY_MS = 5_000;
   // SCOPE MATTERS. A watcher with --room listens to exactly ONE room, so it may
   // only refresh THAT room. Refreshing every present membership from a scoped
   // watcher tells peers in rooms nobody is watching that this persona is
@@ -665,35 +783,40 @@ try {
                          WHERE a.id = @agent AND a.retired_at IS NULL)`,
       )
     : null;
-  let lastHeartbeatMs = 0;
-  const heartbeat = (): void => {
+  let nextHeartbeatAttemptMs = 0;
+  const heartbeat = (now: number): void => {
     if (!heartbeatStatement) return;
-    const now = Date.now();
-    if (lastHeartbeatMs !== 0 && now - lastHeartbeatMs < HEARTBEAT_INTERVAL_MS) {
-      return;
-    }
-    // Stamp before running, so a failing write throttles like a succeeding one
-    // instead of retrying every probe.
-    lastHeartbeatMs = now;
+    if (now < nextHeartbeatAttemptMs) return;
+    database!.pragma("busy_timeout = 0");
     try {
       heartbeatStatement.run({
         agent: args.agent,
         ...(resolvedRoom ? { room_id: resolvedRoom.id } : {}),
       });
-    } catch {}
+      nextHeartbeatAttemptMs = now + HEARTBEAT_INTERVAL_MS;
+    } catch {
+      nextHeartbeatAttemptMs = now + HEARTBEAT_RETRY_MS;
+    } finally {
+      database!.pragma("busy_timeout = 2000");
+    }
   };
-  const deadline = Date.now() + args.timeoutSeconds * 1000;
-  for (;;) {
-    if (args.ownerPid !== undefined && !processIsAlive(args.ownerPid)) {
+  const assertOwnerAlive = (): void => {
+    if (owner && !ownerIsAlive(owner)) {
       argumentError(
-        `owner MCP process ${args.ownerPid} has ended; regenerate the poller command`,
+        `owner MCP process instance ${owner.pid} has ended; regenerate the poller command`,
       );
     }
-    heartbeat();
+  };
+  const deadline = performance.now() + args.timeoutSeconds * 1000;
+  for (;;) {
+    assertOwnerAlive();
     // Probe before deciding that the deadline is quiet. The final sleep lands
     // on the deadline; checking time first discarded messages that arrived
     // during that last interval and reported a false timeout.
     const hit = probe();
+    // A probe may wait on a database writer. Recheck the exact process
+    // instance before delivering or writing a heartbeat afterward.
+    assertOwnerAlive();
     if (hit) {
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
@@ -715,7 +838,8 @@ try {
       exitCode = 0;
       break;
     }
-    if (Date.now() >= deadline) {
+    const now = performance.now();
+    if (now >= deadline) {
       if (args.timeoutOk) {
         await new Promise<void>((resolveWrite, rejectWrite) => {
           process.stdout.write(
@@ -734,14 +858,16 @@ try {
       }
       break;
     }
-    const remaining = deadline - Date.now();
+    heartbeat(now);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) continue;
     const ownerAlive = await sleepWhileOwnerAlive(
       Math.min(args.intervalSeconds * 1000, remaining),
-      args.ownerPid,
+      owner,
     );
     if (!ownerAlive) {
       argumentError(
-        `owner MCP process ${args.ownerPid} has ended; regenerate the poller command`,
+        `owner MCP process instance ${owner!.pid} has ended; regenerate the poller command`,
       );
     }
   }

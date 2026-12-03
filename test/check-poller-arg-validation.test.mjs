@@ -96,6 +96,34 @@ describe("CLI argument validation for poller", () => {
     expect(nonNumericOwner.status).toBe(2);
     expect(nonNumericOwner.stderr).toContain("must be an integer");
 
+    const ownerPidOnly = run(POLLER, ["--agent", "hero", "--owner-pid", "1"]);
+    expect(ownerPidOnly.status).toBe(2);
+    expect(ownerPidOnly.stderr).toContain(
+      "--owner-pid and --owner-token must be supplied together",
+    );
+
+    const ownerTokenOnly = run(POLLER, [
+      "--agent",
+      "hero",
+      "--owner-token",
+      "00000000-0000-4000-8000-000000000000",
+    ]);
+    expect(ownerTokenOnly.status).toBe(2);
+    expect(ownerTokenOnly.stderr).toContain(
+      "--owner-pid and --owner-token must be supplied together",
+    );
+
+    const malformedOwnerToken = run(POLLER, [
+      "--agent",
+      "hero",
+      "--owner-pid",
+      "1",
+      "--owner-token",
+      "not-a-uuid",
+    ]);
+    expect(malformedOwnerToken.status).toBe(2);
+    expect(malformedOwnerToken.stderr).toContain("must be a UUID v4");
+
     const mentionsWithValue = run(POLLER, [
       "--agent",
       "hero",

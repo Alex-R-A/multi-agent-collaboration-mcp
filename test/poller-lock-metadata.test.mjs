@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -25,18 +26,28 @@ const FIRST_LOCK_READ_EMPTY_MARKER = "AICHAT_TEST_FIRST_LOCK_READ_EMPTY";
 const FIRST_LOCK_READ_EMPTY_PRELOAD = `data:text/javascript;base64,${Buffer.from(`
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-const originalReadFileSync = fs.readFileSync;
+const originalOpenSync = fs.openSync;
+const originalReadSync = fs.readSync;
 const target = process.env.AICHAT_TEST_INTERCEPT_LOCK_PATH;
 let intercepted = false;
-fs.readFileSync = function (path, ...args) {
-  if (!intercepted && path === target) {
+let targetFd = null;
+fs.openSync = function (path, ...args) {
+  const fd = Reflect.apply(originalOpenSync, fs, [path, ...args]);
+  if (path === target) targetFd = fd;
+  return fd;
+};
+fs.readSync = function (fd, ...args) {
+  if (!intercepted && fd === targetFd) {
     intercepted = true;
     process.stderr.write("${FIRST_LOCK_READ_EMPTY_MARKER}\\n");
-    return "";
+    return 0;
   }
-  return Reflect.apply(originalReadFileSync, fs, [path, ...args]);
+  return Reflect.apply(originalReadSync, fs, [fd, ...args]);
 };
 syncBuiltinESMExports();
+`).toString("base64")}`;
+const FROZEN_DATE_PRELOAD = `data:text/javascript;base64,${Buffer.from(`
+Date.now = () => 1;
 `).toString("base64")}`;
 
 function createFixture(label) {
@@ -64,18 +75,14 @@ function createFixture(label) {
           ]),
         )
         .digest("hex") + ".lock";
-    const lockDir = join(
-      pollerTmp,
-      typeof process.getuid === "function"
-        ? `agent-chat-pollers-${process.getuid()}`
-        : "agent-chat-pollers",
-    );
+    const lockDir = join(dirname(canonicalDbPath), ".agent-chat-pollers");
     mkdirSync(lockDir, { mode: 0o700 });
 
     return {
       agent,
       dbPath,
       dir,
+      lockDir,
       lockPath: join(lockDir, lockName),
       pollerTmp,
       room,
@@ -157,6 +164,99 @@ test("indeterminate watcher lock metadata is handled without unsafe recovery", (
     expect(readFileSync(fixture.lockPath, "utf8")).toBe("");
   } finally {
     if (lockFd !== undefined) closeSync(lockFd);
+    destroyFixture(fixture);
+  }
+});
+
+test("oversized watcher lock metadata is rejected without an unbounded read", () => {
+  const fixture = createFixture("poller-lock-oversized");
+  try {
+    writeFileSync(fixture.lockPath, "x".repeat(1025), { mode: 0o600 });
+    const result = spawnSync(process.execPath, pollerArgs(fixture, 1), {
+      encoding: "utf8",
+      env: pollerEnv(fixture),
+      timeout: 5_000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(
+      "watcher lock metadata could not be read or validated",
+    );
+    expect(readFileSync(fixture.lockPath, "utf8")).toHaveLength(1025);
+  } finally {
+    destroyFixture(fixture);
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "FIFO watcher metadata is rejected without blocking",
+  () => {
+    const fixture = createFixture("poller-lock-fifo");
+    try {
+      const made = spawnSync("mkfifo", [fixture.lockPath], {
+        encoding: "utf8",
+        timeout: 2_000,
+      });
+      expect(made.error).toBeUndefined();
+      expect(made.status).toBe(0);
+      const result = spawnSync(process.execPath, pollerArgs(fixture, 1), {
+        encoding: "utf8",
+        env: pollerEnv(fixture),
+        timeout: 2_000,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(
+        "watcher lock metadata could not be read or validated",
+      );
+    } finally {
+      destroyFixture(fixture);
+    }
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "pre-existing writable watcher directory is rejected",
+  () => {
+    const fixture = createFixture("poller-lock-writable-directory");
+    try {
+      chmodSync(fixture.lockDir, 0o777);
+      const result = spawnSync(process.execPath, pollerArgs(fixture, 1), {
+        encoding: "utf8",
+        env: pollerEnv(fixture),
+        timeout: 2_000,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("group- or world-writable");
+    } finally {
+      destroyFixture(fixture);
+    }
+  },
+);
+
+test("finite timeout uses monotonic time when the wall clock stops", () => {
+  const fixture = createFixture("poller-monotonic-timeout");
+  try {
+    const started = performance.now();
+    const result = spawnSync(
+      process.execPath,
+      ["--import", FROZEN_DATE_PRELOAD, ...pollerArgs(fixture, 1)],
+      {
+        encoding: "utf8",
+        env: pollerEnv(fixture),
+        timeout: 3_000,
+      },
+    );
+    const elapsed = performance.now() - started;
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(124);
+    expect(elapsed).toBeLessThan(2_500);
+  } finally {
     destroyFixture(fixture);
   }
 });

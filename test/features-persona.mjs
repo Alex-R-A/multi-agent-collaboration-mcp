@@ -11,9 +11,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1303,11 +1306,7 @@ function pollerLockPath(
   watcherClass,
   mentionsOnly = false,
 ) {
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  const dir = join(
-    tmpdir(),
-    uid === null ? "agent-chat-pollers" : `agent-chat-pollers-${uid}`,
-  );
+  const dir = join(dirname(realpathSync(dbPath)), ".agent-chat-pollers");
   const key = JSON.stringify([
     realpathSync(dbPath),
     agentId,
@@ -1319,6 +1318,26 @@ function pollerLockPath(
     dir,
     createHash("sha256").update(key).digest("hex") + ".lock",
   );
+}
+
+function ownerArgs(dbPath, pid) {
+  const token = randomUUID();
+  const dir = join(dirname(realpathSync(dbPath)), ".agent-chat-pollers");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, `owner-${pid}.lease`);
+  const stagingPath = join(dir, `.owner-${pid}-${token}.tmp`);
+  writeFileSync(
+    stagingPath,
+    JSON.stringify({ pid, token }),
+    { flag: "wx", mode: 0o600 },
+  );
+  try {
+    renameSync(stagingPath, path);
+  } catch {
+    rmSync(path, { force: true });
+    renameSync(stagingPath, path);
+  }
+  return ["--owner-pid", String(pid), "--owner-token", token];
 }
 
 async function waitForArmed(path, child, timeoutMs = 6_000) {
@@ -1388,8 +1407,7 @@ try {
     );
     const owned = runPoller([
       ...common,
-      "--owner-pid",
-      String(process.pid),
+      ...ownerArgs(path, process.pid),
     ]);
     const ownedReady = await waitForArmed(ownedPath, owned.child);
     const heartbeatReady = await waitUntil(() => {
@@ -1419,7 +1437,7 @@ try {
 
     const duplicateDiagnostic = runPoller(common, 5_000);
     const duplicateOwned = runPoller(
-      [...common, "--owner-pid", String(otherOwner.pid)],
+      [...common, ...ownerArgs(path, otherOwner.pid)],
       5_000,
     );
     const [duplicateDiagnosticResult, duplicateOwnedResult] =
@@ -1542,8 +1560,7 @@ try {
       const running = runPoller([
         "--agent",
         actor.id,
-        "--owner-pid",
-        String(process.pid),
+        ...ownerArgs(path, process.pid),
         "--interval",
         "5",
         "--timeout",
