@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { ChatStore } from "../src/db.ts";
+import { mkHuman, mkMember, mkRoom } from "./persona-helpers.mjs";
 
 const source = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
 
@@ -127,6 +128,46 @@ test("a successful old-identity send preserves the new identity's composer", asy
   await sending;
   expect(h.el.composeText.value).toBe("First message");
   expect(h.state.drafts[1]).toBe("First message");
+});
+
+test.each([false, true])("an edited follow-up keeps the same reply target offscreen=%s", async (offscreen) => {
+  const response = deferred();
+  const payloads = [];
+  const h = makeSendHarness(async (_url, payload) => {
+    payloads.push(payload);
+    if (payloads.length === 1) await response.promise;
+  });
+  const pending = h.sendMessage();
+  h.el.composeText.value = "  edited follow-up\n";
+  h.state.draftRevisions[1]++;
+  if (offscreen) h.openRoom({ id: 2 });
+  response.resolve();
+  await pending;
+  if (offscreen) h.openRoom({ id: 1 });
+  expect(h.el.composeText.value).toBe("  edited follow-up\n");
+  expect(h.state.replyTo).toEqual(h.reply);
+  await h.sendMessage();
+  expect(payloads[1]).toMatchObject({ body: "  edited follow-up\n", reply_to_seq: 7 });
+});
+
+test("Enter confirms input-method composition without submitting the draft", () => {
+  let keydown;
+  let sends = 0;
+  let cancels = 0;
+  const el = { composeText: { addEventListener: (_event, handler) => { keydown = handler; } } };
+  Function("el", "sendMessage", "clearReply", section(
+    'el.composeText.addEventListener("keydown"', 'el.joinName.addEventListener("keydown", (e) => {\n        if (e.key === "Escape"',
+  ))(el, () => sends++, () => cancels++);
+  for (const options of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) {
+    keydown({ key: "Enter", ...options, preventDefault() { throw new Error("native key action was suppressed"); } });
+  }
+  keydown({ key: "Escape", isComposing: true });
+  expect(sends).toBe(0);
+  expect(cancels).toBe(0);
+  let prevented = false;
+  keydown({ key: "Enter", preventDefault() { prevented = true; } });
+  expect(prevented).toBe(true);
+  expect(sends).toBe(1);
 });
 
 test("unchanged failed payload retries reuse a key; changed body, reply, or identity starts another send", async () => {
@@ -341,51 +382,129 @@ let base;
 let room;
 let human;
 
+async function startViewer(path) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
+    env: { ...process.env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: "0" },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const url = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("web server did not start"));
+    }, 5000);
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output = (output + chunk).slice(-4096);
+      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (match) { clearTimeout(timer); resolve(match[0]); }
+    });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", () => { clearTimeout(timer); reject(new Error("web server exited")); });
+  });
+  return { child, url };
+}
+
+async function stopViewer(child) {
+  if (child?.exitCode === null && child?.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await exited;
+  }
+}
+
 beforeAll(async () => {
   directory = mkdtempSync(join(tmpdir(), "aichat-web-audit-"));
   const path = join(directory, "chat.db");
   store = new ChatStore(path);
-  const persona = store.identifyPersona({
-    connectionId: randomUUID(), brand: "audit", model: "web", version: "1",
-    description: null, expected: null, nextCandidateId: () => "audit-bootstrap",
-  }).persona;
-  room = store.createRoom("web-audit", null, null, persona.id).id;
-  server = spawn(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
-    env: { ...process.env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  base = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("web server did not start")), 5000);
-    let output = "";
-    server.stdout.on("data", (chunk) => {
-      output += chunk;
-      const match = output.match(/http:\/\/127\.0\.0\.1:\d+/);
-      if (match) { clearTimeout(timer); resolve(match[0]); }
-    });
-    server.once("error", (error) => { clearTimeout(timer); reject(error); });
-    server.once("exit", () => { clearTimeout(timer); reject(new Error("web server exited")); });
-  });
+  room = mkRoom(store, "web-audit").id;
+  ({ child: server, url: base } = await startViewer(path));
   const joined = await post("/api/join", { room, base_name: "web-auditor", operation_id: randomUUID() });
   expect(joined.status).toBe(200);
   human = joined.data.agent_id;
 });
 
 afterAll(async () => {
-  if (server?.exitCode === null && server?.signalCode === null) {
-    const exited = once(server, "exit");
-    server.kill("SIGTERM");
-    await exited;
-  }
+  await stopViewer(server);
   store?.close();
   if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
-async function post(path, payload) {
-  const response = await fetch(base + path, {
+async function post(path, payload, origin = base) {
+  const response = await fetch(origin + path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
   });
   return { status: response.status, data: await response.json() };
 }
+
+test.skipIf(process.platform === "win32").each([false, true])(
+  "viewer rejects DB rotation with an already open writer=%s", async (openWriter) => {
+    const original = new ChatStore(join(directory, `original-${openWriter}.db`));
+    const next = new ChatStore(join(directory, `next-${openWriter}.db`));
+    const activePath = join(directory, `active-${openWriter}.db`);
+    const replacementLink = activePath + ".next";
+    let viewer;
+    try {
+      const oldRoom = mkRoom(original, "original");
+      const newRoom = mkRoom(next, "replacement");
+      expect(oldRoom.id).toBe(newRoom.id);
+      const participant = mkHuman(original, "rotate");
+      expect(mkHuman(next, "rotate")).toBe(participant);
+      original.joinRoom(oldRoom.id, participant);
+      next.joinRoom(newRoom.id, participant);
+      symlinkSync(original.path, activePath);
+      viewer = await startViewer(activePath);
+      const rooms = async () => (await (await fetch(viewer.url + "/api/rooms")).json()).rooms;
+      const send = (body) => post("/api/post", {
+        room: oldRoom.id, agent_id: participant, body,
+      }, viewer.url);
+      expect(await rooms()).toMatchObject([{ name: "original" }]);
+      if (openWriter) expect((await send("before rotation")).status).toBe(200);
+      symlinkSync(next.path, replacementLink);
+      renameSync(replacementLink, activePath);
+      expect((await send("wrong database")).status).toBe(503);
+      expect(await rooms()).toMatchObject([{ name: "original" }]);
+      for (const database of [original, next]) {
+        expect(database.db.prepare("SELECT 1 FROM messages WHERE body = ?").get("wrong database")).toBeUndefined();
+      }
+      await stopViewer(viewer.child);
+      viewer = await startViewer(activePath);
+      expect(await rooms()).toMatchObject([{ name: "replacement" }]);
+      expect((await send("after restart")).status).toBe(200);
+      expect(next.db.prepare("SELECT 1 FROM messages WHERE body = ?").get("after restart")).toBeDefined();
+    } finally {
+      await stopViewer(viewer?.child);
+      original.close();
+      next.close();
+    }
+  },
+);
+
+test.each([false, true])("a poll from zero starts at the head with size trimming=%s", async (trimmed) => {
+  const burst = mkRoom(store, `burst-${trimmed}`);
+  const author = mkMember(store, burst.id, `burst-author-${trimmed}`);
+  const path = `${base}/api/messages?room=${burst.id}&limit=${trimmed ? 4 : 2}`;
+  expect((await (await fetch(path)).json()).messages).toEqual([]);
+  const body = trimmed ? "\u0001".repeat(95_000) : "hello";
+  for (let i = 0; i < 4; i++) store.postMessage(burst.id, author, body, "text", null, null, null);
+  const head = await (await fetch(path + "&after=0")).json();
+  const tail = await (await fetch(path)).json();
+  expect(head.messages.map(({ seq }) => seq)).toEqual(trimmed ? [1, 2, 3] : [1, 2]);
+  expect(tail.messages.map(({ seq }) => seq)).toEqual(trimmed ? [2, 3, 4] : [3, 4]);
+  expect(head.trimmed ?? false).toBe(trimmed);
+  const last = head.messages.at(-1).seq;
+  const rest = await (await fetch(path + "&after=" + last)).json();
+  expect(rest.messages.map(({ seq }) => seq)).toEqual(trimmed ? [4] : [3, 4]);
+});
+
+test("HTTP posts keep authored whitespace and only tag standalone mentions", async () => {
+  const body = "  contact ops+oncall@oncall or ping (@real-agent).\n  ";
+  const sent = await post("/api/post", { room, agent_id: human, body });
+  expect(sent.status).toBe(200);
+  const saved = store.db.prepare("SELECT body, mentions FROM messages WHERE room_id = ? AND seq = ?").get(room, sent.data.seq);
+  expect(saved.body).toBe(body);
+  expect(JSON.parse(saved.mentions)).toEqual(["real-agent"]);
+  expect((await post("/api/post", { room, agent_id: human, body: "  \n  " })).status).toBe(400);
+});
 
 test.each([false, true])("a lost committed HTTP response deduplicates after room revisit=%s", async (revisit) => {
   const parent = revisit

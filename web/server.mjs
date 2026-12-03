@@ -14,7 +14,7 @@
 //   DB:   AGENT_CHAT_DB           (default ~/.agent-chat-mcp/chat.db)
 
 import { createServer } from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -73,13 +73,44 @@ if (DB_PATH === ":memory:") {
 // explained: its queries fail raw. Replacing the database is a deployment step,
 // not something the running code negotiates.
 let db = null;
+let dbFile = null;
+
+function currentDbFile() {
+  const path = realpathSync(DB_PATH);
+  const { dev, ino } = statSync(path, { bigint: true });
+  return { path, dev, ino };
+}
+
+function requireCurrentDbFile(file) {
+  let current;
+  try {
+    current = currentDbFile();
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+  }
+  if (current?.path !== file.path || current.dev !== file.dev || current.ino !== file.ino) {
+    throw Object.assign(new Error("The viewer database path changed. Restart the viewer before writing."), {
+      code: "CHAT_DB_CHANGED",
+    });
+  }
+}
+
 function getDb() {
   if (db) return db;
   if (!existsSync(DB_PATH)) return null;
-  db = new Database(DB_PATH, { fileMustExist: true });
-  db.pragma("busy_timeout = 5000");
-  db.pragma("query_only = ON");
-  return db;
+  const file = currentDbFile();
+  const reader = new Database(file.path, { fileMustExist: true });
+  try {
+    requireCurrentDbFile(file);
+    reader.pragma("busy_timeout = 5000");
+    reader.pragma("query_only = ON");
+    dbFile = file;
+    db = reader;
+    return db;
+  } catch (error) {
+    reader.close();
+    throw error;
+  }
 }
 
 // The sidebar's 30-second refresh: it shows name/activity/presence only, so this
@@ -212,7 +243,7 @@ function listMessages(roomId, afterSeq, beforeSeq, limit) {
   if (!d) return null;
   const src = `messages g LEFT JOIN agents a ON a.id = g.agent_id`;
   let taken;
-  if (afterSeq > 0) {
+  if (afterSeq !== null) {
     // Incremental tail: only messages newer than what the client already has.
     taken = takeBudgeted(
       d
@@ -265,18 +296,22 @@ function finishBodyCap(r) {
 // query_only read handle so a bug in a read path can never write.
 let wdb = null;
 function getWriteDb() {
-  if (wdb) return wdb;
   if (!getDb()) return null; // no database file yet
-  wdb = new Database(DB_PATH, { fileMustExist: true });
-  wdb.pragma("busy_timeout = 5000");
-  // Enforce foreign keys on the write handle, matching the MCP store. The
-  // participation paths already assume it: deleteRoomFull deletes messages
-  // (and other room-referencing rows) BEFORE the room row precisely "so
-  // foreign keys to rooms(id) are satisfied", and postMessage/joinRoom rely on
-  // referenced rooms/agents existing. Enabling it turns any future write that
-  // forgets those invariants into a clean error instead of a silent orphan.
-  wdb.pragma("foreign_keys = ON");
-  return wdb;
+  // Check on every write, even when both handles were opened before a change.
+  // An open viewer must never accept a mutation against a replaced file.
+  requireCurrentDbFile(dbFile);
+  if (wdb) return wdb;
+  const writer = new Database(dbFile.path, { fileMustExist: true });
+  try {
+    requireCurrentDbFile(dbFile);
+    writer.pragma("busy_timeout = 5000");
+    writer.pragma("foreign_keys = ON");
+    wdb = writer;
+    return wdb;
+  } catch (error) {
+    writer.close();
+    throw error;
+  }
 }
 
 /** Why the database is unusable right now (message for a 503). */
@@ -289,7 +324,9 @@ function unexpectedErrorStatus(error) {
     error && typeof error === "object" && typeof error.code === "string"
       ? error.code
       : "";
-  return /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code) ? 503 : 500;
+  return code === "CHAT_DB_CHANGED" || /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)
+    ? 503
+    : 500;
 }
 
 const NAME_RE = /^[\w][\w.-]{0,199}$/; // sane self-asserted ids, no whitespace
@@ -740,7 +777,7 @@ function parseMentions(body) {
   // Read the complete token before stripping trailing punctuation. Capping
   // first could turn a long name's internal dot/dash into trailing punctuation
   // and incorrectly tag its 200-character prefix. The body is already bounded.
-  for (const m of body.matchAll(/@(\w[\w.-]*)/g)) {
+  for (const m of body.matchAll(/(?<![\p{L}\p{N}\p{M}_.+%@-])@(\w[\w.-]*)/gu)) {
     const id = m[1].replace(/[.-]+$/, "");
     if (!id || id.length > 200 || out.includes(id)) continue;
     out.push(id);
@@ -811,10 +848,6 @@ async function handlePost(url, req, res) {
   ) {
     return sendJson(res, 403, { error: "cross-origin writes are not allowed" });
   }
-  const d = getWriteDb();
-  if (!d) {
-    return sendJson(res, 503, { error: dbUnavailableError() });
-  }
   let payload;
   try {
     payload = JSON.parse(await readBody(req));
@@ -843,6 +876,10 @@ async function handlePost(url, req, res) {
     return sendJson(res, 400, {
       error: "room must be a positive safe integer id",
     });
+  }
+  const d = getWriteDb();
+  if (!d) {
+    return sendJson(res, 503, { error: dbUnavailableError() });
   }
 
   if (url.pathname === "/api/delete-room") {
@@ -943,8 +980,8 @@ async function handlePost(url, req, res) {
     return sendJson(res, r.error ? 400 : 200, r);
   }
   if (url.pathname === "/api/post") {
-    const body = typeof payload.body === "string" ? payload.body.trim() : "";
-    if (!body) return sendJson(res, 400, { error: "message body is empty" });
+    const body = typeof payload.body === "string" ? payload.body : "";
+    if (!body.trim()) return sendJson(res, 400, { error: "message body is empty" });
     if (body.length > MAX_BODY_CHARS) {
       return sendJson(res, 400, {
         error: `message exceeds ${MAX_BODY_CHARS} chars`,
@@ -1067,11 +1104,11 @@ const server = createServer(async (req, res) => {
         return sendJson(res, 400, {
           error: "room must be a positive safe integer",
         });
-      const after = Number(url.searchParams.get("after") ?? 0);
+      const rawAfter = url.searchParams.get("after");
+      const after = rawAfter === null ? null : Number(rawAfter);
       const before = Number(url.searchParams.get("before") ?? 0);
       if (
-        !Number.isSafeInteger(after) ||
-        after < 0 ||
+        (after !== null && (!Number.isSafeInteger(after) || after < 0)) ||
         !Number.isSafeInteger(before) ||
         before < 0
       ) {

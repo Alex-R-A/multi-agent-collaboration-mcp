@@ -208,10 +208,14 @@ check(
       messages: Array.from({ length: 400 }, (_, index) => ({ seq: index + 601 })),
       trimmed: false,
     };
+    let requestedAfter;
     const loadNew = compileViewerFunction("loadNew", loadNewSource, {
       state,
       el,
-      fetchJson: async () => response,
+      fetchJson: async (url) => {
+        requestedAfter = new URL(url, "http://localhost").searchParams.get("after");
+        return response;
+      },
       PAGE: 400,
       sameView: (candidate, epoch) =>
         candidate.id === state.current.id && epoch === state.roomEpoch,
@@ -252,9 +256,12 @@ check(
     await loadNew(true);
     check(
       "a short untrimmed replacement page still proves the history floor",
-      state.noOlderHistory === true && state.gap === false,
-      { noOlderHistory: state.noOlderHistory, gap: state.gap },
+      requestedAfter === null && state.noOlderHistory === true && state.gap === false,
+      { requestedAfter, noOlderHistory: state.noOlderHistory, gap: state.gap },
     );
+    state.msgs = [];
+    await loadNew(false);
+    check("an incremental poll after an empty page sends a real zero cursor", requestedAfter === "0", requestedAfter);
   }
   const jumpSource = viewerSection(
     "async function jumpToSeq(seq)",

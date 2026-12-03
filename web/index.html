@@ -2420,8 +2420,9 @@
           const last = state.msgs.length
             ? state.msgs[state.msgs.length - 1].seq
             : 0;
+          const cursor = initial ? "" : `&after=${last}`;
           const data = await fetchJson(
-            `/api/messages?room=${room.id}&after=${initial ? 0 : last}&limit=${PAGE}`,
+            `/api/messages?room=${room.id}&limit=${PAGE}${cursor}`,
           );
           noteOk();
           // Re-check searchMode at COMPLETION: a search entered while this
@@ -3114,8 +3115,8 @@
       async function sendMessage() {
         const room = state.current;
         const epoch = state.roomEpoch;
-        const body = el.composeText.value.trim();
-        if (!room || !joinedHere() || !body || state.sending) return;
+        const body = el.composeText.value;
+        if (!room || !joinedHere() || !body.trim() || state.sending) return;
         const agentId = identity();
         const draftRevision = state.draftRevisions[room.id] ?? 0;
         const replyTo = state.replyTo;
@@ -3144,7 +3145,7 @@
           const draftUnchanged =
             (state.draftRevisions[room.id] ?? 0) === draftRevision;
           if (draftUnchanged && identity() === agentId) delete state.drafts[room.id];
-          if (identity() === agentId && state.draftReplies[room.id] === replyTo) {
+          if (draftUnchanged && identity() === agentId && state.draftReplies[room.id] === replyTo) {
             delete state.draftReplies[room.id];
           }
           // A room revisit restores its draft without changing its revision.
@@ -3153,8 +3154,8 @@
             if (draftUnchanged) {
               el.composeText.value = "";
               autosize();
+              if (state.replyTo === replyTo) clearReply();
             }
-            if (state.replyTo === replyTo) clearReply();
           }
           if (sameView(room, epoch) && identity() === agentId) {
             if (state.searchMode) exitSearch();
@@ -3571,6 +3572,7 @@
         autosize();
       });
       el.composeText.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           sendMessage();
