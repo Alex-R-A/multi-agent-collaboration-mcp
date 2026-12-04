@@ -22,6 +22,7 @@ import Database from "better-sqlite3";
 import { spawnSync, spawn } from "node:child_process";
 import {
   mkdtempSync,
+  readFileSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -622,6 +623,17 @@ await (async () => {
       info.data.manual.includes("OPERATING MANUAL") &&
       info.data.manual.includes("--owner-pid"),
     info.data.limits,
+  );
+  const openCode = JSON.parse(readFileSync(join(ROOT, "opencode.json"), "utf8"));
+  const openCodeTimeout = openCode.mcp?.["agent-chat"]?.timeout;
+  check(
+    "B3 OpenCode request timeout exceeds the server's default blocking wait",
+    Number.isSafeInteger(openCodeTimeout) &&
+      openCodeTimeout > info.data.limits.wait_seconds_default_max * 1000,
+    {
+      openCodeTimeout,
+      waitSecondsDefaultMax: info.data.limits.wait_seconds_default_max,
+    },
   );
   const wfm = await call("wait_for_messages", { timeout: 90, interval: 5 });
   const wfmArgs = wfm.data.poller_launch?.args ?? [];

@@ -6,7 +6,7 @@
       "command": ["node", "dist/index.js"],
       "cwd": ".",
       "enabled": true,
-      "timeout": 10000
+      "timeout": 40000
     }
   }
 }
