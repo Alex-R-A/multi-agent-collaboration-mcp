@@ -46,13 +46,31 @@ function startMcp(dbPath, nodeArgs = []) {
     child.stdin.write(`${JSON.stringify(message)}\n`);
   };
   let nextId = 10;
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
+  const catchUpRequests = new Map();
   const request = (name, args) => {
     const id = ++nextId;
+    let callArgs = args;
+    if (name === "catch_up") {
+      const operationId =
+        args.operation_id ?? `contention-catch-${++catchUpSequence}`;
+      const acknowledged =
+        args.ack_operation_id ?? pendingCatchUpAck;
+      callArgs = {
+        ...args,
+        operation_id: operationId,
+        ...(acknowledged === undefined
+          ? {}
+          : { ack_operation_id: acknowledged }),
+      };
+      catchUpRequests.set(id, { operationId, acknowledged });
+    }
     send({
       jsonrpc: "2.0",
       id,
       method: "tools/call",
-      params: { name, arguments: args },
+      params: { name, arguments: callArgs },
     });
     return id;
   };
@@ -75,9 +93,21 @@ function startMcp(dbPath, nodeArgs = []) {
   const parse = (reply) => {
     if (reply === null) return null;
     const text = reply.result?.content?.[0]?.text;
+    const data = text ? JSON.parse(text) : null;
+    const isError =
+      reply.result?.isError === true || reply.error !== undefined;
+    const catchUpRequest = catchUpRequests.get(reply.id);
+    catchUpRequests.delete(reply.id);
+    if (catchUpRequest && !isError) {
+      if (data?.ack_required === true) {
+        pendingCatchUpAck = data.operation_id;
+      } else if (pendingCatchUpAck === catchUpRequest.acknowledged) {
+        pendingCatchUpAck = undefined;
+      }
+    }
     return {
-      isError: reply.result?.isError === true || reply.error !== undefined,
-      data: text ? JSON.parse(text) : null,
+      isError,
+      data,
       rpcError: reply.error,
     };
   };
@@ -177,6 +207,74 @@ async function waitForLease(dbPath, roomId, agentId) {
     db.close();
   }
 }
+
+test("an uncertain catch_up response replays through the MCP operation id", async () => {
+  const fixture = await createFixture();
+  try {
+    fixture.store.postMessage(
+      fixture.roomId,
+      "peer",
+      "lost transport response",
+      "text",
+      [fixture.agentId],
+      null,
+      null,
+    );
+    const lostRequest = fixture.client.request("catch_up", {
+      operation_id: "uncertain-delivery",
+    });
+    const lostReply = await fixture.client.waitFor(lostRequest);
+    const lostData = JSON.parse(lostReply.result.content[0].text);
+    expect(lostData).toMatchObject({
+      operation_id: "uncertain-delivery",
+      ack_required: true,
+      new_last_read_seq: 1,
+    });
+    expect(
+      fixture.store.getMembership(fixture.roomId, fixture.agentId)
+        ?.last_read_seq,
+    ).toBe(1);
+    expect(fixture.store.myMentions(fixture.agentId, 50).messages).toEqual([]);
+
+    const driftRoom = fixture.store.createRoom(
+      "replay-after-active-drift",
+      null,
+      null,
+      "peer",
+    );
+    fixture.store.joinRoom(driftRoom.id, "peer", {});
+    expect(
+      (await fixture.client.call("join_room", {
+        room: "replay-after-active-drift",
+      })).data.room_id,
+    ).toBe(driftRoom.id);
+
+    const replay = await fixture.client.call("catch_up", {
+      operation_id: "uncertain-delivery",
+    });
+    expect(replay.isError).toBe(false);
+    expect(replay.data).toEqual(lostData);
+
+    fixture.store.postMessage(
+      fixture.roomId,
+      "peer",
+      "after acknowledgement",
+      "text",
+      null,
+      null,
+      null,
+    );
+    const next = await fixture.client.call("catch_up", {
+      room: "contended-room",
+    });
+    expect(next.data.messages.map(({ content }) => content)).toEqual([
+      "after acknowledgement",
+    ]);
+    expect(next.data.operation_id).not.toBe("uncertain-delivery");
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
 
 test("leave and immediate rejoin cannot revive an older catch_up", async () => {
   const fixture = await createFixture();

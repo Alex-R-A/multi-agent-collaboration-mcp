@@ -72,15 +72,42 @@ function startMcp(dbPath) {
   const sendBatch = (messages) => {
     child.stdin.write(messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
   };
-  const tool = (id, name, args) => ({
-    jsonrpc: "2.0",
-    id,
-    method: "tools/call",
-    params: { name, arguments: args },
-  });
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
+  const catchUpRequests = new Map();
+  const tool = (id, name, args) => {
+    let callArgs = args;
+    if (name === "catch_up") {
+      const acknowledged = pendingCatchUpAck;
+      callArgs = {
+        ...args,
+        operation_id: `lifecycle-catch-${++catchUpSequence}`,
+        ...(acknowledged === undefined
+          ? {}
+          : { ack_operation_id: acknowledged }),
+      };
+      catchUpRequests.set(id, { acknowledged });
+    }
+    return {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: callArgs },
+    };
+  };
   const data = (reply) => {
     const text = reply.result?.content?.[0]?.text;
-    return text ? JSON.parse(text) : null;
+    const parsed = text ? JSON.parse(text) : null;
+    const catchUpRequest = catchUpRequests.get(reply.id);
+    catchUpRequests.delete(reply.id);
+    if (catchUpRequest && reply.result?.isError !== true && !reply.error) {
+      if (parsed?.ack_required === true) {
+        pendingCatchUpAck = parsed.operation_id;
+      } else if (pendingCatchUpAck === catchUpRequest.acknowledged) {
+        pendingCatchUpAck = undefined;
+      }
+    }
+    return parsed;
   };
   const waitForExit = (timeoutMs = 3_000) =>
     new Promise((resolve, reject) => {

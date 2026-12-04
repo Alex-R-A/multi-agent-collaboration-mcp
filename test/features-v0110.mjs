@@ -293,14 +293,31 @@ await (async () => {
   await wait(1);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
   let id = 1;
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
   const call = async (name, args) => {
     const i = ++id;
-    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: args } });
+    const acknowledged = name === "catch_up" ? pendingCatchUpAck : undefined;
+    const callArgs =
+      name === "catch_up"
+        ? {
+            ...args,
+            operation_id: `v0110-catch-${++catchUpSequence}`,
+            ...(acknowledged === undefined
+              ? {}
+              : { ack_operation_id: acknowledged }),
+          }
+        : args;
+    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: callArgs } });
     const m = await wait(i);
     const body = m.result?.content?.[0]?.text;
     let data = null;
     if (body) { try { data = JSON.parse(body); } catch { data = { raw: body }; } }
-    return { isError: m.result?.isError === true, data };
+    const isError = m.result?.isError === true;
+    if (name === "catch_up" && !isError) {
+      pendingCatchUpAck = data?.ack_required === true ? data.operation_id : undefined;
+    }
+    return { isError, data };
   };
 
   const s = new ChatStore(DB);

@@ -34,6 +34,7 @@ import {
   PersonaLostError,
   DEFAULT_MAX_BYTES,
   MAX_AGENT_ID_CHARS,
+  MAX_CATCH_UP_OPERATION_ID_CHARS,
   MAX_CLIENT_MESSAGE_ID_CHARS,
   MAX_CROSSED_PREVIEW_CHARS,
   MAX_LIST_ROOMS,
@@ -239,7 +240,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room; my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns the background poller command. server_info holds routing/shared budgets; each tool schema states its cap.`;
+const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns the background poller command. server_info holds routing/shared budgets; each tool schema states its cap.`;
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -247,7 +248,7 @@ const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_person
 const MANUAL = `OPERATING MANUAL
 
 ROUTING
-- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Because own posts are never returned, the marker may normalize across an own-only suffix before the next peer row (so an empty page can still say advanced:true). room:<id|name> reads another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
+- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Because own posts are never returned, the marker may normalize across an own-only suffix before the next peer row (so an empty page can still say advanced:true). room:<id|name> reads another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
 - my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id; by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up).
 
@@ -1120,6 +1121,7 @@ const LIMITS = {
   undrained_tool_response_cap: MAX_UNDRAINED_TOOL_RESPONSES,
   crossed_preview_chars_max: MAX_CROSSED_PREVIEW_CHARS,
   client_message_id_max_chars: MAX_CLIENT_MESSAGE_ID_CHARS,
+  catch_up_operation_id_max_chars: MAX_CATCH_UP_OPERATION_ID_CHARS,
   default_page_limits: {
     catch_up: 50,
     read_history: 50,
@@ -2156,8 +2158,29 @@ server.registerTool(
       "lossless; `priority_only:true` is explicit lossy triage that always " +
       `keeps directed rows. \`wait_seconds\` blocks this call (effective max ${WAIT_CAP_SECONDS}; ` +
       "host/client limits may be lower). Empty reads disclose other unread " +
-      "rooms. Own posts are skipped; use my_mentions for a cross-room peek.",
+      "rooms. Generate a unique operation_id for a new call; retry an " +
+      "uncertain response with the same id, and acknowledge an ack_required " +
+      "result on the next new operation. Own posts are skipped; use " +
+      "my_mentions for a cross-room peek.",
     inputSchema: z.object({
+      operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_CATCH_UP_OPERATION_ID_CHARS)
+        .describe(
+          "Caller-generated opaque id for this logical call. Reuse it only " +
+            "to retry the exact same catch_up after an uncertain response.",
+        ),
+      ack_operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_CATCH_UP_OPERATION_ID_CHARS)
+        .optional()
+        .describe(
+          "The operation_id from the last response carrying " +
+            "ack_required:true. Supply it only with a new operation_id after " +
+            "that response was received.",
+        ),
       room: z
         .string()
         .min(1)
@@ -2226,7 +2249,16 @@ server.registerTool(
     }).strict(),
   },
   async (
-    { room, wait_seconds, priority_only, limit, preview_chars, max_bytes },
+    {
+      operation_id,
+      ack_operation_id,
+      room,
+      wait_seconds,
+      priority_only,
+      limit,
+      preview_chars,
+      max_bytes,
+    },
     extra,
   ) => {
     const startedAt = performance.now();
@@ -2242,7 +2274,71 @@ server.registerTool(
             "catch_up({wait_seconds}) for live traffic",
         );
       }
+      if (ack_operation_id === operation_id) {
+        return fail(
+          "catch_up operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
       const waitSeconds = wait_seconds ?? 0;
+      const requestedMaxBytes = max_bytes ?? DEFAULT_MAX_BYTES;
+      const deliveryRequestKey = JSON.stringify({
+        room: room ?? null,
+        wait_seconds: waitSeconds,
+        priority_only: priority_only === true,
+        limit: limit ?? 50,
+        preview_chars: preview_chars ?? null,
+        max_bytes: requestedMaxBytes,
+      });
+      const signal = extra?.signal;
+      const responseFor = (
+        responseIdentity: {
+          agent_id: string;
+          room_id: number;
+          room_name: string;
+        },
+        result: Record<string, unknown>,
+        extraFields: Record<string, unknown> = {},
+      ): ToolResult => {
+        const ackRequired =
+          (Array.isArray(result.messages) && result.messages.length > 0) ||
+          (result.lossy === true && result.advanced === true);
+        return ok({
+          ...responseIdentity,
+          operation_id,
+          ...result,
+          ...(ackRequired ? { ack_required: true } : {}),
+          ...extraFields,
+        });
+      };
+
+      // Replay BEFORE active-room resolution. The active room may have changed
+      // after the original transaction committed but before its response was
+      // received; resolving first would route an exact retry to the new room
+      // and make the durable result unreachable.
+      const { agentId: boundAgentId } = requirePersona();
+      const replay = store.catchUpReplay(boundAgentId, operation_id);
+      if (replay !== null) {
+        if (replay.request_key !== deliveryRequestKey) {
+          return fail(
+            "catch_up operation_id was already used with different arguments",
+          );
+        }
+        const replayIdentity = {
+          agent_id: boundAgentId,
+          room_id: replay.room_id,
+          room_name: replay.room_name,
+        };
+        touchCapturedRoom(replay.room_id, boundAgentId);
+        if (signal?.aborted) {
+          return responseFor(replayIdentity, { aborted: true });
+        }
+        return responseFor(
+          replayIdentity,
+          replay.result,
+          waitSeconds > 0 ? { waited_ms: waitedMs() } : {},
+        );
+      }
+
       const deadlineMs = startedAt + waitSeconds * 1000;
       // Acquire the bounded-wait slot before room resolution or liveness
       // writes. Otherwise a burst of rejected waits aimed at distinct rooms
@@ -2264,7 +2360,6 @@ server.registerTool(
       // An explicit room leaves the active room unchanged.
       const { agentId, roomId, roomName } = resolveTargetRoom(room);
       touchCapturedRoom(roomId, agentId);
-      const signal = extra?.signal;
       // max_bytes bounds the COMPLETE JSON text returned to the MCP client,
       // not merely ChatStore.catchUp's inner object. Routing and optional wait
       // fields sit outside that store result; without reserving them, an
@@ -2278,6 +2373,8 @@ server.registerTool(
       const responseMetadataReserve =
         JSON.stringify({
           ...responseIdentity,
+          operation_id,
+          ack_required: true,
           ...(waitSeconds > 0
             ? {
                 waited_ms: Number.MAX_SAFE_INTEGER,
@@ -2286,7 +2383,6 @@ server.registerTool(
               }
             : {}),
         }).length - 1; // merging two non-empty objects replaces `}{` with `,`
-      const requestedMaxBytes = max_bytes ?? DEFAULT_MAX_BYTES;
       const storeMaxBytes = requestedMaxBytes - responseMetadataReserve;
       if (storeMaxBytes < MIN_CATCH_UP_RESULT_BUDGET) {
         return fail(
@@ -2302,12 +2398,7 @@ server.registerTool(
       const respond = (
         result: Record<string, unknown>,
         extraFields: Record<string, unknown> = {},
-      ): ToolResult =>
-        ok({
-          ...responseIdentity,
-          ...result,
-          ...extraFields,
-        });
+      ): ToolResult => responseFor(responseIdentity, result, extraFields);
       const advancingRead = (
         includeUnreadSummary: boolean,
         maxSeq?: number,
@@ -2323,6 +2414,13 @@ server.registerTool(
             ? { priorityOnly: priority_only === true }
             : null,
           maxSeq,
+          {
+            operationId: operation_id,
+            ...(ack_operation_id === undefined
+              ? {}
+              : { acknowledgeOperationId: ack_operation_id }),
+            requestKey: deliveryRequestKey,
+          },
         );
       const nonblockingAdvancingRead = (
         includeUnreadSummary: boolean,

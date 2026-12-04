@@ -212,9 +212,25 @@ function startServer(DB) {
   child.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (!l.trim()) continue; try { const m = JSON.parse(l); if (m.id !== undefined) R.set(m.id, m); } catch {} } });
   const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
   let id = 100;
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
+  const catchUpRequests = new Map();
   const sendCall = (name, args) => {
     const i = ++id;
-    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: args } });
+    let callArgs = args;
+    if (name === "catch_up") {
+      const operationId = `v0100-catch-${++catchUpSequence}`;
+      const acknowledged = pendingCatchUpAck;
+      callArgs = {
+        ...args,
+        operation_id: operationId,
+        ...(acknowledged === undefined
+          ? {}
+          : { ack_operation_id: acknowledged }),
+      };
+      catchUpRequests.set(i, { operationId, acknowledged });
+    }
+    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: callArgs } });
     return i;
   };
   const waitFor = (i, timeoutMs = 15_000, allowNoResponse = false) =>
@@ -244,7 +260,17 @@ function startServer(DB) {
         data = { raw: body }; // e.g. the SDK's own validation error text
       }
     }
-    return { isError: m.result?.isError === true, data };
+    const isError = m.result?.isError === true;
+    const catchUpRequest = catchUpRequests.get(m.id);
+    catchUpRequests.delete(m.id);
+    if (catchUpRequest && !isError) {
+      if (data?.ack_required === true) {
+        pendingCatchUpAck = data.operation_id;
+      } else if (pendingCatchUpAck === catchUpRequest.acknowledged) {
+        pendingCatchUpAck = undefined;
+      }
+    }
+    return { isError, data };
   };
   const call = async (name, args) => parse(await waitFor(sendCall(name, args)));
   const init = async () => {

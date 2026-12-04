@@ -599,13 +599,26 @@ const mcpFixtureRun = (async () => {
   await wait(1);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
   let id = 1;
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
   const call = async (name, args) => {
     const requestId = ++id;
+    const acknowledged = name === "catch_up" ? pendingCatchUpAck : undefined;
+    const callArgs =
+      name === "catch_up"
+        ? {
+            ...args,
+            operation_id: `v0120-catch-${++catchUpSequence}`,
+            ...(acknowledged === undefined
+              ? {}
+              : { ack_operation_id: acknowledged }),
+          }
+        : args;
     send({
       jsonrpc: "2.0",
       id: requestId,
       method: "tools/call",
-      params: { name, arguments: args },
+      params: { name, arguments: callArgs },
     });
     const message = await wait(requestId);
     const text = message.result?.content?.[0]?.text;
@@ -617,10 +630,11 @@ const mcpFixtureRun = (async () => {
         data = { error: text };
       }
     }
-    return {
-      isError: message.result?.isError === true,
-      data,
-    };
+    const isError = message.result?.isError === true;
+    if (name === "catch_up" && !isError) {
+      pendingCatchUpAck = data?.ack_required === true ? data.operation_id : undefined;
+    }
+    return { isError, data };
   };
 
   const store = new ChatStore(DB);
@@ -657,6 +671,8 @@ const mcpFixtureRun = (async () => {
     caught.data.lossy === true && caught.data.priority_only === true &&
       caught.data.messages.map((m) => m.content).join(",") === "important,direct" &&
       caught.data.skipped_count === 2 && caught.data.remaining === 0 &&
+      caught.data.ack_required === true &&
+      typeof caught.data.operation_id === "string" &&
       JSON.stringify(caught.data).length <= 2000,
     caught.data,
   );
@@ -674,10 +690,18 @@ const mcpFixtureRun = (async () => {
     incompatible.data,
   );
   const recovered = await call("catch_up", {});
+  const replayRow = store.db
+    .prepare(
+      "SELECT operation_id FROM catch_up_replays WHERE agent_id = ?",
+    )
+    .get(mcpAgentId);
   check(
-    "P2 rejected combination leaves ordinary recovery intact",
-    recovered.data.messages.some((m) => m.content === "must remain"),
-    recovered.data,
+    "P2 rejected combination leaves ordinary recovery intact and the next result replaces the acknowledged replay",
+    recovered.data.messages.some((m) => m.content === "must remain") &&
+      recovered.data.ack_required === true &&
+      recovered.data.operation_id !== caught.data.operation_id &&
+      replayRow?.operation_id === recovered.data.operation_id,
+    { recovered: recovered.data, replayRow },
   );
 
   const otherRoom = mkRoom(store, "claims-other", null, null).id;

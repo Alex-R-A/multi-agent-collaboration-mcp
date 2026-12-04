@@ -317,4 +317,184 @@ describe("ChatStore edge behavior", () => {
       ]);
     });
   });
+
+  it("replays an uncertain catch_up result until the caller acknowledges it", () => {
+    withStore((store) => {
+      const reader = identifyPersona(store, "catch-up-reader").persona.id;
+      const writer = identifyPersona(store, "catch-up-writer").persona.id;
+      const room = store.createRoom("catch-up-replay", null, null, reader);
+      store.joinRoom(room.id, reader);
+      store.joinRoom(room.id, writer);
+      store.postMessage(
+        room.id,
+        writer,
+        "directed one",
+        "text",
+        [reader],
+        null,
+        null,
+      );
+      store.postMessage(
+        room.id,
+        writer,
+        "directed two",
+        "text",
+        [reader],
+        null,
+        null,
+      );
+      const deliver = (operationId, requestKey, acknowledgeOperationId) =>
+        store.catchUp(room.id, reader, 1, undefined, 100_000, null, undefined, {
+          operationId,
+          requestKey,
+          ...(acknowledgeOperationId === undefined
+            ? {}
+            : { acknowledgeOperationId }),
+        });
+
+      const first = deliver("catch-1", "same-request");
+      expect(first.messages.map(({ seq }) => seq)).toEqual([1]);
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(1);
+      expect(store.myMentions(reader, 50).messages.map(({ seq }) => seq)).toEqual([
+        2,
+      ]);
+
+      store.pruneMessages(room.id, reader, 1, true);
+      expect(store.getMessage(room.id, 1)).toBeUndefined();
+      expect(deliver("catch-1", "same-request")).toEqual(first);
+      expect(() => deliver("catch-1", "changed-request")).toThrow(
+        /different arguments/,
+      );
+      expect(() => deliver("catch-2", "next-request")).toThrow(
+        /still unacknowledged/,
+      );
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(1);
+
+      const second = deliver("catch-2", "next-request", "catch-1");
+      expect(second.messages.map(({ seq }) => seq)).toEqual([2]);
+      expect(store.myMentions(reader, 50).messages).toEqual([]);
+      expect(
+        store.db
+          .prepare(
+            "SELECT operation_id FROM catch_up_replays WHERE agent_id = ?",
+          )
+          .get(reader),
+      ).toEqual({ operation_id: "catch-2" });
+
+      store.postMessage(
+        room.id,
+        writer,
+        "directed three",
+        "text",
+        [reader],
+        null,
+        null,
+      );
+      store.db.exec(`
+        CREATE TRIGGER reject_replay_replacement
+        BEFORE INSERT ON catch_up_replays
+        WHEN NEW.operation_id = 'catch-3' BEGIN
+          SELECT RAISE(ABORT, 'injected replacement failure');
+        END;
+      `);
+      expect(() => deliver("catch-3", "third-request", "catch-2")).toThrow(
+        /injected replacement failure/,
+      );
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(2);
+      expect(
+        store.db
+          .prepare(
+            "SELECT operation_id FROM catch_up_replays WHERE agent_id = ?",
+          )
+          .get(reader),
+      ).toEqual({ operation_id: "catch-2" });
+      store.db.exec("DROP TRIGGER reject_replay_replacement");
+
+      const third = deliver("catch-3", "third-request", "catch-2");
+      expect(third.messages.map(({ seq }) => seq)).toEqual([3]);
+      const empty = deliver("catch-4", "empty-request", "catch-3");
+      expect(empty.messages).toEqual([]);
+      expect(
+        store.db
+          .prepare("SELECT operation_id FROM catch_up_replays WHERE agent_id = ?")
+          .get(reader),
+      ).toBeUndefined();
+
+      store.postMessage(
+        room.id,
+        writer,
+        "discarded low priority",
+        "text",
+        null,
+        null,
+        null,
+      );
+      const lossy = store.catchUp(
+        room.id,
+        reader,
+        50,
+        undefined,
+        100_000,
+        { priorityOnly: true },
+        undefined,
+        { operationId: "catch-5", requestKey: "lossy-request" },
+      );
+      expect(lossy).toMatchObject({
+        messages: [],
+        lossy: true,
+        advanced: true,
+        skipped_count: 1,
+      });
+      const lossyRetry = store.catchUp(
+        room.id,
+        reader,
+        50,
+        undefined,
+        100_000,
+        { priorityOnly: true },
+        undefined,
+        { operationId: "catch-5", requestKey: "lossy-request" },
+      );
+      expect(lossyRetry).toEqual(lossy);
+    });
+  });
+
+  it("rolls back the catch_up cursor when persisting its replay fails", () => {
+    withStore((store) => {
+      const reader = identifyPersona(store, "catch-up-rollback-reader").persona.id;
+      const writer = identifyPersona(store, "catch-up-rollback-writer").persona.id;
+      const room = store.createRoom("catch-up-rollback", null, null, reader);
+      store.joinRoom(room.id, reader);
+      store.joinRoom(room.id, writer);
+      store.postMessage(
+        room.id,
+        writer,
+        "must remain unread",
+        "text",
+        [reader],
+        null,
+        null,
+      );
+      store.db.exec(`
+        CREATE TRIGGER reject_catch_up_replay
+        BEFORE INSERT ON catch_up_replays BEGIN
+          SELECT RAISE(ABORT, 'injected replay failure');
+        END;
+      `);
+
+      expect(() =>
+        store.catchUp(room.id, reader, 50, undefined, 100_000, null, undefined, {
+          operationId: "rollback-op",
+          requestKey: "rollback-request",
+        }),
+      ).toThrow(/injected replay failure/);
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(0);
+      expect(store.myMentions(reader, 50).messages.map(({ seq }) => seq)).toEqual([
+        1,
+      ]);
+      expect(
+        store.db.prepare("SELECT count(*) AS n FROM catch_up_replays").get(),
+      ).toEqual({ n: 0 });
+    });
+  });
 });

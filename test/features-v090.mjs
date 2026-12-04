@@ -326,12 +326,30 @@ await (async () => {
   await wait(1);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
   let id = 1;
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
   const call = async (name, args) => {
     const i = ++id;
-    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: args } });
+    const acknowledged = name === "catch_up" ? pendingCatchUpAck : undefined;
+    const callArgs =
+      name === "catch_up"
+        ? {
+            ...args,
+            operation_id: `v090-catch-${++catchUpSequence}`,
+            ...(acknowledged === undefined
+              ? {}
+              : { ack_operation_id: acknowledged }),
+          }
+        : args;
+    send({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: callArgs } });
     const m = await wait(i);
     const body = m.result?.content?.[0]?.text;
-    return { isError: m.result?.isError === true, data: body ? JSON.parse(body) : null };
+    const data = body ? JSON.parse(body) : null;
+    const isError = m.result?.isError === true;
+    if (name === "catch_up" && !isError) {
+      pendingCatchUpAck = data?.ack_required === true ? data.operation_id : undefined;
+    }
+    return { isError, data };
   };
 
   // Rooms and a second agent driven through a DIRECT store handle on the

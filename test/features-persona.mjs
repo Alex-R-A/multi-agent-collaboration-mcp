@@ -1735,10 +1735,23 @@ function startMcp(dbPath) {
       }) + "\n",
     );
   };
+  let catchUpSequence = 0;
+  let pendingCatchUpAck;
   const call = async (name, args, timeoutMs = 10_000) => {
+    const acknowledged = name === "catch_up" ? pendingCatchUpAck : undefined;
+    const callArgs =
+      name === "catch_up"
+        ? {
+            ...args,
+            operation_id: `persona-catch-${++catchUpSequence}`,
+            ...(acknowledged === undefined
+              ? {}
+              : { ack_operation_id: acknowledged }),
+          }
+        : args;
     const reply = await request(
       "tools/call",
-      { name, arguments: args },
+      { name, arguments: callArgs },
       timeoutMs,
     );
     const text = reply.result?.content?.[0]?.text;
@@ -1748,9 +1761,18 @@ function startMcp(dbPath) {
     } catch {
       data = text;
     }
+    const isError =
+      reply.result?.isError === true || reply.error !== undefined;
+    if (name === "catch_up" && !isError) {
+      if (data?.ack_required === true) {
+        pendingCatchUpAck = data.operation_id;
+      } else if (pendingCatchUpAck === acknowledged) {
+        pendingCatchUpAck = undefined;
+      }
+    }
     return {
       data,
-      isError: reply.result?.isError === true || reply.error !== undefined,
+      isError,
       rpcError: reply.error,
     };
   };

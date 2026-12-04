@@ -44,6 +44,11 @@ export const MAX_LIST_ROOMS = 1_000;
 /** Caller-supplied post idempotency keys are opaque, room/author scoped, and
  * intentionally small enough to keep the sparse unique index cheap. */
 export const MAX_CLIENT_MESSAGE_ID_CHARS = 200;
+/** A catch-up operation id is caller-generated and opaque. It only needs to
+ * be large enough for a UUID plus a short caller prefix. */
+export const MAX_CATCH_UP_OPERATION_ID_CHARS = 128;
+/** Internal normalized request fingerprint stored beside one pending result. */
+const MAX_CATCH_UP_REQUEST_KEY_CHARS = 4_000;
 
 function requireIntegerInRange(
   value: number,
@@ -630,6 +635,32 @@ export type MessageRow = {
   superseded_by?: number;
 };
 
+export type CatchUpResult = {
+  messages: MessageRow[];
+  new_last_read_seq: number;
+  remaining: number;
+  advanced: boolean;
+  byte_limited?: boolean;
+  lossy?: true;
+  priority_only?: true;
+  skipped_count?: number;
+  qualifying_remaining?: number;
+  cutoff_seq?: number;
+  rooms_with_unread?: {
+    room_id: number;
+    name: string;
+    unread: number;
+    directed: number;
+  }[];
+  rooms_with_unread_truncated?: boolean;
+};
+
+export type CatchUpDelivery = {
+  operationId: string;
+  acknowledgeOperationId?: string;
+  requestKey: string;
+};
+
 /** An inbox entry: a message plus the room it lives in. */
 export type MentionRow = MessageRow & { room_id: number; room_name: string };
 
@@ -1148,6 +1179,29 @@ export class ChatStore {
         left_at       TEXT,
         role          TEXT,
         PRIMARY KEY (room_id, agent_id)
+      );
+
+      -- One unacknowledged data-bearing catch_up result per persona. The row
+      -- and cursor advance commit together, so an uncertain transport response
+      -- is replayable instead of silently consumed. A later operation must
+      -- explicitly acknowledge this one before replacing it. The composite
+      -- foreign key also removes the row when participation or its room is
+      -- explicitly deleted; a soft-left keeps it until acknowledgement,
+      -- rejoin/replay, or terminal retirement.
+      CREATE TABLE IF NOT EXISTS catch_up_replays (
+        agent_id      TEXT PRIMARY KEY NOT NULL,
+        room_id       INTEGER NOT NULL,
+        operation_id  TEXT NOT NULL,
+        request_key   TEXT NOT NULL,
+        result_json   TEXT NOT NULL,
+        CHECK (length(operation_id) BETWEEN 1 AND ${MAX_CATCH_UP_OPERATION_ID_CHARS}
+               AND instr(operation_id, char(0)) = 0),
+        CHECK (length(request_key) BETWEEN 1 AND ${MAX_CATCH_UP_REQUEST_KEY_CHARS}
+               AND instr(request_key, char(0)) = 0),
+        CHECK (length(result_json) BETWEEN 1 AND ${MAX_BULK_RESULT_CHARS}
+               AND json_valid(result_json)),
+        FOREIGN KEY (room_id, agent_id)
+          REFERENCES memberships(room_id, agent_id) ON DELETE CASCADE
       );
 
       CREATE TABLE IF NOT EXISTS messages (
@@ -1955,6 +2009,9 @@ export class ChatStore {
       .run(agentId);
     this.db.prepare("DELETE FROM wait_leases WHERE agent_id = ?").run(agentId);
     this.db.prepare("DELETE FROM claims WHERE agent_id = ?").run(agentId);
+    this.db
+      .prepare("DELETE FROM catch_up_replays WHERE agent_id = ?")
+      .run(agentId);
   }
 
   /**
@@ -3846,6 +3903,55 @@ export class ChatStore {
   }
 
   /**
+   * Read a pending delivery before the MCP layer resolves the request's room.
+   * This is what makes an exact retry independent of later active-room drift.
+   * A different operation id returns null and is handled by catchUp's normal
+   * acknowledgement gate inside the advancing transaction.
+   */
+  catchUpReplay(
+    agentId: string,
+    operationId: string,
+  ): {
+    room_id: number;
+    room_name: string;
+    request_key: string;
+    result: CatchUpResult;
+  } | null {
+    assertStorable(operationId, "catch_up operation_id");
+    assertMaxLen(
+      operationId,
+      "catch_up operation_id",
+      MAX_CATCH_UP_OPERATION_ID_CHARS,
+    );
+    if (operationId.length === 0) {
+      throw new Error("catch_up operation_id must not be empty");
+    }
+    this.requireLive(agentId);
+    const row = this.db
+      .prepare(
+        `SELECT cr.room_id, r.name AS room_name, cr.request_key, cr.result_json
+           FROM catch_up_replays cr
+           JOIN rooms r ON r.id = cr.room_id
+          WHERE cr.agent_id = ? AND cr.operation_id = ?`,
+      )
+      .get(agentId, operationId) as
+      | {
+          room_id: number;
+          room_name: string;
+          request_key: string;
+          result_json: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      room_id: row.room_id,
+      room_name: row.room_name,
+      request_key: row.request_key,
+      result: JSON.parse(row.result_json) as CatchUpResult,
+    };
+  }
+
+  /**
    * Unread messages (seq > last_read_seq), oldest first; normally ADVANCES the
    * read marker over returned peer rows plus any following own-only suffix,
    * never across an undelivered peer row. The explicit priorityOnly mode
@@ -3868,25 +3974,8 @@ export class ChatStore {
       priorityOnly?: boolean;
     } | null = null,
     maxSeq?: number,
-  ): {
-    messages: MessageRow[];
-    new_last_read_seq: number;
-    remaining: number;
-    advanced: boolean;
-    byte_limited?: boolean;
-    lossy?: true;
-    priority_only?: true;
-    skipped_count?: number;
-    qualifying_remaining?: number;
-    cutoff_seq?: number;
-    rooms_with_unread?: {
-      room_id: number;
-      name: string;
-      unread: number;
-      directed: number;
-    }[];
-    rooms_with_unread_truncated?: boolean;
-  } {
+    delivery: CatchUpDelivery | null = null,
+  ): CatchUpResult {
     if (
       !Number.isSafeInteger(maxBytes) ||
       maxBytes < MIN_CATCH_UP_RESULT_BUDGET ||
@@ -3911,6 +4000,38 @@ export class ChatStore {
     if (maxSeq !== undefined && unreadSummary?.priorityOnly === true) {
       throw new Error("catch_up max seq cannot be combined with priority-only mode");
     }
+    if (delivery !== null) {
+      for (const [field, value, max] of [
+        [
+          "catch_up operation_id",
+          delivery.operationId,
+          MAX_CATCH_UP_OPERATION_ID_CHARS,
+        ],
+        [
+          "catch_up request key",
+          delivery.requestKey,
+          MAX_CATCH_UP_REQUEST_KEY_CHARS,
+        ],
+        ...(delivery.acknowledgeOperationId === undefined
+          ? []
+          : ([
+              [
+                "catch_up ack_operation_id",
+                delivery.acknowledgeOperationId,
+                MAX_CATCH_UP_OPERATION_ID_CHARS,
+              ],
+            ] as const)),
+      ] as const) {
+        assertStorable(value, field);
+        assertMaxLen(value, field, max);
+        if (value.length === 0) throw new Error(`${field} must not be empty`);
+      }
+      if (delivery.acknowledgeOperationId === delivery.operationId) {
+        throw new Error(
+          "catch_up operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
+    }
     const pageLimit = Math.min(
       MAX_BULK_READ_ROWS,
       Math.max(1, Math.floor(limit)),
@@ -3931,6 +4052,49 @@ export class ChatStore {
       this.requireLive(agentId);
       // Advancing reads require presence; read_history remains non-advancing.
       const from = this.requirePresent(roomId, agentId).last_read_seq;
+      const pending = this.db
+        .prepare(
+          `SELECT room_id, operation_id, request_key, result_json
+             FROM catch_up_replays WHERE agent_id = ?`,
+        )
+        .get(agentId) as
+        | {
+            room_id: number;
+            operation_id: string;
+            request_key: string;
+            result_json: string;
+          }
+        | undefined;
+      if (pending) {
+        if (delivery === null) {
+          throw new Error(
+            `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it through the MCP tool or acknowledge it before another advancing read",
+          );
+        }
+        if (pending.operation_id === delivery.operationId) {
+          if (
+            pending.room_id !== roomId ||
+            pending.request_key !== delivery.requestKey
+          ) {
+            throw new Error(
+              "catch_up operation_id was already used with different arguments",
+            );
+          }
+          return JSON.parse(pending.result_json) as CatchUpResult;
+        }
+        if (delivery.acknowledgeOperationId !== pending.operation_id) {
+          throw new Error(
+            `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+          );
+        }
+        this.db
+          .prepare(
+            "DELETE FROM catch_up_replays WHERE agent_id = ? AND operation_id = ?",
+          )
+          .run(agentId, pending.operation_id);
+      }
       const priorityOnly = unreadSummary?.priorityOnly === true;
       // Captured under the same transaction snapshot as the filtered scan. Own
       // rows count toward the cutoff but never toward skipped/remaining.
@@ -4036,7 +4200,7 @@ export class ChatStore {
       if (lastSeq > from) {
         this.setCursor(roomId, agentId, lastSeq);
       }
-      return {
+      const pageResult: CatchUpResult = {
         messages,
         new_last_read_seq: lastSeq,
         remaining: this.unreadCount(roomId, lastSeq, agentId),
@@ -4055,6 +4219,32 @@ export class ChatStore {
         // authoritative "more unread" count here, but keep byte_limited honest.
         ...(byteLimited || !exhausted ? { byte_limited: true } : {}),
       };
+      if (
+        delivery !== null &&
+        (pageResult.messages.length > 0 ||
+          (pageResult.lossy === true && pageResult.advanced))
+      ) {
+        const resultJson = JSON.stringify(pageResult);
+        if (resultJson.length > MAX_BULK_RESULT_CHARS) {
+          throw new Error(
+            "catch_up replay result exceeded the bounded result limit",
+          );
+        }
+        this.db
+          .prepare(
+            `INSERT INTO catch_up_replays
+               (agent_id, room_id, operation_id, request_key, result_json)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            agentId,
+            roomId,
+            delivery.operationId,
+            delivery.requestKey,
+            resultJson,
+          );
+      }
+      return pageResult;
     });
     // A captured cutoff makes the read snapshot independent of later posts.
     // Start deferred so an empty bounded final check does not require the
