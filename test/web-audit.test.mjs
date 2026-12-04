@@ -897,6 +897,151 @@ test.each([undefined, null, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
   },
 );
 
+test("saved rooms are resolved outside the capped sidebar without retaining deleted ids", async () => {
+  const stored = new Map([["room", JSON.stringify({ id: 7 })]]);
+  const requests = [];
+  let response = { room: { id: 7, name: "buried-room", pinned: "full" } };
+  let failure = null;
+  const state = { rooms: [] };
+  const resolveSavedRoom = compile(
+    "resolveSavedRoom",
+    "async function resolveSavedRoom()",
+    "async function initializeViewer()",
+    {
+      state,
+      ROOM_KEY: "room",
+      localStorage: {
+        getItem: (key) => stored.get(key) ?? null,
+        removeItem: (key) => stored.delete(key),
+      },
+      async fetchJson(url) {
+        requests.push(url);
+        if (failure) throw failure;
+        return response;
+      },
+    },
+  );
+
+  await expect(resolveSavedRoom()).resolves.toEqual(response.room);
+  expect(requests).toEqual(["/api/room?id=7"]);
+
+  const listed = { id: 7, name: "listed-room" };
+  state.rooms = [listed];
+  requests.length = 0;
+  await expect(resolveSavedRoom()).resolves.toBe(listed);
+  expect(requests).toEqual([]);
+
+  state.rooms = [];
+  response = { room: null };
+  await expect(resolveSavedRoom()).resolves.toBeNull();
+  expect(stored.has("room")).toBe(false);
+
+  stored.set("room", JSON.stringify({ id: 7 }));
+  failure = new Error("temporary outage");
+  await expect(resolveSavedRoom()).rejects.toThrow("temporary outage");
+  expect(stored.has("room")).toBe(true);
+
+  const initialization = section("async function initializeViewer()", "setInterval(() => {");
+  expect(initialization).toContain("const room = await resolveSavedRoom();");
+});
+
+test("room filter exact lookups cancel and ignore stale responses", async () => {
+  const state = {
+    rooms: [],
+    roomFilterRooms: [],
+    roomFilterQuery: "",
+    roomFilterPending: false,
+    roomFilterFailed: false,
+  };
+  const el = { filter: { value: "" } };
+  const scheduled = [];
+  const delays = [];
+  const requests = [];
+  let renders = 0;
+  const filterRooms = Function(
+    "state",
+    "el",
+    "renderRooms",
+    "requestJson",
+    "setTimeout",
+    "clearTimeout",
+    "AbortController",
+    `"use strict";\n${section("const ROOM_FILTER_DELAY_MS = 200;", "// Confirm a room really is deleted")}\nreturn filterRooms;`,
+  )(
+    state,
+    el,
+    () => { renders++; },
+    (url, _options, controller) => {
+      const reply = deferred();
+      requests.push({ url, controller, reply });
+      return reply.promise;
+    },
+    (callback, delay) => {
+      scheduled.push(callback);
+      delays.push(delay);
+      return scheduled.length;
+    },
+    () => {},
+    AbortController,
+  );
+
+  el.filter.value = "buried room's canonical";
+  filterRooms();
+  expect(state).toMatchObject({
+    roomFilterQuery: "buried room's canonical",
+    roomFilterPending: true,
+    roomFilterFailed: false,
+  });
+  expect(delays).toEqual([200]);
+  const firstRun = scheduled.shift()();
+  await Promise.resolve();
+  expect(requests[0].url).toBe("/api/rooms?exact=buried%20room's%20canonical");
+
+  el.filter.value = "new-room";
+  filterRooms();
+  expect(requests[0].controller.signal.aborted).toBe(true);
+  requests[0].reply.resolve({ rooms: [{ id: 1, name: "stale" }] });
+  await firstRun;
+  expect(state.roomFilterRooms).toEqual([]);
+
+  const secondRun = scheduled.shift()();
+  await Promise.resolve();
+  const fresh = { id: 2, name: "new-room" };
+  requests[1].reply.resolve({ rooms: [fresh] });
+  await secondRun;
+  expect(state).toMatchObject({
+    roomFilterRooms: [fresh],
+    roomFilterQuery: "new-room",
+    roomFilterPending: false,
+    roomFilterFailed: false,
+  });
+
+  el.filter.value = "unavailable-room";
+  filterRooms();
+  const failedRun = scheduled.shift()();
+  await Promise.resolve();
+  requests[2].reply.resolve({ rooms: [], error: "database unavailable" });
+  await failedRun;
+  expect(state).toMatchObject({
+    roomFilterRooms: [],
+    roomFilterQuery: "unavailable-room",
+    roomFilterPending: false,
+    roomFilterFailed: true,
+  });
+
+  state.rooms = [fresh];
+  el.filter.value = fresh.name;
+  filterRooms();
+  expect(scheduled).toEqual([]);
+  expect(state.roomFilterPending).toBe(false);
+  expect(renders).toBeGreaterThanOrEqual(4);
+
+  const rendering = section("function renderRooms()", "const ROOM_FILTER_DELAY_MS = 200;");
+  expect(rendering).toContain("for (const room of state.roomFilterRooms)");
+  expect(rendering).toContain("No listed rooms match.");
+  expect(source).toContain('el.filter.addEventListener("input", filterRooms);');
+});
+
 let directory;
 let store;
 let server;
@@ -978,6 +1123,51 @@ test("viewer context is stable across restart and distinct for a fresh database"
     await stopViewer(sameViewer?.child);
     await stopViewer(otherViewer?.child);
     otherStore?.close();
+  }
+});
+
+test("exact room lookup reaches a quiet room displaced from the capped list", async () => {
+  const isolated = new ChatStore(join(directory, `buried-room-${randomUUID()}.db`));
+  const target = mkRoom(
+    isolated,
+    "buried room's canonical",
+    "description for the displaced room",
+  );
+  const insert = isolated.db.prepare("INSERT INTO rooms (name) VALUES (?)");
+  isolated.db.transaction(() => {
+    for (let i = 0; i < 1001; i++) insert.run(`newer-room-${i}`);
+  })();
+  let viewer;
+  try {
+    viewer = await startViewer(isolated.path);
+    const page = await (await fetch(viewer.url + "/api/rooms")).json();
+    expect(page.rooms).toHaveLength(1000);
+    expect(page.rooms.some((room) => room.id === target.id)).toBe(false);
+
+    const exactUrl =
+      viewer.url + "/api/rooms?exact=" + encodeURIComponent(target.name);
+    const exact = await (await fetch(exactUrl)).json();
+    expect(exact.rooms).toEqual([
+      expect.objectContaining({
+        id: target.id,
+        name: target.name,
+        description: target.description,
+      }),
+    ]);
+    const partial = await (
+      await fetch(viewer.url + "/api/rooms?exact=buried")
+    ).json();
+    expect(partial.rooms).toEqual([]);
+
+    isolated.db.prepare("DELETE FROM rooms WHERE id = ?").run(target.id);
+    const deleted = await (await fetch(exactUrl)).json();
+    expect(deleted.rooms).toEqual([]);
+
+    const invalid = await fetch(viewer.url + "/api/rooms?exact=%20bad");
+    expect(invalid.status).toBe(400);
+  } finally {
+    await stopViewer(viewer?.child);
+    isolated.close();
   }
 });
 

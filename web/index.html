@@ -1144,7 +1144,14 @@
           <div class="tagline">live coordination log</div>
         </div>
         <div class="filter-wrap">
-          <input id="filter" type="search" placeholder="Filter rooms" aria-label="Filter rooms" autocomplete="off" />
+          <input
+            id="filter"
+            type="search"
+            maxlength="200"
+            placeholder="Filter rooms"
+            aria-label="Filter rooms"
+            autocomplete="off"
+          />
         </div>
         <nav id="rooms" aria-label="Rooms"></nav>
       </aside>
@@ -1309,6 +1316,10 @@
         // Truthy for the full lifetime of a message load and awaitable by jumps.
         msgsLoad: null,
         loadingRooms: false,
+        roomFilterRooms: [],
+        roomFilterQuery: "",
+        roomFilterPending: false,
+        roomFilterFailed: false,
         seen: {},
         replyTo: null, // { seq, label } the composer is replying to
         sending: false,
@@ -1847,12 +1858,21 @@
       let firstRoomsRender = true;
 
       function renderRooms() {
-        const q = el.filter.value.trim().toLowerCase();
+        const filterText = el.filter.value.trim();
+        const q = filterText.toLowerCase();
         const scroll = el.rooms.scrollTop;
         el.rooms.textContent = "";
+        const candidates = [...state.rooms];
+        if (state.roomFilterQuery === filterText) {
+          for (const room of state.roomFilterRooms) {
+            if (!candidates.some((listed) => listed.id === room.id)) {
+              candidates.push(room);
+            }
+          }
+        }
         // Most recently active first (UTC strings compare lexicographically);
         // quiet rooms keep id order at the bottom.
-        const sorted = [...state.rooms].sort((a, b) => {
+        const sorted = candidates.sort((a, b) => {
           const A = a.last_activity || "";
           const B = b.last_activity || "";
           if (A !== B) return A < B ? 1 : -1;
@@ -1864,7 +1884,7 @@
             r.name.toLowerCase().includes(q) ||
             (r.description || "").toLowerCase().includes(q),
         );
-        if (state.rooms.length === 0) {
+        if (candidates.length === 0 && !q) {
           const note = document.createElement("div");
           note.className = "side-note";
           note.textContent =
@@ -1875,7 +1895,11 @@
         if (shown.length === 0) {
           const note = document.createElement("div");
           note.className = "side-note";
-          note.textContent = "No rooms match the filter.";
+          note.textContent = state.roomFilterPending
+            ? "Checking older rooms for that exact name..."
+            : state.roomFilterFailed
+              ? "Could not check older rooms. Try again."
+              : "No listed rooms match. Enter the exact room name to search older rooms.";
           el.rooms.append(note);
           return;
         }
@@ -1925,6 +1949,64 @@
         });
         firstRoomsRender = false;
         el.rooms.scrollTop = scroll;
+      }
+
+      const ROOM_FILTER_DELAY_MS = 200;
+      let roomFilterTimer = null;
+      let roomFilterController = null;
+      let roomFilterGeneration = 0;
+
+      function filterRooms() {
+        clearTimeout(roomFilterTimer);
+        roomFilterTimer = null;
+        roomFilterController?.abort();
+        roomFilterController = null;
+
+        const query = el.filter.value.trim();
+        const generation = ++roomFilterGeneration;
+        const needsLookup =
+          query.length > 0 && !state.rooms.some((room) => room.name === query);
+        state.roomFilterRooms = [];
+        state.roomFilterQuery = query;
+        state.roomFilterPending = needsLookup;
+        state.roomFilterFailed = false;
+        renderRooms();
+        if (!needsLookup) return;
+
+        roomFilterTimer = setTimeout(async () => {
+          if (generation !== roomFilterGeneration) return;
+          roomFilterTimer = null;
+          const controller = new AbortController();
+          roomFilterController = controller;
+          try {
+            const data = await requestJson(
+              `/api/rooms?exact=${encodeURIComponent(query)}`,
+              {},
+              controller,
+            );
+            if (
+              generation !== roomFilterGeneration ||
+              el.filter.value.trim() !== query
+            ) return;
+            if (data.error) throw new Error(data.error);
+            state.roomFilterRooms = Array.isArray(data.rooms) ? data.rooms : [];
+          } catch {
+            if (
+              generation !== roomFilterGeneration ||
+              el.filter.value.trim() !== query
+            ) return;
+            state.roomFilterFailed = true;
+          } finally {
+            if (
+              generation === roomFilterGeneration &&
+              el.filter.value.trim() === query
+            ) {
+              roomFilterController = null;
+              state.roomFilterPending = false;
+              renderRooms();
+            }
+          }
+        }, ROOM_FILTER_DELAY_MS);
       }
 
       // Confirm a room really is deleted (not just displaced from the capped
@@ -3700,7 +3782,7 @@
           computeGap();
         } catch {}
       });
-      el.filter.addEventListener("input", renderRooms);
+      el.filter.addEventListener("input", filterRooms);
       el.roomsToggle.addEventListener("click", () =>
         document.body.classList.toggle("show-rooms"),
       );
@@ -3862,6 +3944,25 @@
         );
       }
 
+      async function resolveSavedRoom() {
+        let savedId = null;
+        try {
+          const saved = JSON.parse(localStorage.getItem(ROOM_KEY));
+          if (Number.isSafeInteger(saved?.id) && saved.id > 0) savedId = saved.id;
+        } catch {}
+        if (savedId === null) return null;
+
+        const listed = state.rooms.find((room) => room.id === savedId);
+        if (listed) return listed;
+        const data = await fetchJson(`/api/room?id=${savedId}`);
+        if (data.room) return data.room;
+        if (data.error) throw new Error(data.error);
+        try {
+          localStorage.removeItem(ROOM_KEY);
+        } catch {}
+        return null;
+      }
+
       async function initializeViewer() {
         if (viewerInitialized) return true;
         if (initialization) return initialization;
@@ -3880,12 +3981,7 @@
           const recovered = await recoverPendingAllocation();
           if (recovered) retryGhosts();
           await loadRooms();
-          let savedId = null;
-          try {
-            const saved = JSON.parse(localStorage.getItem(ROOM_KEY));
-            if (saved && saved.id) savedId = saved.id;
-          } catch {}
-          const room = state.rooms.find((r) => r.id === savedId);
+          const room = await resolveSavedRoom();
           viewerInitialized = true;
           if (room) {
             openRoom(room);

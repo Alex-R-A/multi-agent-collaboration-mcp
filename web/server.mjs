@@ -191,20 +191,22 @@ function getDatabaseId() {
 // activity because timestamps collide within a second and seq is room-local.
 const ROOM_DESC_SNIPPET = 200;
 const ROOMS_MAX = 1000;
-function listRooms() {
+function listRooms(exactName = null) {
   const d = getDb();
   if (!d) return null;
-  const rooms = d
-    .prepare(
-      `SELECT r.id, r.name,
+  const exact = exactName !== null;
+  const statement = d.prepare(
+    `SELECT r.id, r.name,
               substr(r.description, 1, ${ROOM_DESC_SNIPPET}) AS description,
               (SELECT COUNT(*) FROM memberships m WHERE m.room_id = r.id AND m.left_at IS NULL) AS members,
               (SELECT created_at FROM messages g WHERE g.room_id = r.id
                ORDER BY seq DESC LIMIT 1) AS last_activity,
               (SELECT MAX(seq) FROM messages g WHERE g.room_id = r.id) AS last_seq
-       FROM rooms r ORDER BY last_activity DESC, r.id DESC LIMIT ${ROOMS_MAX}`,
-    )
-    .all();
+       FROM rooms r ${exact ? "WHERE r.name = ?" : ""}
+       ORDER BY last_activity DESC, r.id DESC
+       LIMIT ${exact ? 1 : ROOMS_MAX}`,
+  );
+  const rooms = exact ? statement.all(exactName) : statement.all();
   return { rooms };
 }
 
@@ -1178,7 +1180,18 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, { database_id: databaseId });
     }
     if (url.pathname === "/api/rooms") {
-      const result = listRooms();
+      // The recurring sidebar page stays capped. An explicit exact-name lookup
+      // uses rooms.name's unique index and returns at most one displaced room.
+      const exact = url.searchParams.get("exact");
+      if (
+        exact !== null &&
+        (exact.length < 1 || exact.length > 200 || exact !== exact.trim() || badChar(exact))
+      ) {
+        return sendJson(res, 400, {
+          error: "exact must be a complete 1-200 character room name",
+        });
+      }
+      const result = listRooms(exact);
       if (result === null)
         return sendJson(res, 200, {
           rooms: [],
