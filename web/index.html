@@ -3878,17 +3878,48 @@
       setInterval(() => {
         if (!document.hidden && viewerInitialized) loadNew(false);
       }, POLL_MS);
-      setInterval(() => {
-        if (document.hidden) return;
+
+      let roomTickActive = false;
+      async function runRoomTick() {
+        if (document.hidden || roomTickActive) return;
         if (!viewerInitialized) {
           initializeViewer().catch(showInitializationError);
           return;
         }
-        loadRooms();
-        // Failed leaves and uncertain rejoins must converge even when the
-        // user keeps this page open and performs no later identity action.
-        if (loadGhosts().length > 0) retryGhosts();
-      }, ROOMS_MS);
+        roomTickActive = true;
+        try {
+          loadRooms();
+          if (browserIdentity.pending_allocation) {
+            const previousUiIdentity = identity();
+            const recovered = await recoverPendingAllocation();
+            if (!recovered) return;
+            if (previousUiIdentity !== identity()) {
+              state.changingIdentity = false;
+              state.changingFrom = null;
+              state.roomEpoch += 1;
+              state.lastReadSent = 0;
+              state.marker = -1;
+              state.markerIdent = null;
+              state.gap = false;
+              renderComposer();
+              if (state.current) {
+                if (state.searchMode) state.needsRebuild = true;
+                else rebuildStream();
+                computeGap();
+                fetchMarker();
+              }
+            }
+            retryGhosts();
+            return;
+          }
+          // Failed leaves and uncertain rejoins must converge even when the
+          // user keeps this page open and performs no later identity action.
+          if (loadGhosts().length > 0) retryGhosts();
+        } finally {
+          roomTickActive = false;
+        }
+      }
+      setInterval(runRoomTick, ROOMS_MS);
 
       initializeViewer().catch(showInitializationError);
     </script>

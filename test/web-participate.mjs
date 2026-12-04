@@ -570,10 +570,16 @@ check(
     null,
   );
   check(
-    "visible room polling retries durable membership cleanup without another user action",
-    /setInterval\(\(\) => \{\s*if \(document\.hidden\) return;\s*if \(!viewerInitialized\) \{[\s\S]{0,180}?return;\s*\}\s*loadRooms\(\);[\s\S]{0,220}?loadGhosts\(\)\.length > 0\) retryGhosts\(\);/.test(
-      viewerSource,
-    ),
+    "visible room polling retries pending allocations before durable membership cleanup",
+    viewerSource.includes("setInterval(runRoomTick, ROOMS_MS)") &&
+      viewerSection(
+        "async function runRoomTick()",
+        "setInterval(runRoomTick, ROOMS_MS)",
+      ).includes("await recoverPendingAllocation()") &&
+      viewerSection(
+        "async function runRoomTick()",
+        "setInterval(runRoomTick, ROOMS_MS)",
+      ).includes("if (loadGhosts().length > 0) retryGhosts()"),
     null,
   );
 }

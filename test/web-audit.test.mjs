@@ -196,6 +196,81 @@ test("identity replacement defers old-membership leaves until after its lock", a
   expect(leaveAttempts).toBe(0);
 });
 
+test("a later room tick recovers a rename after one transient startup failure", async () => {
+  const recoveries = [];
+  const events = [];
+  const browserIdentity = { pending_allocation: { operation_id: randomUUID() } };
+  let agentId = "human-old-1";
+  const state = {
+    current: { id: 7 },
+    roomEpoch: 3,
+    changingIdentity: true,
+    changingFrom: agentId,
+    lastReadSent: 8,
+    marker: 8,
+    markerIdent: agentId,
+    gap: true,
+    searchMode: false,
+    needsRebuild: false,
+  };
+  const runRoomTick = compile(
+    "runRoomTick",
+    "let roomTickActive = false;",
+    "setInterval(runRoomTick",
+    {
+      document: { hidden: false },
+      viewerInitialized: true,
+      initializeViewer() { throw new Error("viewer is already initialized"); },
+      showInitializationError() {},
+      loadRooms() { events.push("rooms"); },
+      browserIdentity,
+      identity: () => agentId,
+      recoverPendingAllocation() {
+        events.push("recover");
+        const result = deferred();
+        recoveries.push(result);
+        return result.promise;
+      },
+      state,
+      renderComposer() { events.push("render"); },
+      rebuildStream() { events.push("rebuild"); },
+      computeGap() { events.push("gap"); },
+      fetchMarker() { events.push("marker"); },
+      retryGhosts() { events.push("ghosts"); },
+      loadGhosts: () => [],
+    },
+  );
+
+  const failedTick = runRoomTick();
+  await Promise.resolve();
+  await runRoomTick();
+  expect(recoveries).toHaveLength(1);
+  expect(events).toEqual(["rooms", "recover"]);
+  recoveries[0].resolve(false);
+  await failedTick;
+
+  const healthyTick = runRoomTick();
+  expect(recoveries).toHaveLength(2);
+  agentId = "human-new-1";
+  browserIdentity.pending_allocation = null;
+  recoveries[1].resolve(true);
+  await healthyTick;
+
+  expect(events).toEqual([
+    "rooms", "recover", "rooms", "recover", "render", "rebuild",
+    "gap", "marker", "ghosts",
+  ]);
+  expect(state).toMatchObject({
+    roomEpoch: 4,
+    changingIdentity: false,
+    changingFrom: null,
+    lastReadSent: 0,
+    marker: -1,
+    markerIdent: null,
+    gap: false,
+  });
+});
+
 function makeSendHarness(postJson) {
   let agentId = "human-auditor-1";
   const room = { id: 1 };
