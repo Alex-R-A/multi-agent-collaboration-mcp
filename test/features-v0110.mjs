@@ -642,6 +642,57 @@ await (async () => {
     },
   );
 
+  const prunedSearchRoom = mkRoom(s, "search-pruned", null, null).id;
+  s.joinRoom(prunedSearchRoom, "peer", {});
+  s.postMessage(
+    prunedSearchRoom,
+    "peer",
+    "prunedsearchtoken source",
+    "text",
+    null,
+    null,
+    null,
+  );
+  s.postMessage(
+    prunedSearchRoom,
+    "peer",
+    "keeper",
+    "text",
+    null,
+    null,
+    null,
+  );
+  await call("join_room", { room: "search-pruned" });
+  await call("join_room", { room: "search-a" });
+  const beforePruneSearch = await call("search_messages", {
+    rooms: ["search-pruned"],
+    query: "prunedsearchtoken",
+  });
+  const prunedSourceSeq = beforePruneSearch.data.matches?.[0]?.seq;
+  s.markRead(prunedSearchRoom, "peer");
+  s.markRead(prunedSearchRoom, mcpAgentId);
+  const prunedSearch = s.pruneMessages(prunedSearchRoom, "peer", 1, false);
+  const expandedPrunedSearch = await call("get_message", {
+    room: "search-pruned",
+    seq: prunedSourceSeq ?? 1,
+  });
+  const whoAfterPrunedSearch = await call("whoami", {});
+  check(
+    "P7 expansion discloses when a returned search source was later pruned",
+    beforePruneSearch.isError !== true &&
+      prunedSourceSeq === 1 &&
+      prunedSearch.deleted === 1 &&
+      expandedPrunedSearch.isError === true &&
+      /no message 1/.test(expandedPrunedSearch.data.error) &&
+      whoAfterPrunedSearch.data.room_id === searchA,
+    {
+      search: beforePruneSearch.data,
+      pruned: prunedSearch,
+      expansion: expandedPrunedSearch.data,
+      active: whoAfterPrunedSearch.data.room_id,
+    },
+  );
+
   // P6: pruning must not erase the evidence behind a dispositive CAS token.
   const pruneRoom = mkRoom(s, "cas-prune", null, null).id;
   s.joinRoom(pruneRoom, "peer", {});
