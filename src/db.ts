@@ -579,6 +579,17 @@ export type PendingCursor = {
   room_id: number;
 };
 
+type PendingDirectedRow = {
+  agent_id: string;
+  room_id: number;
+  room_name: string;
+  directed_unread: number;
+  oldest_seq: number;
+  oldest_unix: number;
+  idle_seconds: number | null;
+  last_read_seq: number;
+};
+
 export type ReplyRef = {
   seq: number;
   from: string | null;
@@ -3268,6 +3279,124 @@ export class ChatStore {
   }
 
   /**
+   * Scan one bounded page of a persona's PRESENT room memberships in room-id
+   * order, then compute directed unread summaries only for those rooms. The
+   * dispatcher carries next_after_room_id across ticks, so one pass visits
+   * every membership without re-aggregating the complete inbox for every
+   * result page or retaining the complete inbox in JavaScript.
+   *
+   * This is intentionally separate from pendingDirected(): the public
+   * supervisor view is globally oldest-first, while the dispatcher needs a
+   * stable, bounded traversal key. Room-id rotation is fair over a finite
+   * membership set and does not change the public pending_work contract.
+   */
+  pendingDirectedRoomPage(
+    limit: number,
+    afterRoomId: number | undefined,
+    agentId: string,
+  ): {
+    pending: PendingDirectedRow[];
+    scanned_room_ids: number[];
+    next_after_room_id?: number;
+  } {
+    const lim = requireIntegerInRange(
+      limit,
+      "pending directed room page limit",
+      1,
+      MAX_BULK_READ_ROWS,
+    );
+    const after = afterRoomId === undefined
+      ? 0
+      : requireIntegerInRange(
+          afterRoomId,
+          "pending directed room page cursor",
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+    const rows = this.db
+      .prepare(
+        `SELECT room_id
+         FROM memberships INDEXED BY idx_memberships_agent_present
+         WHERE agent_id = ? AND left_at IS NULL AND room_id > ?
+         ORDER BY room_id ASC
+         LIMIT ?`,
+      )
+      .all(agentId, after, lim + 1) as { room_id: number }[];
+    const hasMore = rows.length > lim;
+    const scannedRoomIds = (hasMore ? rows.slice(0, lim) : rows).map(
+      (row) => row.room_id,
+    );
+    return {
+      pending: this.pendingDirectedForRooms(agentId, scannedRoomIds),
+      scanned_room_ids: scannedRoomIds,
+      ...(hasMore && scannedRoomIds.length > 0
+        ? { next_after_room_id: scannedRoomIds[scannedRoomIds.length - 1] }
+        : {}),
+    };
+  }
+
+  /** Re-read directed state for one fixed dispatcher membership page. */
+  pendingDirectedForRooms(
+    agentId: string,
+    roomIds: number[],
+  ): PendingDirectedRow[] {
+    if (roomIds.length === 0) return [];
+    if (roomIds.length > MAX_BULK_READ_ROWS) {
+      throw new Error(
+        `pending directed room page accepts at most ${MAX_BULK_READ_ROWS} room ids`,
+      );
+    }
+    const uniqueRoomIds = new Set<number>();
+    for (const roomId of roomIds) {
+      requireIntegerInRange(
+        roomId,
+        "pending directed room id",
+        1,
+        Number.MAX_SAFE_INTEGER,
+      );
+      if (uniqueRoomIds.has(roomId)) {
+        throw new Error("pending directed room ids must be unique");
+      }
+      uniqueRoomIds.add(roomId);
+    }
+    return this.db
+      .prepare(
+        `WITH selected_rooms(room_id) AS (
+           SELECT CAST(value AS INTEGER)
+           FROM json_each(@room_ids)
+           WHERE type = 'integer'
+         )
+         SELECT mb.agent_id AS agent_id, mb.room_id AS room_id, r.name AS room_name,
+                COUNT(*) AS directed_unread,
+                MIN(g.seq) AS oldest_seq,
+                MIN(unixepoch(g.created_at)) AS oldest_unix,
+                (unixepoch('now') - unixepoch(mb.last_seen)) AS idle_seconds,
+                mb.last_read_seq AS last_read_seq
+         FROM selected_rooms selected
+         CROSS JOIN memberships mb
+         JOIN rooms r ON r.id = mb.room_id
+         CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
+         WHERE mb.room_id = selected.room_id
+           AND mb.agent_id = @target_agent
+           AND mb.left_at IS NULL
+           AND g.room_id = mb.room_id
+           AND g.seq > mb.last_read_seq
+           AND g.agent_id != mb.agent_id
+           AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+           AND (g.reply_to_agent = mb.agent_id OR EXISTS (
+             SELECT 1 FROM json_each(g.mentions) j
+             WHERE j.type = 'text' AND CAST(j.value AS TEXT) = mb.agent_id
+           ))
+         GROUP BY mb.agent_id, mb.room_id
+         ORDER BY oldest_unix ASC, room_id ASC`,
+      )
+      .all({
+        room_ids: JSON.stringify(roomIds),
+        target_agent: agentId,
+      }) as PendingDirectedRow[];
+  }
+
+  /**
    * Cross-agent pending-work view: for every PRESENT membership, the unread
    * messages from others directed at that member (mentions, or replies to its
    * messages), one row per (agent, room), oldest pending first (the most
@@ -3282,16 +3411,7 @@ export class ChatStore {
    * agent can have same-second pending rows in several rooms. Read-only.
    */
   pendingDirected(limit = 50, after?: PendingCursor, agentId?: string): {
-    pending: {
-      agent_id: string;
-      room_id: number;
-      room_name: string;
-      directed_unread: number;
-      oldest_seq: number;
-      oldest_unix: number;
-      idle_seconds: number | null;
-      last_read_seq: number;
-    }[];
+    pending: PendingDirectedRow[];
     truncated: boolean;
     size_trimmed: boolean;
     next_after?: PendingCursor;
@@ -3336,16 +3456,7 @@ export class ChatStore {
       limit: lim + 1,
       ...(agentId === undefined ? {} : { target_agent: agentId }),
     };
-    const rows = statement.all(bindings) as {
-      agent_id: string;
-      room_id: number;
-      room_name: string;
-      directed_unread: number;
-      oldest_seq: number;
-      oldest_unix: number;
-      idle_seconds: number | null;
-      last_read_seq: number;
-    }[];
+    const rows = statement.all(bindings) as PendingDirectedRow[];
     const rowLimited = rows.length > lim;
     const candidates = rowLimited ? rows.slice(0, lim) : rows;
     const { rows: pending, sizeTrimmed } = fitRows(

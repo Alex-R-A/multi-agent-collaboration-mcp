@@ -84,19 +84,50 @@ function makeWorker() {
   };
 }
 
+function makePendingStore(readPending) {
+  const knownRoomIds = new Set();
+  const rows = () => {
+    const pending = readPending();
+    for (const entry of pending) knownRoomIds.add(entry.room_id);
+    return pending;
+  };
+  return {
+    pendingDirectedRoomPage(limit, afterRoomId, agentId) {
+      const pending = rows();
+      const candidates = [...knownRoomIds]
+        .filter((roomId) => afterRoomId === undefined || roomId > afterRoomId)
+        .sort((a, b) => a - b);
+      const scanned = candidates.slice(0, limit);
+      const selected = new Set(scanned);
+      return {
+        pending: pending.filter((entry) => selected.has(entry.room_id)),
+        scanned_room_ids: scanned,
+        ...(candidates.length > limit
+          ? { next_after_room_id: scanned[scanned.length - 1] }
+          : {}),
+        agentId,
+      };
+    },
+    pendingDirectedForRooms(_agentId, roomIds) {
+      const selected = new Set(roomIds);
+      return rows().filter((entry) => selected.has(entry.room_id));
+    },
+  };
+}
+
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 test("dispatcher selects its worker before paging", async () => {
   const { store, workerId } = setupWorkerStore(100);
   const worker = makeWorker();
   const dispatcher = new Dispatcher({ store, worker, agentId: workerId, intervalMs: 1_000, retainDiagnostics: true });
-  const pending = vi.spyOn(store, "pendingDirected");
+  const pendingPage = vi.spyOn(store, "pendingDirectedRoomPage");
   vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
   try {
     expect(store.pendingDirected(100).pending.some((row) => row.agent_id === workerId)).toBe(false);
     await dispatcher.tick();
-    expect(pending).toHaveBeenCalledWith(100, undefined, workerId);
+    expect(pendingPage).toHaveBeenCalledWith(100, undefined, workerId);
     expect(worker.starts).toHaveLength(1);
     expect(dispatcher.dispatches[0]?.key).toMatch(/:\d+$/);
   } finally {
@@ -182,31 +213,176 @@ test("consumed work is not redelivered when its turn completes", async () => {
   }
 });
 
-test("dispatcher follows every target page using the target filter", async () => {
+test("dispatcher follows every bounded target page using the target filter", async () => {
   const calls = [];
-  const store = { pendingDirected(limit, after, agentId) {
-    calls.push({ limit, after, agentId });
-    return after
-      ? { pending: [{ room_id: 2, room_name: "two", oldest_seq: 1 }] }
-      : { pending: [{ room_id: 1, room_name: "one", oldest_seq: 1 }], next_after: { room_id: 1 } };
-  } };
+  const unread = new Set([1, 2]);
+  const entry = (roomId) => ({
+    room_id: roomId,
+    room_name: roomId === 1 ? "one" : "two",
+    oldest_seq: 1,
+  });
+  const store = {
+    pendingDirectedRoomPage(limit, afterRoomId, agentId) {
+      calls.push({ limit, afterRoomId, agentId });
+      const roomId = afterRoomId === undefined ? 1 : 2;
+      return {
+        pending: unread.has(roomId) ? [entry(roomId)] : [],
+        scanned_room_ids: [roomId],
+        ...(roomId === 1 ? { next_after_room_id: 1 } : {}),
+      };
+    },
+    pendingDirectedForRooms(_agentId, roomIds) {
+      return roomIds.filter((roomId) => unread.has(roomId)).map(entry);
+    },
+  };
   const worker = makeWorker();
   const dispatcher = new Dispatcher({ store, worker, agentId: "target", intervalMs: 1_000, retainDiagnostics: true });
   vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   await dispatcher.tick();
+  unread.delete(1);
+  worker.completedTurns.set("turn-1", { id: "turn-1", status: "completed" });
+  worker.activeTurnId = null;
+  await dispatcher.tick();
+  await dispatcher.tick();
   expect(calls).toEqual([
-    { limit: 100, after: undefined, agentId: "target" },
-    { limit: 100, after: { room_id: 1 }, agentId: "target" },
+    { limit: 100, afterRoomId: undefined, agentId: "target" },
+    { limit: 100, afterRoomId: 1, agentId: "target" },
   ]);
   expect(dispatcher.dispatches.map((entry) => entry.key)).toEqual(["1:1", "2:1"]);
 });
 
-test("dispatcher sends one notice if a room moves between pending pages", async () => {
-  const store = { pendingDirected(_limit, after) {
-    return after
-      ? { pending: [{ room_id: 1, room_name: "line\nfeed", oldest_seq: 4 }] }
-      : { pending: [{ room_id: 1, room_name: "line\nfeed", oldest_seq: 2 }], next_after: { room_id: 1 } };
-  } };
+test("store scans one fixed membership page without recounting other rooms", () => {
+  const store = new ChatStore(":memory:");
+  const sender = mkAgent(store, "page-sender");
+  const target = mkAgent(store, "page-target");
+  const roomIds = [];
+  try {
+    for (let i = 0; i < 205; i++) {
+      const room = mkRoom(store, `page-${String(i).padStart(3, "0")}`);
+      roomIds.push(room.id);
+      store.joinRoom(room.id, sender, {});
+      store.joinRoom(room.id, target, {});
+      store.postMessage(room.id, sender, "work", "text", [target], null, null);
+    }
+
+    const first = store.pendingDirectedRoomPage(100, undefined, target);
+    const second = store.pendingDirectedRoomPage(100, first.next_after_room_id, target);
+    const third = store.pendingDirectedRoomPage(100, second.next_after_room_id, target);
+    expect(first.scanned_room_ids).toEqual(roomIds.slice(0, 100));
+    expect(second.scanned_room_ids).toEqual(roomIds.slice(100, 200));
+    expect(third.scanned_room_ids).toEqual(roomIds.slice(200));
+    expect(first.pending).toHaveLength(100);
+    expect(second.pending).toHaveLength(100);
+    expect(third.pending).toHaveLength(5);
+    expect(first.next_after_room_id).toBe(roomIds[99]);
+    expect(second.next_after_room_id).toBe(roomIds[199]);
+    expect(third.next_after_room_id).toBeUndefined();
+    expect(store.pendingDirectedForRooms(target, [roomIds[150]])).toEqual([
+      expect.objectContaining({ room_id: roomIds[150], agent_id: target }),
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
+test("dispatcher bounds retry state and eventually rotates through every room", async () => {
+  const roomIds = Array.from({ length: 250 }, (_, index) => index + 1);
+  const unread = new Set(roomIds.filter((roomId) => roomId !== 50));
+  const pageCalls = [];
+  const attempted = [];
+  const entry = (roomId) => ({
+    room_id: roomId,
+    room_name: `room-${roomId}`,
+    oldest_seq: 1,
+  });
+  const store = {
+    pendingDirectedRoomPage(limit, afterRoomId, agentId) {
+      pageCalls.push({ limit, afterRoomId, agentId });
+      const candidates = roomIds.filter(
+        (roomId) => afterRoomId === undefined || roomId > afterRoomId,
+      );
+      const scanned = candidates.slice(0, limit);
+      return {
+        pending: scanned.filter((roomId) => unread.has(roomId)).map(entry),
+        scanned_room_ids: scanned,
+        ...(candidates.length > limit
+          ? { next_after_room_id: scanned[scanned.length - 1] }
+          : {}),
+      };
+    },
+    pendingDirectedForRooms(_agentId, selected) {
+      return selected.filter((roomId) => unread.has(roomId)).map(entry);
+    },
+  };
+  let nextTurn = 0;
+  const worker = {
+    activeTurnId: null,
+    completedTurns: new Map(),
+    async startTurn(prompt) {
+      this.activeTurnId = `turn-${++nextTurn}`;
+      this.record(prompt);
+      return this.activeTurnId;
+    },
+    async steer(prompt) {
+      this.record(prompt);
+      return this.activeTurnId;
+    },
+    record(prompt) {
+      const roomId = Number(prompt.match(/room (\d+)/)?.[1]);
+      attempted.push({ roomId, pageCalls: pageCalls.length });
+      unread.delete(roomId);
+    },
+  };
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  const dispatcher = new Dispatcher({ store, worker, agentId: "target", intervalMs: 1_000 });
+  const retained = [];
+  await dispatcher.tick();
+  retained.push(dispatcher.deliveries.size);
+  await dispatcher.tick();
+  retained.push(dispatcher.deliveries.size);
+  expect(pageCalls).toHaveLength(1);
+  expect(dispatcher.deliveries.size).toBe(99);
+  worker.completedTurns.set(worker.activeTurnId, {
+    id: worker.activeTurnId,
+    status: "completed",
+  });
+  worker.activeTurnId = null;
+  await dispatcher.tick();
+  retained.push(dispatcher.deliveries.size);
+  unread.add(50);
+  for (let page = 0; page < 2; page++) {
+    await dispatcher.tick();
+    retained.push(dispatcher.deliveries.size);
+    worker.completedTurns.set(worker.activeTurnId, {
+      id: worker.activeTurnId,
+      status: "completed",
+    });
+    worker.activeTurnId = null;
+    await dispatcher.tick();
+    retained.push(dispatcher.deliveries.size);
+  }
+  await dispatcher.tick();
+  retained.push(dispatcher.deliveries.size);
+
+  expect(attempted[0].pageCalls).toBe(1);
+  expect(pageCalls.map(({ afterRoomId }) => afterRoomId)).toEqual([
+    undefined,
+    100,
+    200,
+    undefined,
+  ]);
+  expect(Math.max(...retained)).toBeLessThanOrEqual(100);
+  expect(attempted.map(({ roomId }) => roomId)).toHaveLength(250);
+  expect(new Set(attempted.map(({ roomId }) => roomId)).size).toBe(250);
+  expect(attempted.at(-1).roomId).toBe(50);
+});
+
+test("dispatcher sends one notice for a duplicated room snapshot", async () => {
+  const rows = [
+    { room_id: 1, room_name: "line\nfeed", oldest_seq: 2 },
+    { room_id: 1, room_name: "line\nfeed", oldest_seq: 4 },
+  ];
+  const store = makePendingStore(() => rows);
   const worker = makeWorker();
   const log = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   const dispatcher = new Dispatcher({ store, worker, agentId: "target", retainDiagnostics: true });
@@ -233,7 +409,7 @@ test("a rejected room uses its retry budget without blocking another room", asyn
   };
   vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   const errors = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-  const dispatcher = new Dispatcher({ store: { pendingDirected: () => ({ pending }) }, worker, agentId: "target" });
+  const dispatcher = new Dispatcher({ store: makePendingStore(() => pending), worker, agentId: "target" });
   await dispatcher.tick();
   await dispatcher.tick();
   await dispatcher.tick();
@@ -258,7 +434,9 @@ test("completion before start response leaves the worker idle for directed work"
   worker.onNotification({ method: "turn/started", params: { turn: { id: "first" } } });
   worker.onNotification({ method: "turn/completed", params: { turn: { id: "first", status: "completed" } } });
   let pending = false;
-  const store = { pendingDirected: () => ({ pending: pending ? [{ room_id: 1, room_name: "one", oldest_seq: 1 }] : [] }) };
+  const store = makePendingStore(() => pending
+    ? [{ room_id: 1, room_name: "one", oldest_seq: 1 }]
+    : []);
   const dispatcher = new Dispatcher({ store, worker, agentId: "target", intervalMs: 1_000 });
   vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   await dispatcher.tick();
@@ -282,7 +460,9 @@ test("normal dispatcher releases completed turn data over repeated deliveries", 
   expect(worker.textForTurn("bootstrap")).toBe("bootstrap output");
   worker.finishBootstrap();
   let pending = true;
-  const store = { pendingDirected: () => ({ pending: pending ? [{ room_id: 1, room_name: "one", oldest_seq: client.n + 1 }] : [] }) };
+  const store = makePendingStore(() => pending
+    ? [{ room_id: 1, room_name: "one", oldest_seq: client.n + 1 }]
+    : []);
   const dispatcher = new Dispatcher({ store, worker, agentId: "target", intervalMs: 1_000 });
   vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   for (let i = 0; i < 100; i++) {
@@ -592,7 +772,7 @@ test("a lost start response cannot be blindly retried or revived by a late notif
   const worker = new CodexWorker(client, { cwd: ROOT, model: "test", ephemeral: false });
   worker.threadId = "thread";
   const dispatcher = new Dispatcher({
-    store: { pendingDirected: () => ({ pending: [{ room_id: 1, room_name: "one", oldest_seq: 1 }] }) },
+    store: makePendingStore(() => [{ room_id: 1, room_name: "one", oldest_seq: 1 }]),
     worker, agentId: "target", intervalMs: 500,
   });
   vi.spyOn(process.stderr, "write").mockImplementation(() => true);

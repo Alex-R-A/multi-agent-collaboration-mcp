@@ -485,6 +485,9 @@ function deliveryPrompt(roomId) {
   return `Agent Chat has directed unread work for you in room ${roomId}. Call catch_up for that room until remaining is zero or stops falling. Act on the new messages, post any requested reply in Agent Chat, and continue your existing assignment. Receiving a chat message does not end the assignment.`;
 }
 
+const DISPATCH_ROOM_PAGE_SIZE = 100;
+const TERMINAL_DELIVERY_CACHE_SIZE = 100;
+
 class Dispatcher {
   constructor({ store, worker, agentId, intervalMs, retainDiagnostics = false }) {
     this.store = store;
@@ -494,6 +497,9 @@ class Dispatcher {
     this.timer = null;
     this.running = false;
     this.deliveries = new Map();
+    this.terminalDeliveries = new Map();
+    this.roomPageAfter = undefined;
+    this.activeRoomPage = null;
     this.maxDeliveryAttempts = 2; // initial attempt plus one retry
     this.dispatches = [];
     this.retainDiagnostics = retainDiagnostics;
@@ -510,45 +516,103 @@ class Dispatcher {
     this.timer = null;
   }
 
+  rememberTerminalDelivery(key, roomId) {
+    this.terminalDeliveries.delete(key);
+    this.terminalDeliveries.set(key, roomId);
+    while (this.terminalDeliveries.size > TERMINAL_DELIVERY_CACHE_SIZE) {
+      this.terminalDeliveries.delete(this.terminalDeliveries.keys().next().value);
+    }
+  }
+
+  loadRoomPage() {
+    const page = this.store.pendingDirectedRoomPage(
+      DISPATCH_ROOM_PAGE_SIZE,
+      this.roomPageAfter,
+      this.agentId,
+    );
+    if (page.scanned_room_ids.length === 0) {
+      this.roomPageAfter = undefined;
+      return [];
+    }
+    this.activeRoomPage = {
+      roomIds: page.scanned_room_ids,
+      nextAfter: page.next_after_room_id,
+    };
+    return page.pending;
+  }
+
+  advanceRoomPage() {
+    this.roomPageAfter = this.activeRoomPage?.nextAfter;
+    this.activeRoomPage = null;
+    this.deliveries.clear();
+  }
+
   async tick() {
     if (this.running) return;
     this.running = true;
     try {
+      const pending = this.activeRoomPage
+        ? this.store.pendingDirectedForRooms(
+            this.agentId,
+            this.activeRoomPage.roomIds,
+          )
+        : this.loadRoomPage();
+      if (!this.activeRoomPage) return;
+
       const matches = new Map();
-      let after;
-      for (;;) {
-        const page = this.store.pendingDirected(100, after, this.agentId);
-        for (const entry of page.pending) {
-          const prior = matches.get(entry.room_id);
-          if (!prior || prior.oldest_seq <= entry.oldest_seq) matches.set(entry.room_id, entry);
+      for (const entry of pending) {
+        const prior = matches.get(entry.room_id);
+        if (!prior || prior.oldest_seq <= entry.oldest_seq) {
+          matches.set(entry.room_id, entry);
         }
-        if (!page.next_after) break;
-        after = page.next_after;
       }
-      const liveKeys = new Set(Array.from(matches.values(), (entry) => `${entry.room_id}:${entry.oldest_seq}`));
+      const activeRoomIds = new Set(this.activeRoomPage.roomIds);
+      const liveKeys = new Map(
+        Array.from(matches.values(), (entry) => [
+          entry.room_id,
+          `${entry.room_id}:${entry.oldest_seq}`,
+        ]),
+      );
+      for (const [key, roomId] of this.terminalDeliveries) {
+        if (activeRoomIds.has(roomId) && liveKeys.get(roomId) !== key) {
+          this.terminalDeliveries.delete(key);
+        }
+      }
       for (const [key, delivery] of this.deliveries) {
-        if (!liveKeys.has(key)) {
+        const turn = delivery.turnId
+          ? this.worker.completedTurns.get(delivery.turnId)
+          : undefined;
+        if (liveKeys.get(delivery.roomId) !== key) {
+          // Reading the message does not mean the turn that received its
+          // notice has finished. Keep one slot per room until completion so a
+          // fast catch_up cannot feed unbounded later pages into one turn.
+          if (delivery.turnId && !turn) continue;
           this.deliveries.delete(key);
           continue;
         }
-        const turn = this.worker.completedTurns.get(delivery.turnId);
         if (!turn) continue;
         if (delivery.attempts < this.maxDeliveryAttempts) {
           delivery.turnId = null;
           continue;
         }
-        if (!delivery.failureReported) {
-          process.stderr.write(
-            `Delivery failed key=${key} turn=${delivery.turnId} status=${turn.status}; ` +
-              `retry limit reached with unread work\n`,
-          );
-          delivery.failureReported = true;
-        }
+        process.stderr.write(
+          `Delivery failed key=${key} turn=${delivery.turnId} status=${turn.status}; ` +
+            `retry limit reached with unread work\n`,
+        );
+        this.rememberTerminalDelivery(key, delivery.roomId);
+        this.deliveries.delete(key);
       }
+      const inFlightRoomIds = new Set(
+        Array.from(this.deliveries.values())
+          .filter((delivery) => delivery.turnId)
+          .map((delivery) => delivery.roomId),
+      );
       for (const entry of matches.values()) {
         const key = `${entry.room_id}:${entry.oldest_seq}`;
+        if (this.terminalDeliveries.has(key)) continue;
         const prior = this.deliveries.get(key);
-        if (prior?.turnId || prior?.failureReported) continue;
+        if (prior?.turnId) continue;
+        if (inFlightRoomIds.has(entry.room_id)) continue;
         const mode = this.worker.activeTurnId ? "steer" : "start";
         const prompt = deliveryPrompt(entry.room_id);
         const attempts = (prior?.attempts ?? 0) + 1;
@@ -562,7 +626,16 @@ class Dispatcher {
           // Transport failure and timeouts have an unknown outcome.
           if (!error?.rpcRejected) throw error;
           const failureReported = attempts >= this.maxDeliveryAttempts;
-          this.deliveries.set(key, { attempts, turnId: null, failureReported });
+          if (failureReported) {
+            this.rememberTerminalDelivery(key, entry.room_id);
+            this.deliveries.delete(key);
+          } else {
+            this.deliveries.set(key, {
+              attempts,
+              turnId: null,
+              roomId: entry.room_id,
+            });
+          }
           process.stderr.write(
             `Delivery rejected key=${key} attempt=${attempts}: ${error.message}` +
               (failureReported ? "; retry limit reached with unread work\n" : "\n"),
@@ -572,12 +645,20 @@ class Dispatcher {
         this.deliveries.set(key, {
           attempts,
           turnId,
-          failureReported: false,
+          roomId: entry.room_id,
         });
         if (this.retainDiagnostics) this.dispatches.push({ key, mode, turnId, atMs: Date.now() });
         process.stdout.write(
           `Dispatched room=${JSON.stringify(entry.room_name)} seq=${entry.oldest_seq} mode=${mode} turn=${turnId}\n`,
         );
+      }
+      if (
+        this.deliveries.size === 0 &&
+        Array.from(matches.values()).every((entry) =>
+          this.terminalDeliveries.has(`${entry.room_id}:${entry.oldest_seq}`),
+        )
+      ) {
+        this.advanceRoomPage();
       }
     } catch (error) {
       process.stderr.write(`Dispatcher error: ${error.message}\n`);
