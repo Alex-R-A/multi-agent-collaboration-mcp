@@ -36,6 +36,12 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test("viewer page has no remote assets", () => {
+  expect(source).not.toMatch(
+    /(?:@import\b[^;]*|url\([^)]*|(?:src|href)\s*=\s*["'][^"']*)https?:\/\//i,
+  );
+});
+
 test("viewer storage and replay are scoped after the database identity is known", () => {
   const stored = new Map();
   const localStorage = {
