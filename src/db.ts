@@ -526,10 +526,18 @@ export type RoomRow = {
   name: string;
   description: string | null;
   pinned: string | null;
+  handoff_seq: number | null;
+  handoff_source_author: string | null;
+  handoff_revision: number;
+  handoff_updated_by: string | null;
+  handoff_updated_at: string | null;
   created_at: string;
 };
 
-export type RoomSummary = RoomRow & {
+export type RoomSummary = Pick<
+  RoomRow,
+  "id" | "name" | "description" | "pinned" | "created_at"
+> & {
   members: number;
   messages: number;
   last_activity: string | null;
@@ -538,6 +546,29 @@ export type RoomSummary = RoomRow & {
   pinned_truncated?: boolean;
   description_truncated?: boolean;
 };
+
+export type RoomHandoff = {
+  revision: number;
+  updated_by: string | null;
+  updated_at: string | null;
+  source: {
+    room_id: number;
+    room_name: string;
+    seq: number;
+    from: string;
+    available: boolean;
+    author_retired: boolean;
+    author_missing: boolean;
+  } | null;
+};
+
+export type SetRoomHandoffResult =
+  | { updated: true; handoff: RoomHandoff }
+  | {
+      updated: false;
+      conflict: "stale_revision";
+      current_revision: number;
+    };
 
 /** A row of the agents table: one PERSONA, LLM or human. */
 export type PersonaRow = {
@@ -1149,11 +1180,44 @@ export class ChatStore {
       WHERE NOT EXISTS (SELECT 1 FROM database_identity);
 
       CREATE TABLE IF NOT EXISTS rooms (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        name        TEXT NOT NULL UNIQUE,
-        description TEXT,
-        pinned      TEXT,
-        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        name                  TEXT NOT NULL UNIQUE,
+        description           TEXT,
+        pinned                TEXT,
+        handoff_seq           INTEGER,
+        handoff_source_author TEXT,
+        handoff_revision      INTEGER NOT NULL DEFAULT 0,
+        handoff_updated_by    TEXT,
+        handoff_updated_at    TEXT,
+        created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+        CHECK (
+          typeof(handoff_revision) = 'integer'
+          AND handoff_revision BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+          AND (
+            (handoff_revision = 0
+             AND handoff_seq IS NULL
+             AND handoff_source_author IS NULL
+             AND handoff_updated_by IS NULL
+             AND handoff_updated_at IS NULL)
+            OR
+            (handoff_revision > 0
+             AND handoff_updated_by IS NOT NULL
+             AND length(handoff_updated_by) BETWEEN 1 AND ${MAX_AGENT_ID_CHARS}
+             AND instr(handoff_updated_by, char(0)) = 0
+             AND handoff_updated_at IS NOT NULL
+             AND length(handoff_updated_at) BETWEEN 1 AND 64
+             AND instr(handoff_updated_at, char(0)) = 0
+             AND (
+               (handoff_seq IS NULL AND handoff_source_author IS NULL)
+               OR
+               (typeof(handoff_seq) = 'integer'
+                AND handoff_seq BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+                AND handoff_source_author IS NOT NULL
+                AND length(handoff_source_author) BETWEEN 1 AND ${MAX_AGENT_ID_CHARS}
+                AND instr(handoff_source_author, char(0)) = 0)
+             ))
+          )
+        )
       );
 
       -- One row per PERSONA, in exactly three legal shapes:
@@ -1470,6 +1534,22 @@ export class ChatStore {
       WHEN instr(NEW.pinned, char(0)) > 0 BEGIN
         SELECT RAISE(ABORT, 'room pinned intro contains a NUL character (U+0000)');
       END;
+      CREATE TRIGGER IF NOT EXISTS rooms_handoff_require_source
+      BEFORE UPDATE OF handoff_seq, handoff_source_author ON rooms
+      WHEN NEW.handoff_seq IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM messages g
+         WHERE g.room_id = NEW.id
+           AND g.seq = NEW.handoff_seq
+           AND g.agent_id = NEW.handoff_source_author
+      ) BEGIN
+        SELECT RAISE(ABORT, 'room handoff source author must match the selected message');
+      END;
+      CREATE TRIGGER IF NOT EXISTS rooms_handoff_revision_step
+      BEFORE UPDATE OF handoff_seq, handoff_source_author, handoff_revision,
+                       handoff_updated_by, handoff_updated_at ON rooms
+      WHEN NEW.handoff_revision != OLD.handoff_revision + 1 BEGIN
+        SELECT RAISE(ABORT, 'room handoff revision must increment by one');
+      END;
       CREATE TRIGGER IF NOT EXISTS agents_reject_nul_insert BEFORE INSERT ON agents
       WHEN instr(NEW.description, char(0)) > 0 BEGIN
         SELECT RAISE(ABORT, 'agent description contains a NUL character (U+0000)');
@@ -1707,6 +1787,158 @@ export class ChatStore {
       }
     });
     tx.immediate();
+  }
+
+  /** Read the selected same-room handoff without advancing any read marker. */
+  getRoomHandoff(roomId: number): RoomHandoff | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT r.id AS room_id,
+                r.name AS room_name,
+                r.handoff_seq,
+                r.handoff_source_author,
+                r.handoff_revision,
+                r.handoff_updated_by,
+                r.handoff_updated_at,
+                CASE WHEN r.handoff_seq IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM messages g
+                   WHERE g.room_id = r.id
+                     AND g.seq = r.handoff_seq
+                     AND g.agent_id = r.handoff_source_author
+                ) THEN 1 ELSE 0 END AS source_available,
+                CASE WHEN source.id IS NOT NULL AND source.retired_at IS NOT NULL
+                     THEN 1 ELSE 0 END AS source_author_retired,
+                CASE WHEN r.handoff_source_author IS NOT NULL AND source.id IS NULL
+                     THEN 1 ELSE 0 END AS source_author_missing
+           FROM rooms r
+           LEFT JOIN agents source ON source.id = r.handoff_source_author
+          WHERE r.id = ?`,
+      )
+      .get(roomId) as
+      | {
+          room_id: number;
+          room_name: string;
+          handoff_seq: number | null;
+          handoff_source_author: string | null;
+          handoff_revision: number;
+          handoff_updated_by: string | null;
+          handoff_updated_at: string | null;
+          source_available: number;
+          source_author_retired: number;
+          source_author_missing: number;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      revision: row.handoff_revision,
+      updated_by: row.handoff_updated_by,
+      updated_at: row.handoff_updated_at,
+      source:
+        row.handoff_seq === null
+          ? null
+          : {
+              room_id: row.room_id,
+              room_name: row.room_name,
+              seq: row.handoff_seq,
+              from: row.handoff_source_author as string,
+              available: row.source_available === 1,
+              author_retired: row.source_author_retired === 1,
+              author_missing: row.source_author_missing === 1,
+            },
+    };
+  }
+
+  /** Select or clear a same-room handoff under a monotonic revision guard. */
+  setRoomHandoff(
+    roomId: number,
+    agentId: string,
+    seq: number | null,
+    expectedRevision: number,
+  ): SetRoomHandoffResult {
+    requireIntegerInRange(
+      expectedRevision,
+      "set_room_handoff expected_revision",
+      0,
+      Number.MAX_SAFE_INTEGER,
+    );
+    if (seq !== null) {
+      requireIntegerInRange(
+        seq,
+        "set_room_handoff seq",
+        1,
+        Number.MAX_SAFE_INTEGER,
+      );
+    }
+    const tx = this.db.transaction(() => {
+      this.requireLive(agentId);
+      this.requirePresent(roomId, agentId);
+      const current = this.db
+        .prepare(
+          "SELECT name, handoff_revision FROM rooms WHERE id = ?",
+        )
+        .get(roomId) as { name: string; handoff_revision: number } | undefined;
+      if (!current) {
+        throw new Error(
+          `internal invariant violated: room ${roomId} has a live membership ` +
+            "but no room row; the database may be corrupt",
+        );
+      }
+      if (current.handoff_revision !== expectedRevision) {
+        return {
+          updated: false as const,
+          conflict: "stale_revision" as const,
+          current_revision: current.handoff_revision,
+        };
+      }
+      if (current.handoff_revision === Number.MAX_SAFE_INTEGER) {
+        throw new Error("room handoff revision is exhausted");
+      }
+      const sourceAuthor =
+        seq === null
+          ? null
+          : (
+              this.db
+                .prepare(
+                  "SELECT agent_id FROM messages WHERE room_id = ? AND seq = ?",
+                )
+                .get(roomId, seq) as { agent_id: string } | undefined
+            )?.agent_id;
+      if (seq !== null && sourceAuthor === undefined) {
+        throw new Error(
+          `no message ${seq} in room "${current.name}"; select an existing message`,
+        );
+      }
+      const info = this.db
+        .prepare(
+          `UPDATE rooms
+              SET handoff_seq = ?,
+                  handoff_source_author = ?,
+                  handoff_revision = handoff_revision + 1,
+                  handoff_updated_by = ?,
+                  handoff_updated_at = datetime('now')
+            WHERE id = ? AND handoff_revision = ?`,
+        )
+        .run(
+          seq,
+          sourceAuthor ?? null,
+          agentId,
+          roomId,
+          expectedRevision,
+        );
+      if (info.changes !== 1) {
+        throw new Error(
+          "internal invariant violated: room handoff changed inside its write transaction",
+        );
+      }
+      const handoff = this.getRoomHandoff(roomId);
+      if (!handoff) {
+        throw new Error(
+          "internal invariant violated: updated room handoff disappeared",
+        );
+      }
+      return { updated: true as const, handoff };
+    });
+    return tx.immediate();
   }
 
   getRoom(roomId: number): RoomRow | undefined {

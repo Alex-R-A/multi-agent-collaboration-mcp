@@ -1064,6 +1064,12 @@ test("periodic room detail refresh removes stale pins and rejects older response
       ...summary,
       description: "full description",
       pinned: "old instructions",
+      handoff: {
+        revision: 1,
+        updated_by: "selector",
+        updated_at: "2026-12-04 00:00:00",
+        source: { seq: 3, available: true },
+      },
     },
     roomEpoch: 4,
     roomDetailGeneration: 0,
@@ -1098,9 +1104,14 @@ test("periodic room detail refresh removes stale pins and rejects older response
     members: 2,
     description: "full description",
     pinned: "old instructions",
+    handoff: expect.objectContaining({ revision: 1 }),
   });
   expect(detailCalls).toEqual([{
-    room: expect.objectContaining({ id: 7, pinned: "old instructions" }),
+    room: expect.objectContaining({
+      id: 7,
+      pinned: "old instructions",
+      handoff: expect.objectContaining({ revision: 1 }),
+    }),
     epoch: 4,
   }]);
   expect(goneCalls).toEqual([]);
@@ -1150,6 +1161,93 @@ test("periodic room detail refresh removes stale pins and rejects older response
   await retry;
   expect(state.current.pinned).toBe("replacement");
   expect(renders).toBe(2);
+});
+
+test("room head renders handoff provenance, missing sources, and source jumps", () => {
+  const state = {
+    current: {
+      id: 7,
+      name: "selected-room",
+      description: "full description",
+      members: 2,
+      pinned: null,
+      handoff: {
+        revision: 4,
+        updated_by: "selector-agent",
+        updated_at: "2026-12-04 01:02:03",
+        source: {
+          seq: 17,
+          from: "source-agent",
+          available: true,
+          author_retired: true,
+          author_missing: false,
+        },
+      },
+    },
+    searchMode: true,
+  };
+  const node = () => ({ hidden: false, textContent: "", disabled: false, title: "" });
+  const el = {
+    roomHead: node(),
+    roomName: node(),
+    roomDesc: node(),
+    roomStats: node(),
+    mobileTitle: node(),
+    pinned: node(),
+    pinnedPreview: node(),
+    pinnedBody: node(),
+    handoff: node(),
+    handoffInfo: node(),
+    handoffOpen: node(),
+  };
+  const renderRoomHead = compile(
+    "renderRoomHead",
+    "function renderRoomHead()",
+    "// ---- stream",
+    { state, el, flat: (value) => value },
+  );
+  renderRoomHead();
+  expect(el.handoff.hidden).toBe(false);
+  expect(el.handoffInfo.textContent).toContain("Message #17 from source-agent (retired)");
+  expect(el.handoffInfo.textContent).toContain("Selected by selector-agent");
+  expect(el.handoffInfo.textContent).toContain("revision 4");
+  expect(el.handoffOpen).toMatchObject({
+    disabled: false,
+    title: "Open message #17",
+  });
+
+  state.current.handoff.source.available = false;
+  state.current.handoff.source.author_retired = false;
+  state.current.handoff.source.author_missing = true;
+  renderRoomHead();
+  expect(el.handoffInfo.textContent).toContain("author record missing");
+  expect(el.handoffInfo.textContent).toContain("Source is no longer available");
+  expect(el.handoffOpen.disabled).toBe(true);
+
+  const exits = [];
+  const jumps = [];
+  const openHandoffSource = compile(
+    "openHandoffSource",
+    "function openHandoffSource()",
+    "// Build the DOM nodes",
+    {
+      state,
+      exitSearch: (bottom) => exits.push(bottom),
+      jumpToSeq: (seq) => jumps.push(seq),
+    },
+  );
+  openHandoffSource();
+  expect(exits).toEqual([]);
+  expect(jumps).toEqual([]);
+  state.current.handoff.source.available = true;
+  openHandoffSource();
+  expect(exits).toEqual([false]);
+  expect(jumps).toEqual([17]);
+
+  state.current.handoff.source = null;
+  renderRoomHead();
+  expect(el.handoff.hidden).toBe(true);
+  expect(el.handoffOpen.disabled).toBe(true);
 });
 
 let directory;
@@ -1234,6 +1332,75 @@ test("viewer context is stable across restart and distinct for a fresh database"
     await stopViewer(otherViewer?.child);
     otherStore?.close();
   }
+});
+
+test("room detail exposes bounded handoff provenance and survives source pruning", async () => {
+  const suffix = randomUUID().slice(0, 8);
+  const handoffRoom = mkRoom(store, `viewer-handoff-${suffix}`);
+  const author = mkMember(store, handoffRoom.id, `viewer-handoff-author-${suffix}`);
+  const largeBody = "h".repeat(1_000_000);
+  const sourceMessage = store.postMessage(
+    handoffRoom.id,
+    author,
+    largeBody,
+    "text",
+    null,
+    null,
+    null,
+  );
+  expect(sourceMessage.posted).toBe(true);
+  expect(store.setRoomHandoff(
+    handoffRoom.id,
+    author,
+    sourceMessage.seq,
+    0,
+  )).toMatchObject({ updated: true, handoff: { revision: 1 } });
+
+  const selected = await (
+    await fetch(base + `/api/room?id=${handoffRoom.id}`)
+  ).json();
+  expect(selected.room.handoff).toMatchObject({
+    revision: 1,
+    updated_by: author,
+    source: {
+      room_id: handoffRoom.id,
+      room_name: handoffRoom.name,
+      seq: sourceMessage.seq,
+      from: author,
+      available: true,
+      author_retired: false,
+      author_missing: false,
+    },
+  });
+  expect(JSON.stringify(selected).length).toBeLessThan(2000);
+  expect(JSON.stringify(selected)).not.toContain(largeBody.slice(0, 100));
+
+  store.postMessage(
+    handoffRoom.id,
+    author,
+    "retained tail",
+    "text",
+    null,
+    null,
+    null,
+  );
+  expect(store.pruneMessages(handoffRoom.id, author, 1, true)).toEqual({
+    deleted: 1,
+    kept: 1,
+  });
+  const pruned = await (
+    await fetch(base + `/api/room?id=${handoffRoom.id}`)
+  ).json();
+  expect(pruned.room.handoff.source).toMatchObject({
+    seq: sourceMessage.seq,
+    from: author,
+    available: false,
+  });
+
+  store.deleteRoom(handoffRoom.id, author);
+  expect((await (
+    await fetch(base + `/api/room?id=${handoffRoom.id}`)
+  ).json()).room).toBeNull();
 });
 
 test("exact room lookup reaches a quiet room displaced from the capped list", async () => {

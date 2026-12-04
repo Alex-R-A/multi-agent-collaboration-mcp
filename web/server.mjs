@@ -210,26 +210,71 @@ function listRooms(exactName = null) {
   return { rooms };
 }
 
-// Full detail for ONE room (name, description, and the WHOLE pinned intro),
-// fetched when a room is opened -- the sidebar list omits the pinned. Returns
-// null when the room does not exist. Deletion confirmation uses the lean
-// /api/room-exists probe so it never re-fetches a large pinned document.
+// Full detail for ONE room: name, description, whole pinned intro, and bounded
+// handoff provenance. Fetched when a room is opened; the sidebar list omits
+// pinned and handoff data. Returns null when the room does not exist. Deletion
+// confirmation uses the lean /api/room-exists probe so it never re-fetches a
+// large pinned document.
 function getRoomDetail(roomId) {
   const d = getDb();
   if (!d) return null;
-  return (
-    d
-      .prepare(
-        `SELECT r.id, r.name, r.description, r.pinned,
-                (SELECT COUNT(*) FROM memberships m
-                 WHERE m.room_id = r.id AND m.left_at IS NULL) AS members,
-                (SELECT created_at FROM messages g WHERE g.room_id = r.id
-                 ORDER BY seq DESC LIMIT 1) AS last_activity,
-                (SELECT MAX(seq) FROM messages g WHERE g.room_id = r.id) AS last_seq
-         FROM rooms r WHERE r.id = ?`,
-      )
-      .get(roomId) ?? null
-  );
+  const row = d
+    .prepare(
+      `SELECT r.id, r.name, r.description, r.pinned,
+              r.handoff_seq, r.handoff_source_author, r.handoff_revision,
+              r.handoff_updated_by, r.handoff_updated_at,
+              CASE WHEN r.handoff_seq IS NOT NULL AND EXISTS (
+                SELECT 1 FROM messages g
+                 WHERE g.room_id = r.id
+                   AND g.seq = r.handoff_seq
+                   AND g.agent_id = r.handoff_source_author
+              ) THEN 1 ELSE 0 END AS handoff_source_available,
+              CASE WHEN source.id IS NOT NULL AND source.retired_at IS NOT NULL
+                   THEN 1 ELSE 0 END AS handoff_author_retired,
+              CASE WHEN r.handoff_source_author IS NOT NULL AND source.id IS NULL
+                   THEN 1 ELSE 0 END AS handoff_author_missing,
+              (SELECT COUNT(*) FROM memberships m
+               WHERE m.room_id = r.id AND m.left_at IS NULL) AS members,
+              (SELECT created_at FROM messages g WHERE g.room_id = r.id
+               ORDER BY seq DESC LIMIT 1) AS last_activity,
+              (SELECT MAX(seq) FROM messages g WHERE g.room_id = r.id) AS last_seq
+       FROM rooms r
+       LEFT JOIN agents source ON source.id = r.handoff_source_author
+       WHERE r.id = ?`,
+    )
+    .get(roomId);
+  if (!row) return null;
+  const {
+    handoff_seq,
+    handoff_source_author,
+    handoff_revision,
+    handoff_updated_by,
+    handoff_updated_at,
+    handoff_source_available,
+    handoff_author_retired,
+    handoff_author_missing,
+    ...room
+  } = row;
+  return {
+    ...room,
+    handoff: {
+      revision: handoff_revision,
+      updated_by: handoff_updated_by,
+      updated_at: handoff_updated_at,
+      source:
+        handoff_seq === null
+          ? null
+          : {
+              room_id: row.id,
+              room_name: row.name,
+              seq: handoff_seq,
+              from: handoff_source_author,
+              available: handoff_source_available === 1,
+              author_retired: handoff_author_retired === 1,
+              author_missing: handoff_author_missing === 1,
+            },
+    },
+  };
 }
 
 function roomExists(roomId) {

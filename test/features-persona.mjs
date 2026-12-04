@@ -980,6 +980,7 @@ try {
       claim: () => store.claimResource(one, "ghost", actor.id, 60, null),
       wait: () => store.beginWaitLease(one, actor.id, 30),
       set_intro: () => store.setPinned(one, actor.id, "ghost"),
+      set_handoff: () => store.setRoomHandoff(one, actor.id, 1, 0),
       prune: () => store.pruneMessages(one, actor.id, 1, true),
     };
     for (const [name, fn] of Object.entries(leftCalls)) {
@@ -994,16 +995,18 @@ try {
       );
     }
     check(
-      "left-room refusals changed no marker, role, message, or intro",
+      "left-room refusals changed no marker, role, message, intro, or handoff",
       store.getCursor(one, actor.id).last_read_seq === markerBeforeLeave &&
         store.getRole(one, actor.id) === "writer" &&
         store.readHistory(one, 50).messages.length === 2 &&
-        store.getRoom(one).pinned === null,
+        store.getRoom(one).pinned === null &&
+        store.getRoomHandoff(one).revision === 0,
       {
         cursor: store.getCursor(one, actor.id),
         role: store.getRole(one, actor.id),
         messages: store.readHistory(one, 50).messages,
         room: store.getRoom(one),
+        handoff: store.getRoomHandoff(one),
       },
     );
     const leftAt = store.getCursor(one, actor.id).left_at;

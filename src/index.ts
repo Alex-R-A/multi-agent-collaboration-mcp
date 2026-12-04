@@ -1522,7 +1522,9 @@ server.registerTool(
       "Join a room (id or name) and make it active for this runtime. Requires " +
       "a bound persona (identify_persona first). Returns your " +
       "persona (brand/model/version, persona_description) alongside the room " +
-      "(room_name, room_description, pinned) and your room-local `role`. " +
+      "(room_name, room_description, pinned, revisioned handoff) and your " +
+      "room-local `role`. A present handoff names one source message; fetch " +
+      "its body with get_message. " +
       "Rejoining RESUMES your read position; `cursor_start` only applies the " +
       "first time you join a given room. `role` is ROOM-LOCAL: it describes " +
       "what you are in this room and does not follow you to others (change or " +
@@ -1581,6 +1583,14 @@ server.registerTool(
             "to see what remains, or create_room to make a new one",
         );
       }
+      const handoff = store.getRoomHandoff(target.id);
+      if (!handoff) {
+        session.roomId = null;
+        return fail(
+          `room "${target.name}" was deleted while joining; use list_rooms ` +
+            "to see what remains, or create_room to make a new one",
+        );
+      }
       const persona = store.getPersona(agentId);
       const poller = pollerLaunch(agentId);
       return ok({
@@ -1599,6 +1609,7 @@ server.registerTool(
         // strings owned by different things.
         room_description: target.description,
         pinned: target.pinned,
+        handoff,
         role: store.getRole(target.id, agentId),
         new_membership: created,
         ...(created && cursor_start === "latest"
@@ -3269,6 +3280,50 @@ server.registerTool(
       const value = text.length > 0 ? text : null;
       store.setPinned(roomId, agentId, value);
       return ok({ room_id: roomId, pinned: value });
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "set_room_handoff",
+  {
+    title: "Set room handoff",
+    description:
+      "Select or clear one existing message as the active room's handoff. " +
+      "Pass that message's seq, or null to clear. The source must belong to " +
+      "this room. Pass the current handoff revision from join_room; a stale " +
+      "revision is rejected instead of replacing a newer choice. This does " +
+      "not copy the message, advance a read marker, or transfer identity, " +
+      "membership, role, claims, or authority. Read the body with get_message.",
+    inputSchema: z.object({
+      seq: z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .nullable()
+        .describe("Existing message number in the active room, or null to clear"),
+      expected_revision: z
+        .number()
+        .int()
+        .nonnegative()
+        .max(Number.MAX_SAFE_INTEGER)
+        .describe("Current handoff revision returned by join_room"),
+    }).strict(),
+  },
+  async ({ seq, expected_revision }) => {
+    try {
+      touchSession();
+      const { agentId, roomId, roomName } = requireActive();
+      const result = store.setRoomHandoff(
+        roomId,
+        agentId,
+        seq,
+        expected_revision,
+      );
+      return ok({ room_id: roomId, room_name: roomName, ...result });
     } catch (e) {
       return failFrom(e);
     }

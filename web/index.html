@@ -472,6 +472,42 @@
         word-break: break-word;
       }
 
+      #handoff {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin: 8px auto 0;
+        width: calc(100% - 52px);
+        max-width: 920px;
+        border: 1px solid var(--line);
+        border-left: 3px solid var(--accent);
+        border-radius: 8px;
+        background: var(--surface);
+        padding: 8px 12px;
+        font-size: 11.5px;
+        color: var(--text-dim);
+        z-index: 1;
+      }
+      #handoff[hidden] {
+        display: none;
+      }
+      .handoff-label {
+        margin-right: 9px;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--accent);
+      }
+      #handoff-info {
+        overflow-wrap: anywhere;
+      }
+      #handoff-open {
+        margin-left: auto;
+        flex: none;
+        font-size: 11px;
+      }
+
       .danger-link:hover {
         color: var(--danger);
       }
@@ -1190,6 +1226,13 @@
           </summary>
           <pre id="pinned-body"></pre>
         </details>
+        <div id="handoff" hidden>
+          <div>
+            <span class="handoff-label">Handoff</span>
+            <span id="handoff-info"></span>
+          </div>
+          <button id="handoff-open" class="linkish">Open source</button>
+        </div>
         <div id="banner" hidden>Connection lost. Retrying.</div>
         <section id="stream-wrap" hidden>
           <div id="stream">
@@ -1291,6 +1334,7 @@
         "live-dot", "filter", "rooms", "mobile-title", "rooms-toggle",
         "room-head", "room-name", "room-desc", "room-stats",
         "pinned", "pinned-preview", "pinned-body",
+        "handoff", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
         "composer", "compose-join", "join-name", "join-btn", "join-change-btn", "join-error",
         "compose-box", "reply-target", "compose-text", "send", "compose-ident",
@@ -2028,6 +2072,7 @@
         el.streamWrap.hidden = true;
         el.roomHead.hidden = true;
         el.pinned.hidden = true;
+        el.handoff.hidden = true;
         el.deleteConfirm.hidden = true;
         renderComposer();
         updateTitle();
@@ -2051,14 +2096,16 @@
           if (state.current) {
             const cur = state.rooms.find((r) => r.id === state.current.id);
             if (cur) {
-              // Carry the full pinned/description (from /api/room) across the
-              // refresh: the list version has only a short description snippet
-              // and no pinned, so replacing wholesale would blank the header.
+              // Carry full detail (from /api/room) across the refresh: the list
+              // has only a short description and no pinned or handoff data, so
+              // replacing wholesale would blank the header cards.
               const pinned = state.current.pinned;
               const fullDesc = state.current.description;
+              const handoff = state.current.handoff;
               state.current = {
                 ...cur,
                 pinned,
+                handoff,
                 description: fullDesc ?? cur.description,
               };
               // Refreshing metadata does not prove the stream was rendered.
@@ -2070,9 +2117,9 @@
               // so a still-existing open room is never falsely reported gone.
               confirmRoomGone(state.current);
             }
-            // Refresh the selected room's complete intro on the bounded room
-            // cadence. The detail generation prevents an older response from
-            // restoring a pin after a newer refresh has applied.
+            // Refresh the selected room's complete detail on the bounded room
+            // cadence. The generation prevents an older response from
+            // restoring stale pinned or handoff data after a newer refresh.
             void fetchRoomDetail(state.current, state.roomEpoch);
           } else if (
             state.rooms.length &&
@@ -2099,7 +2146,7 @@
         }
       }
 
-      // ---- room head / pinned ----------------------------------------------
+      // ---- room head detail -------------------------------------------------
 
       function renderRoomHead() {
         const r = state.current;
@@ -2116,6 +2163,28 @@
         } else {
           el.pinned.hidden = true;
         }
+        const handoff = r.handoff;
+        const source = handoff?.source;
+        if (!source) {
+          el.handoff.hidden = true;
+          el.handoffOpen.disabled = true;
+          return;
+        }
+        const authorState = source.author_missing
+          ? " (author record missing)"
+          : source.author_retired
+            ? " (retired)"
+            : "";
+        const sourceState = source.available ? "" : " Source is no longer available.";
+        el.handoffInfo.textContent =
+          `Message #${source.seq} from ${source.from}${authorState}. ` +
+          `Selected by ${handoff.updated_by} at ${handoff.updated_at} UTC, ` +
+          `revision ${handoff.revision}.${sourceState}`;
+        el.handoffOpen.disabled = !source.available;
+        el.handoffOpen.title = source.available
+          ? `Open message #${source.seq}`
+          : `Message #${source.seq} is no longer available`;
+        el.handoff.hidden = false;
       }
 
       // ---- stream ----------------------------------------------------------
@@ -2343,6 +2412,13 @@
         target.classList.remove("flash");
         void target.offsetWidth; // restart the animation
         target.classList.add("flash");
+      }
+
+      function openHandoffSource() {
+        const source = state.current?.handoff?.source;
+        if (!source?.available) return;
+        if (state.searchMode) exitSearch(false);
+        void jumpToSeq(source.seq);
       }
 
       // Build the DOM nodes for one message (day separator included when the
@@ -3634,6 +3710,7 @@
           el.streamWrap.hidden = true;
           el.roomHead.hidden = true;
           el.pinned.hidden = true;
+          el.handoff.hidden = true;
           renderComposer();
           updateTitle();
           showPlaceholder(
@@ -3701,8 +3778,8 @@
       }
 
       // The recurring sidebar list carries only selection metadata. Fetch the
-      // full intro when a room opens and after each bounded room-list refresh;
-      // decorative history counts remain omitted.
+      // full intro and handoff when a room opens and after each bounded
+      // room-list refresh; decorative history counts remain omitted.
       async function fetchRoomDetail(room, epoch) {
         const generation = ++state.roomDetailGeneration;
         try {
@@ -3851,6 +3928,7 @@
         }
       });
       el.searchBack.addEventListener("click", () => exitSearch());
+      el.handoffOpen.addEventListener("click", openHandoffSource);
       el.deleteRoom.addEventListener("click", offerDelete);
       el.deleteYes.addEventListener("click", confirmDelete);
       el.deleteNo.addEventListener("click", () => {
