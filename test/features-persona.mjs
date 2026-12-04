@@ -952,7 +952,13 @@ try {
           firstPage.new_last_read_seq,
       firstPage,
     );
-    store.claimResource(one, "release-after-leave", actor.id, 600, null);
+    const claimBeforeLeave = store.claimResource(
+      one,
+      "release-after-leave",
+      actor.id,
+      600,
+      null,
+    );
     const markerBeforeLeave = store.getCursor(one, actor.id).last_read_seq;
     store.leaveRoom(one, actor.id);
 
@@ -1012,6 +1018,7 @@ try {
       one,
       "release-after-leave",
       actor.id,
+      claimBeforeLeave.claim_id,
     );
     check(
       "a left identity can audit history and release its own claim",

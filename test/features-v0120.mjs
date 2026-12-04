@@ -731,6 +731,7 @@ const mcpFixtureRun = (async () => {
   const released = await call("release_claim", {
     room: "claims-other",
     key: "probe:cross-room",
+    claim_id: claimed.data.claim_id,
   });
   const unjoined = await call("claim", {
     room: String(unjoinedRoom),
@@ -748,7 +749,10 @@ const mcpFixtureRun = (async () => {
   const leftRoom = mkRoom(store, "left-behind", null, null).id;
   await call("join_room", { room: "left-behind" });
   const beforeLeaving = await call("post_message", { content: "before I go" });
-  await call("claim", { key: "kept:across-leave", note: "still mine while away" });
+  const claimBeforeLeaving = await call("claim", {
+    key: "kept:across-leave",
+    note: "still mine while away",
+  });
   await call("leave_room", {});
   const leftPost = await call("post_message", {
     room: "left-behind",
@@ -778,6 +782,7 @@ const mcpFixtureRun = (async () => {
   const releaseWhileGone = await call("release_claim", {
     room: "left-behind",
     key: "kept:across-leave",
+    claim_id: claimBeforeLeaving.data.claim_id,
   });
   check(
     "P3b reading history and releasing a held claim stay open after leaving",

@@ -114,16 +114,24 @@ check(
   "claim success and denial use unambiguous RFC3339 UTC expiry",
 );
 const c3 = s.claimResource(room, "file:src/db.ts", "alice", 900, "still editing");
-check(c3.granted === true && c3.renewed === true, "same holder renews");
-const rel1 = s.releaseClaim(room, "file:src/db.ts", "bob");
+check(
+  c3.granted === true && c3.renewed === true &&
+    c3.claim_id === c1.claim_id,
+  "same holder renews without changing claim_id",
+);
+const rel1 = s.releaseClaim(room, "file:src/db.ts", "bob", c1.claim_id);
 check(rel1.released === false, "non-holder cannot release an active claim");
-const rel2 = s.releaseClaim(room, "file:src/db.ts", "alice");
+const rel2 = s.releaseClaim(room, "file:src/db.ts", "alice", c1.claim_id);
 check(rel2.released === true, "holder releases");
 const c4 = s.claimResource(room, "file:src/db.ts", "bob", 900, null);
-check(c4.granted === true, "released key claimable by another agent");
+check(
+  c4.granted === true && c4.claim_id !== c1.claim_id,
+  "released key is claimable under a new claim_id",
+);
 const { claims: list } = s.listClaims(room);
 check(
   list.length === 1 && list[0].holder === "bob" &&
+    list[0].claim_id === c4.claim_id &&
     list[0].expires_in_seconds > 0 &&
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(list[0].expires_at),
   "list_claims shows active holder with RFC3339 UTC expiry",

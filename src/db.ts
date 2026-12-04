@@ -1341,13 +1341,14 @@ export class ChatStore {
       -- fences the claimed resource itself; expiry frees claims from crashed
       -- holders.
       CREATE TABLE IF NOT EXISTS claims (
+        claim_id   INTEGER PRIMARY KEY AUTOINCREMENT,
         room_id    INTEGER NOT NULL REFERENCES rooms(id),
         key        TEXT NOT NULL,
         agent_id   TEXT NOT NULL,
         note       TEXT,
         expires_at TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-        PRIMARY KEY (room_id, key)
+        UNIQUE (room_id, key)
       );
 
       -- In-turn wait leases: a row exists ONLY while a persona's blocking
@@ -4804,10 +4805,17 @@ export class ChatStore {
     ttlSeconds: number,
     note: string | null,
   ):
-    | { granted: true; key: string; expires_at: string; renewed: boolean }
+    | {
+        granted: true;
+        key: string;
+        claim_id: number;
+        expires_at: string;
+        renewed: boolean;
+      }
     | {
         granted: false;
         key: string;
+        claim_id: number;
         holder: string;
         note: string | null;
         expires_at: string;
@@ -4832,13 +4840,14 @@ export class ChatStore {
       this.requirePresent(roomId, agentId);
       const row = this.db
         .prepare(
-          `SELECT agent_id, note,
+          `SELECT claim_id, agent_id, note,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
            FROM claims WHERE room_id = ? AND key = ?`,
         )
         .get(roomId, key) as
         | {
+            claim_id: number;
             agent_id: string;
             note: string | null;
             expires_at: string;
@@ -4849,6 +4858,7 @@ export class ChatStore {
         return {
           granted: false as const,
           key,
+          claim_id: row.claim_id,
           holder: row.agent_id,
           note: row.note,
           expires_at: row.expires_at,
@@ -4869,15 +4879,17 @@ export class ChatStore {
              expires_at = excluded.expires_at, updated_at = datetime('now')`,
         )
         .run(roomId, key, agentId, note, ttlSeconds);
-      const { expires_at } = this.db
+      const { claim_id, expires_at } = this.db
         .prepare(
-          `SELECT strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at
+          `SELECT claim_id,
+                  strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at
            FROM claims WHERE room_id = ? AND key = ?`,
         )
-        .get(roomId, key) as { expires_at: string };
+        .get(roomId, key) as { claim_id: number; expires_at: string };
       return {
         granted: true as const,
         key,
+        claim_id,
         expires_at,
         renewed: row !== undefined && row.remaining > 0 && row.agent_id === agentId,
       };
@@ -4890,32 +4902,68 @@ export class ChatStore {
     roomId: number,
     key: string,
     agentId: string,
+    claimId?: number,
   ):
     | { released: true; key: string }
     | { released: false; key: string; reason: string } {
+    if (
+      claimId !== undefined &&
+      (!Number.isSafeInteger(claimId) || claimId < 1)
+    ) {
+      throw new Error("claim_id must be a positive safe integer");
+    }
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       this.requireRoom(roomId);
       const row = this.db
         .prepare(
-          `SELECT agent_id,
+          `SELECT claim_id, agent_id,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
            FROM claims WHERE room_id = ? AND key = ?`,
         )
         .get(roomId, key) as
-        | { agent_id: string; remaining: number }
+        | { claim_id: number; agent_id: string; remaining: number }
         | undefined;
       if (!row) return { released: false as const, key, reason: "no such claim" };
-      if (row.agent_id !== agentId && row.remaining > 0) {
+      if (row.remaining > 0) {
+        if (claimId === undefined) {
+          return {
+            released: false as const,
+            key,
+            reason:
+              "claim_id is required to release an active claim; get it from claim or list_claims",
+          };
+        }
+        if (row.claim_id !== claimId) {
+          return {
+            released: false as const,
+            key,
+            reason:
+              `claim tenure changed (current claim_id ${row.claim_id}); ` +
+              "the stale release did not modify it",
+          };
+        }
+        if (row.agent_id !== agentId) {
+          return {
+            released: false as const,
+            key,
+            reason: `held by ${row.agent_id} for another ${row.remaining}s; expiry frees it`,
+          };
+        }
+      } else if (claimId !== undefined && row.claim_id !== claimId) {
         return {
           released: false as const,
           key,
-          reason: `held by ${row.agent_id} for another ${row.remaining}s; expiry frees it`,
+          reason:
+            `claim tenure changed (current claim_id ${row.claim_id}); ` +
+            "the stale release did not modify it",
         };
       }
       this.db
-        .prepare("DELETE FROM claims WHERE room_id = ? AND key = ?")
-        .run(roomId, key);
+        .prepare(
+          "DELETE FROM claims WHERE room_id = ? AND key = ? AND claim_id = ?",
+        )
+        .run(roomId, key, row.claim_id);
       return { released: true as const, key };
     });
     return tx.immediate();
@@ -4934,6 +4982,7 @@ export class ChatStore {
     afterKey = "",
   ): {
     claims: {
+      claim_id: number;
       key: string;
       holder: string;
       note: string | null;
@@ -4957,7 +5006,7 @@ export class ChatStore {
       // plain string comparison), so a since-expired cursor key is harmless.
       const rows = this.db
         .prepare(
-          `SELECT key, agent_id AS holder,
+          `SELECT claim_id, key, agent_id AS holder,
                   substr(note, 1, ${PREVIEW}) AS note,
                   CASE WHEN length(note) > ${PREVIEW} THEN 1 ELSE 0 END AS note_cut,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
@@ -4966,6 +5015,7 @@ export class ChatStore {
            ORDER BY key LIMIT @limit`,
         )
         .all({ room: roomId, after: afterKey, cutoff, limit: lim + 1 }) as {
+        claim_id: number;
         key: string;
         holder: string;
         note: string | null;

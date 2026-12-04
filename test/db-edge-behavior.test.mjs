@@ -185,6 +185,87 @@ describe("ChatStore edge behavior", () => {
     });
   });
 
+  it("fences a retried release from a later claim tenure", () => {
+    withStore((store) => {
+      const holder = identifyPersona(store, "release-holder").persona.id;
+      const peer = identifyPersona(store, "release-peer").persona.id;
+      const room = store.createRoom("release-tenure", null, null, holder);
+      store.joinRoom(room.id, holder);
+      store.joinRoom(room.id, peer);
+
+      const first = store.claimResource(
+        room.id,
+        "file:tenure",
+        holder,
+        60,
+        "first",
+      );
+      expect(first).toMatchObject({ granted: true, renewed: false });
+      if (!first.granted) throw new Error("fixture claim was not granted");
+      const renewed = store.claimResource(
+        room.id,
+        "file:tenure",
+        holder,
+        60,
+        "renewed",
+      );
+      expect(renewed).toMatchObject({
+        granted: true,
+        renewed: true,
+        claim_id: first.claim_id,
+      });
+      expect(
+        store.releaseClaim(
+          room.id,
+          "file:tenure",
+          holder,
+          first.claim_id,
+        ),
+      ).toEqual({ released: true, key: "file:tenure" });
+
+      const second = store.claimResource(
+        room.id,
+        "file:tenure",
+        holder,
+        60,
+        "second tenure",
+      );
+      expect(second).toMatchObject({ granted: true, renewed: false });
+      if (!second.granted) throw new Error("fixture reacquisition was not granted");
+      expect(second.claim_id).toBeGreaterThan(first.claim_id);
+      expect(
+        store.releaseClaim(
+          room.id,
+          "file:tenure",
+          holder,
+          first.claim_id,
+        ),
+      ).toMatchObject({ released: false, reason: expect.stringMatching(/tenure changed/) });
+      expect(store.listClaims(room.id).claims).toMatchObject([
+        { key: "file:tenure", claim_id: second.claim_id, holder },
+      ]);
+      expect(
+        store.releaseClaim(room.id, "file:tenure", holder),
+      ).toMatchObject({ released: false, reason: expect.stringMatching(/claim_id is required/) });
+      expect(
+        store.releaseClaim(
+          room.id,
+          "file:tenure",
+          peer,
+          second.claim_id,
+        ),
+      ).toMatchObject({ released: false, reason: expect.stringMatching(/held by/) });
+      expect(
+        store.releaseClaim(
+          room.id,
+          "file:tenure",
+          holder,
+          second.claim_id,
+        ),
+      ).toEqual({ released: true, key: "file:tenure" });
+    });
+  });
+
   it("distinguishes an expired reacquisition from a live renewal", () => {
     withStore((store) => {
       const id = identifyPersona(store, "renewal").persona.id;
