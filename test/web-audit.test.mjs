@@ -713,6 +713,34 @@ test("a read action delivered during search cannot acknowledge hidden history", 
   expect(h.replies).toHaveLength(0);
 });
 
+test("explicit whole-room reads do not reuse the rendered automatic cutoff", async () => {
+  const automatic = makeReadHarness();
+  automatic.maybeMarkRead();
+  expect(automatic.calls[0]).toMatchObject({
+    url: "/api/read",
+    payload: { room: 1, agent_id: "human-reader-1", seq: 400 },
+  });
+  automatic.replies[0].resolve({ last_read_seq: 400 });
+  await Promise.resolve();
+
+  const explicit = makeReadHarness();
+  explicit.state.historicalWindow = true;
+  explicit.state.msgs = [{ seq: 20 }, { seq: 419 }];
+  const marking = explicit.markAll();
+  expect(explicit.calls[0]).toEqual({
+    url: "/api/read",
+    payload: {
+      room: 1,
+      agent_id: "human-reader-1",
+      seq: Number.MAX_SAFE_INTEGER,
+    },
+  });
+  explicit.replies[0].resolve({ last_read_seq: 1203 });
+  await marking;
+  expect(explicit.state.marker).toBe(1203);
+  expect(explicit.state.lastReadSent).toBe(1203);
+});
+
 test("paging history at capacity moves the window backward and defers live polling", async () => {
   const body = "abcdef";
   const state = {
@@ -1043,6 +1071,40 @@ test("HTTP posts keep authored whitespace and only tag standalone mentions", asy
   expect(saved.body).toBe(body);
   expect(JSON.parse(saved.mentions)).toEqual(["real-agent"]);
   expect((await post("/api/post", { room, agent_id: human, body: "  \n  " })).status).toBe(400);
+});
+
+test("an oversized read snapshots the transaction tail and leaves later arrivals unread", async () => {
+  const suffix = randomUUID().slice(0, 8);
+  const readRoom = mkRoom(store, `whole-read-${suffix}`).id;
+  const author = mkMember(store, readRoom, `whole-read-author-${suffix}`);
+  for (let seq = 1; seq <= 3; seq++) {
+    store.postMessage(readRoom, author, `peer-${seq}`, "text", null, null, null);
+  }
+  const joined = await post("/api/join", {
+    room: readRoom,
+    base_name: `reader-${suffix}`,
+    operation_id: randomUUID(),
+  });
+  expect(joined.status).toBe(200);
+  const reader = joined.data.agent_id;
+
+  expect(store.getMembership(readRoom, reader).last_read_seq).toBe(0);
+
+  const bounded = await post("/api/read", {
+    room: readRoom,
+    agent_id: reader,
+    seq: 1,
+  });
+  expect(bounded).toMatchObject({ status: 200, data: { last_read_seq: 1 } });
+  const wholeRoom = await post("/api/read", {
+    room: readRoom,
+    agent_id: reader,
+    seq: Number.MAX_SAFE_INTEGER,
+  });
+  expect(wholeRoom).toMatchObject({ status: 200, data: { last_read_seq: 3 } });
+
+  store.postMessage(readRoom, author, "after-snapshot", "text", null, null, null);
+  expect(store.getMembership(readRoom, reader).last_read_seq).toBe(3);
 });
 
 test.each([false, true])("a lost committed HTTP response deduplicates after room revisit=%s", async (revisit) => {

@@ -3671,14 +3671,11 @@
       el.older.addEventListener("click", loadOlder);
       el.markall.addEventListener("click", async () => {
         // Deliberate user action: skip the unfetched backlog and mark the
-        // whole room read (same semantics as an agent's bare mark_read).
+        // whole room read at the server transaction's tail snapshot.
         const room = state.current;
         const epoch = state.roomEpoch;
         const agentId = identity();
-        const last = state.msgs.length
-          ? state.msgs[state.msgs.length - 1].seq
-          : 0;
-        if (!room || !agentId || !joinedHere() || state.searchMode || !Number.isSafeInteger(last) || last <= 0) return;
+        if (!room || !agentId || !joinedHere() || state.searchMode) return;
         // Same identity guard as maybeMarkRead: never advance a marker whose
         // baseline was fetched for a different (pre-rename) identity.
         if (state.markerIdent !== agentId || !Number.isSafeInteger(state.marker) || state.marker < 0) return;
@@ -3686,7 +3683,10 @@
           const r = await postJson("/api/read", {
             room: room.id,
             agent_id: agentId,
-            seq: last,
+            // The server clamps this to its latest seq inside the write
+            // transaction. Unlike a cached room tail, this includes every
+            // message committed before the acknowledgement snapshot.
+            seq: Number.MAX_SAFE_INTEGER,
           });
           if (!Number.isSafeInteger(r?.last_read_seq) || r.last_read_seq < 0) {
             throw new Error("invalid read marker response");
@@ -3696,7 +3696,7 @@
             state.markerIdent !== agentId || !Number.isSafeInteger(state.marker) || state.marker < 0
           ) return;
           state.marker = Math.max(state.marker, r.last_read_seq);
-          state.lastReadSent = Math.max(state.lastReadSent, last);
+          state.lastReadSent = Math.max(state.lastReadSent, r.last_read_seq);
           computeGap();
         } catch {}
       });
