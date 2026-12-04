@@ -14,6 +14,7 @@
 //  P3 MCP: CAS reject shape + idempotent retry succeeds
 //  P4 MCP: ordinary accept shape (posted:true rides along)
 //  P5 MCP: client_message_id returns original seq on exact retry
+//  P7 MCP: selected-room search is bounded, unambiguous, and non-consuming
 import { ChatStore } from "../dist/db.js";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -446,6 +447,199 @@ await (async () => {
     "P5 key reuse with a different stored payload fails",
     p5collision.isError === true && /different stored payload/.test(p5collision.data.error),
     p5collision.data,
+  );
+
+  // P7: selected-room search keeps room-local sequence values unambiguous.
+  const searchA = mkRoom(s, "search-a", null, null).id;
+  const searchB = mkRoom(s, "search-b", null, null).id;
+  const searchExcluded = mkRoom(s, "search-excluded", null, null).id;
+  const longSearchName = `search-${"x".repeat(193)}`;
+  const searchLong = mkRoom(s, longSearchName, null, null).id;
+  for (const roomId of [searchA, searchB, searchExcluded, searchLong]) {
+    s.joinRoom(roomId, "peer", {});
+  }
+  s.postMessage(searchA, "peer", "crossroomtoken alpha", "text", null, null, null);
+  s.postMessage(searchB, "peer", "crossroomtoken beta", "text", null, null, null);
+  s.postMessage(
+    searchExcluded,
+    "peer",
+    "crossroomtoken excluded",
+    "text",
+    null,
+    null,
+    null,
+  );
+  s.postMessage(
+    searchLong,
+    "peer",
+    `crossroombudgettoken ${"slash\\control\u0001".repeat(12_000)}`,
+    "text",
+    null,
+    null,
+    null,
+  );
+  await call("join_room", { room: "search-b" });
+  await call("join_room", { room: longSearchName });
+  await call("join_room", { room: "search-a" });
+  const cursorsBeforeSearch = new Map(
+    [searchA, searchB, searchLong].map((roomId) => [
+      roomId,
+      s.getMembership(roomId, mcpAgentId)?.last_read_seq,
+    ]),
+  );
+
+  const searchPageOne = await call("search_messages", {
+    rooms: ["search-a", String(searchB)],
+    query: "crossroomtoken",
+    limit: 1,
+  });
+  const searchPageTwo = await call("search_messages", {
+    rooms: ["search-b", "search-a", "search-b"],
+    query: "crossroomtoken",
+    limit: 1,
+    offset: searchPageOne.data.next_offset,
+    search_snapshot: searchPageOne.data.search_snapshot,
+  });
+  const selectedMatches = [
+    ...searchPageOne.data.matches,
+    ...searchPageTwo.data.matches,
+  ];
+  check(
+    "P7 selected-room pages identify both rooms despite colliding seq values",
+    searchPageOne.isError !== true &&
+      searchPageTwo.isError !== true &&
+      searchPageOne.data.next_offset === 1 &&
+      searchPageTwo.data.next_offset === undefined &&
+      selectedMatches.length === 2 &&
+      selectedMatches.every((match) => match.seq === 1) &&
+      selectedMatches.some(
+        (match) => match.room_id === searchA && match.room_name === "search-a",
+      ) &&
+      selectedMatches.some(
+        (match) => match.room_id === searchB && match.room_name === "search-b",
+      ) &&
+      !selectedMatches.some((match) => match.room_id === searchExcluded),
+    { first: searchPageOne.data, second: searchPageTwo.data },
+  );
+  const fromSearchB = selectedMatches.find(
+    (match) => match.room_id === searchB,
+  );
+  const expandedSearchB = fromSearchB
+    ? await call("get_message", {
+        room: fromSearchB.room_name,
+        seq: fromSearchB.seq,
+      })
+    : { isError: true, data: { error: "missing search-b result" } };
+  check(
+    "P7 a cross-room result expands from its reported source room",
+    expandedSearchB.isError !== true &&
+      expandedSearchB.data.content === "crossroomtoken beta",
+    expandedSearchB.data,
+  );
+
+  const emptySelectedSearch = await call("search_messages", {
+    rooms: ["search-a", "search-b"],
+    query: "definitelyabsenttoken",
+  });
+  const activeOnlySearch = await call("search_messages", {
+    query: "crossroomtoken",
+  });
+  check(
+    "P7 empty and omitted scopes preserve their exact meanings",
+    emptySelectedSearch.isError !== true &&
+      emptySelectedSearch.data.matches.length === 0 &&
+      activeOnlySearch.isError !== true &&
+      activeOnlySearch.data.matches.length === 1 &&
+      activeOnlySearch.data.matches[0].room_id === searchA,
+    { empty: emptySelectedSearch.data, active: activeOnlySearch.data },
+  );
+
+  const unjoinedSearch = await call("search_messages", {
+    rooms: ["search-excluded"],
+    query: "crossroomtoken",
+  });
+  const emptyScopeSearch = await call("search_messages", {
+    rooms: [],
+    query: "crossroomtoken",
+  });
+  const oversizedScopeSearch = await call("search_messages", {
+    rooms: Array.from({ length: 21 }, () => "search-a"),
+    query: "crossroomtoken",
+  });
+  const malformedSearch = await call("search_messages", {
+    rooms: ["search-a"],
+    query: '"unterminated',
+  });
+  check(
+    "P7 invalid membership, scope bounds, and FTS syntax fail",
+    unjoinedSearch.isError === true &&
+      /never joined/.test(unjoinedSearch.data.error) &&
+      emptyScopeSearch.isError === true &&
+      oversizedScopeSearch.isError === true &&
+      malformedSearch.isError === true,
+    {
+      unjoined: unjoinedSearch.data,
+      empty: emptyScopeSearch.data,
+      oversized: oversizedScopeSearch.data,
+      malformed: malformedSearch.data,
+    },
+  );
+
+  const budgetedSearch = await call("search_messages", {
+    rooms: [longSearchName],
+    query: "crossroombudgettoken",
+  });
+  check(
+    "P7 escape-heavy cross-room results retain source metadata within budget",
+    budgetedSearch.isError !== true &&
+      JSON.stringify(budgetedSearch.data).length <= 100_000 &&
+      budgetedSearch.data.matches.length === 1 &&
+      budgetedSearch.data.matches[0].room_id === searchLong &&
+      budgetedSearch.data.matches[0].room_name === longSearchName &&
+      budgetedSearch.data.matches[0].truncated === true,
+    {
+      size: JSON.stringify(budgetedSearch.data).length,
+      match: budgetedSearch.data.matches[0],
+    },
+  );
+
+  s.postMessage(
+    searchB,
+    "peer",
+    "crossroomtoken changed",
+    "text",
+    null,
+    null,
+    null,
+  );
+  const staleSelectedPage = await call("search_messages", {
+    rooms: ["search-a", "search-b"],
+    query: "crossroomtoken",
+    limit: 1,
+    offset: searchPageOne.data.next_offset,
+    search_snapshot: searchPageOne.data.search_snapshot,
+  });
+  const whoAfterSearch = await call("whoami", {});
+  const cursorsAfterSearch = new Map(
+    [searchA, searchB, searchLong].map((roomId) => [
+      roomId,
+      s.getMembership(roomId, mcpAgentId)?.last_read_seq,
+    ]),
+  );
+  check(
+    "P7 corpus changes invalidate paging without switching or consuming rooms",
+    staleSelectedPage.isError === true &&
+      /results changed.*restart at offset 0/.test(staleSelectedPage.data.error) &&
+      whoAfterSearch.data.room_id === searchA &&
+      [...cursorsBeforeSearch].every(
+        ([roomId, cursor]) => cursorsAfterSearch.get(roomId) === cursor,
+      ),
+    {
+      stale: staleSelectedPage.data,
+      active: whoAfterSearch.data.room_id,
+      before: [...cursorsBeforeSearch],
+      after: [...cursorsAfterSearch],
+    },
   );
 
   // P6: pruning must not erase the evidence behind a dispositive CAS token.

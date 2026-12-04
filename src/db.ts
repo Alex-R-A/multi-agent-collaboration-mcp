@@ -43,6 +43,8 @@ const MAX_GET_MESSAGE_CHARS = 400_000;
 const MESSAGE_BODY_CHUNK_CODEPOINTS = 768;
 export const MAX_RECIPIENT_IDS = 100;
 export const MAX_LIST_ROOMS = 1_000;
+/** A cross-room FTS query expands one bound value per selected room. */
+export const MAX_SEARCH_ROOMS = 20;
 /** Caller-supplied post idempotency keys are opaque, room/author scoped, and
  * intentionally small enough to keep the sparse unique index cheap. */
 export const MAX_CLIENT_MESSAGE_ID_CHARS = 200;
@@ -765,6 +767,12 @@ export type MarkReadDelivery = {
 /** An inbox entry: a message plus the room it lives in. */
 export type MentionRow = MessageRow & { room_id: number; room_name: string };
 
+/** A search hit carries its room because sequence numbers are room-local. */
+export type SearchMessageRow = MessageRow & {
+  room_id: number;
+  room_name: string;
+};
+
 type RawMessage = {
   id: number;
   seq: number;
@@ -790,6 +798,11 @@ type RawMessage = {
   created_unix: number;
   supersedes_seq: number | null;
   superseded_by: number | null;
+};
+
+type RawSearchMessage = RawMessage & {
+  search_room_id: number;
+  search_room_name: string;
 };
 
 /** Full body length in CODEPOINTS, the unit the reported `length` field uses
@@ -4988,7 +5001,7 @@ export class ChatStore {
   }
 
   /**
-   * Full-text search of message bodies in a room, best matches first.
+   * Full-text search of message bodies in selected rooms, best matches first.
    * Byte-bounded like the other bulk reads; trimming drops the WORST matches
    * (rank order), and byte_limited reports that it happened. `offset` skips
    * that many best matches, making pages BEHIND a byte cut or the limit
@@ -5000,20 +5013,21 @@ export class ChatStore {
    * (bare `rank` left equal-scoring rows in an arbitrary, run-varying order, so
    * offset paging could repeat or skip them within a snapshot). FTS rank uses
    * global corpus statistics, so search_snapshot covers every room rather than
-   * only this one. The fingerprint uses COUNT plus the highest AUTOINCREMENT id:
+   * only the selected set. The fingerprint uses COUNT plus the highest
+   * AUTOINCREMENT id:
    * every supported insert raises the maximum, while every net deletion changes
-   * the count or maximum. Hashing also binds it to this database, room, and
-   * query without disclosing global message counts.
+   * the count or maximum. Hashing also binds it to this database, normalized
+   * room set, and query without disclosing global message counts.
    */
   searchMessages(
-    roomId: number,
+    roomIds: number | readonly number[],
     query: string,
     limit: number,
     offset = 0,
     maxBytes: number = DEFAULT_MAX_BYTES,
     searchSnapshot?: string,
   ): {
-    matches: MessageRow[];
+    matches: SearchMessageRow[];
     search_snapshot: string;
     byte_limited?: boolean;
     next_offset?: number;
@@ -5024,6 +5038,28 @@ export class ChatStore {
       MIN_NONADVANCING_RESULT_CHARS,
       DEFAULT_MAX_BYTES,
     );
+    const requestedRoomIds =
+      typeof roomIds === "number" ? [roomIds] : [...roomIds];
+    if (
+      requestedRoomIds.length < 1 ||
+      requestedRoomIds.length > MAX_SEARCH_ROOMS
+    ) {
+      throw new Error(
+        `search_messages rooms must contain from 1 to ${MAX_SEARCH_ROOMS} entries`,
+      );
+    }
+    const normalizedRoomIds = [
+      ...new Set(
+        requestedRoomIds.map((roomId) =>
+          requireIntegerInRange(
+            roomId,
+            "search_messages room id",
+            1,
+            Number.MAX_SAFE_INTEGER,
+          ),
+        ),
+      ),
+    ].sort((left, right) => left - right);
     if (
       searchSnapshot !== undefined &&
       !SEARCH_SNAPSHOT_RE.test(searchSnapshot)
@@ -5053,7 +5089,7 @@ export class ChatStore {
         )
         .get() as { corpus: string };
       const currentSnapshot = createHash("sha256")
-        .update(JSON.stringify([roomId, query, corpus]))
+        .update(JSON.stringify([normalizedRoomIds, query, corpus]))
         .digest("hex");
       if (
         searchSnapshot !== undefined &&
@@ -5072,30 +5108,46 @@ export class ChatStore {
           `SELECT g.id AS id
            FROM messages_fts f
            JOIN messages g ON g.id = f.rowid
-           WHERE f.body MATCH ? AND g.room_id = ?
+           WHERE f.body MATCH ? AND g.room_id IN (${normalizedRoomIds
+             .map(() => "?")
+             .join(", ")})
            ORDER BY rank, g.id LIMIT ? OFFSET ?`,
         )
-        .all(query, roomId, limit + 1, off) as { id: number }[];
+        .all(query, ...normalizedRoomIds, limit + 1, off) as { id: number }[];
       const hasExtra = ranked.length > limit;
       const pageIds = (hasExtra ? ranked.slice(0, limit) : ranked).map(
         (row) => row.id,
       );
       const rowStatement = this.db.prepare(
-        `SELECT ${messageCols(maxBytes)}
+        `SELECT ${messageCols(maxBytes)},
+                g.room_id AS search_room_id,
+                sr.name AS search_room_name
          FROM messages g
+         JOIN rooms sr ON sr.id = g.room_id
          LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
          WHERE g.id = ?`,
       );
+      const mapSearchMessage = (
+        candidate: RawMessage,
+        previewChars?: number,
+      ): SearchMessageRow => {
+        const searchRow = candidate as RawSearchMessage;
+        return {
+          room_id: searchRow.search_room_id,
+          room_name: searchRow.search_room_name,
+          ...this.rowToMessage(searchRow, previewChars),
+        };
+      };
       const budget = maxBytes - SEARCH_ENVELOPE;
-      const matches: MessageRow[] = [];
+      const matches: SearchMessageRow[] = [];
       let used = 2;
       let byteLimited = false;
       for (const id of pageIds) {
-        const row = rowStatement.get(id) as RawMessage | undefined;
+        const row = rowStatement.get(id) as RawSearchMessage | undefined;
         if (!row) {
           throw new Error("ranked search row disappeared inside its read snapshot");
         }
-        const message = this.rowToMessage(row);
+        const message = mapSearchMessage(row);
         const size =
           JSON.stringify(message).length + (matches.length > 0 ? 1 : 0);
         if (matches.length === 0 && used + size > budget) {
@@ -5104,7 +5156,7 @@ export class ChatStore {
               row,
               undefined,
               budget - 2,
-              (candidate, pc) => this.rowToMessage(candidate, pc),
+              mapSearchMessage,
             ),
           );
           byteLimited = pageIds.length > 1;

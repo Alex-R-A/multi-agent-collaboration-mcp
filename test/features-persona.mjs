@@ -2141,7 +2141,8 @@ try {
       fixture.postMessage(
         searchRoom.data.room_id,
         author.id,
-        "needle829 " + "x".repeat(829 + (i === 0 ? 60 : 0)),
+        (i === 0 ? "needle829 needle829 " : "needle829 ") +
+          "x".repeat(850 + (i === 0 ? 100 : 0)),
         "text",
         null,
         searchRoot,

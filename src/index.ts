@@ -42,6 +42,7 @@ import {
   MAX_MESSAGE_BODY_BYTES,
   MAX_PRUNE_OPERATION_ID_CHARS,
   MAX_RECIPIENT_IDS,
+  MAX_SEARCH_ROOMS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
 import type { ExpectedBinding } from "./db.js";
@@ -1157,6 +1158,7 @@ const LIMITS = {
   wait_seconds_configurable_hard_max: HARD_WAIT_CAP_SECONDS,
   undrained_tool_response_cap: MAX_UNDRAINED_TOOL_RESPONSES,
   crossed_preview_chars_max: MAX_CROSSED_PREVIEW_CHARS,
+  search_rooms_max: MAX_SEARCH_ROOMS,
   client_message_id_max_chars: MAX_CLIENT_MESSAGE_ID_CHARS,
   catch_up_operation_id_max_chars: MAX_CATCH_UP_OPERATION_ID_CHARS,
   mark_read_operation_id_max_chars: MAX_MARK_READ_OPERATION_ID_CHARS,
@@ -3278,14 +3280,26 @@ server.registerTool(
   {
     title: "Search messages",
     description:
-      "Full-text search of message bodies in the active room, best matches " +
-      "first. `query` is FTS5 syntax: bare terms are ANDed; supports OR, NOT, " +
+      "Full-text search of message bodies, best matches first. Omit `rooms` " +
+      "to search the active room, or pass up to 20 previously joined room ids " +
+      "or names without changing the active room. Every match includes " +
+      "room_id and room_name. `query` is FTS5 syntax: bare terms are ANDed; " +
+      "supports OR, NOT, " +
       'quoted "phrases", and prefix* . Use this instead of paging read_history ' +
       "to find where a topic was discussed. `next_offset` present = more " +
       "matches exist (a byte cut or the limit); pass it back as `offset` with " +
-      "the same response's `search_snapshot`. If messages changed, the " +
-      "continuation fails; restart at offset 0 without a snapshot.",
+      "the same response's `search_snapshot` and the same room set. If " +
+      "messages changed, the continuation fails; restart at offset 0 without " +
+      "a snapshot. Search does not advance read positions.",
     inputSchema: z.object({
+      rooms: z
+        .array(z.string().min(1).max(500))
+        .min(1)
+        .max(MAX_SEARCH_ROOMS)
+        .optional()
+        .describe(
+          "Previously joined room ids or names; omit to search only the active room",
+        ),
       query: z.string().min(1).max(1000).describe("FTS5 search query"),
       limit: z
         .number()
@@ -3307,15 +3321,23 @@ server.registerTool(
         .describe("Prior page's opaque snapshot; required with a nonzero offset"),
     }).strict(),
   },
-  async ({ query, limit, offset, search_snapshot }) => {
+  async ({ rooms, query, limit, offset, search_snapshot }) => {
     try {
       touchSession();
-      const { agentId, roomId } = requireActive();
+      const { agentId } = requirePersona();
+      const roomIds =
+        rooms === undefined
+          ? [requireActive().roomId]
+          : [
+              ...new Set(
+                rooms.map((room) => resolveJoinedRoom(room).roomId),
+              ),
+            ];
       const lost = lossDisclosure(agentId);
       return ok({
         ...lost,
         ...store.searchMessages(
-          roomId,
+          roomIds,
           query,
           limit ?? 20,
           offset ?? 0,
