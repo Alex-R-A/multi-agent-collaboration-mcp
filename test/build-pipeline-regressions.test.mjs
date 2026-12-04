@@ -64,7 +64,7 @@ function makeStampFixture(root, dependencies = {}) {
 function runNode(script, options = {}) {
   return spawnSync(
     process.execPath,
-    [...(options.nodeArgs ?? []), script],
+    [...(options.nodeArgs ?? []), script, ...(options.args ?? [])],
     {
       cwd: options.cwd ?? dirname(script),
       env: { ...process.env, ...options.env },
@@ -139,8 +139,17 @@ const outDir = args[args.indexOf("--outDir") + 1];
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(path.join(outDir, "index.js"), "export const source = true;\\n");
 fs.writeFileSync("compiler-ran.txt", "yes");
+fs.writeFileSync("compiler-args.json", JSON.stringify(args));
 `,
     );
+
+    const invalid = runNode(join(app, "scripts", "prepare.mjs"), {
+      cwd: app,
+      args: ["--unknown"],
+    });
+    expect(invalid.status).not.toBe(0);
+    expect(invalid.stderr).toContain("usage: prepare.mjs [--source-maps]");
+    expect(existsSync(join(app, "compiler-ran.txt"))).toBe(false);
 
     writeJson(join(app, ".aichat-build.lock"), {
       pid: process.pid,
@@ -165,7 +174,26 @@ fs.writeFileSync("compiler-ran.txt", "yes");
     const result = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(app, "compiler-ran.txt"), "utf8")).toBe("yes");
+    const ordinaryArgs = JSON.parse(
+      readFileSync(join(app, "compiler-args.json"), "utf8"),
+    );
+    expect(ordinaryArgs.slice(2)).toEqual([]);
     expect(readBuildInfo(app).artifact_hash).toMatch(/^[0-9a-f]{64}$/);
+
+    const mapped = runNode(join(app, "scripts", "prepare.mjs"), {
+      cwd: app,
+      args: ["--source-maps"],
+    });
+    expect(mapped.status, mapped.stderr).toBe(0);
+    const mappedArgs = JSON.parse(
+      readFileSync(join(app, "compiler-args.json"), "utf8"),
+    );
+    expect(mappedArgs.slice(2)).toEqual([
+      "--sourceMap",
+      "true",
+      "--sourceRoot",
+      "../src",
+    ]);
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }

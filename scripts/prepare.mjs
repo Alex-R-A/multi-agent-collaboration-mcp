@@ -22,6 +22,14 @@ import { fileURLToPath } from "node:url";
 if (!existsSync(new URL("../src", import.meta.url))) {
   process.exit(0); // packaged tarball: dist is prebuilt, nothing to do
 }
+const prepareArgs = process.argv.slice(2);
+if (
+  prepareArgs.length > 1 ||
+  (prepareArgs.length === 1 && prepareArgs[0] !== "--source-maps")
+) {
+  throw new Error("usage: prepare.mjs [--source-maps]");
+}
+const sourceMaps = prepareArgs[0] === "--source-maps";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const requireFromRoot = createRequire(new URL("../package.json", import.meta.url));
 const buildLockPath = join(root, ".aichat-build.lock");
@@ -113,7 +121,13 @@ process.once("exit", () => {
 const steps = [
   {
     script: requireFromRoot.resolve("typescript/bin/tsc"),
-    args: ["--outDir", stagingDist],
+    args: [
+      "--outDir",
+      stagingDist,
+      ...(sourceMaps
+        ? ["--sourceMap", "true", "--sourceRoot", "../src"]
+        : []),
+    ],
   },
   {
     script: fileURLToPath(new URL("./stamp-build.mjs", import.meta.url)),
