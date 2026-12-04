@@ -56,6 +56,10 @@ function resolveDbPath() {
   return join(homedir(), ".agent-chat-mcp", "chat.db");
 }
 const DB_PATH = resolveDbPath();
+const AGENT_CHAT_APPLICATION_ID = 0x41494348;
+const SQLITE_DATABASE_HEADER_BYTES = 72;
+const SQLITE_APPLICATION_ID_OFFSET = 68;
+const DATABASE_ID_RE = /^[0-9a-f]{32}$/;
 if (DB_PATH === ":memory:") {
   // An in-memory database is process-private: this viewer would open its own
   // fresh empty one, silently unrelated to whatever wrote the sentinel.
@@ -71,10 +75,10 @@ if (DB_PATH === ":memory:") {
 // read-only OPEN of a WAL database is fragile (it needs the -shm file), whereas
 // a writable handle with query_only reads WAL cleanly and still rejects writes.
 //
-// There is no schema preflight. This viewer reads ONE schema, the current one,
-// and a database written by an older server is not upgraded, detected, or
-// explained: its queries fail raw. Replacing the database is a deployment step,
-// not something the running code negotiates.
+// Raw preflight requires the Agent Chat ownership marker, and /api/context
+// requires the current schema's database identity. There is no migration or
+// older-schema fallback. Replacing the database is a deployment step, not
+// something the running code negotiates.
 let db = null;
 let dbFile = null;
 
@@ -99,10 +103,19 @@ function checkDbFiles(file) {
       throw new Error("database path changed during preflight");
     }
     const signature = Buffer.from("SQLite format 3\0");
-    const header = Buffer.alloc(signature.length);
+    const header = Buffer.alloc(SQLITE_DATABASE_HEADER_BYTES);
     const bytes = readSync(fd, header, 0, header.length, 0);
-    if (stat.size !== 0n && (bytes !== header.length || !header.equals(signature))) {
+    if (
+      bytes < signature.length ||
+      !header.subarray(0, signature.length).equals(signature)
+    ) {
       throw new Error("file is not a database");
+    }
+    if (
+      bytes < SQLITE_DATABASE_HEADER_BYTES ||
+      header.readUInt32BE(SQLITE_APPLICATION_ID_OFFSET) !== AGENT_CHAT_APPLICATION_ID
+    ) {
+      throw new Error("file is not an Agent Chat database");
     }
   } finally {
     closeSync(fd);
@@ -147,6 +160,22 @@ function getDb() {
     reader.close();
     throw error;
   }
+}
+
+function getDatabaseId() {
+  const d = getDb();
+  if (!d) return null;
+  const row = d
+    .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
+    .get();
+  if (
+    !row ||
+    typeof row.database_id !== "string" ||
+    !DATABASE_ID_RE.test(row.database_id)
+  ) {
+    throw new Error("Agent Chat database identity is missing or invalid");
+  }
+  return row.database_id;
 }
 
 // The sidebar's 30-second refresh: it shows name/activity/presence only, so this
@@ -1098,6 +1127,16 @@ const server = createServer(async (req, res) => {
       });
       res.end(html);
       return;
+    }
+    if (url.pathname === "/api/context") {
+      const databaseId = getDatabaseId();
+      if (databaseId === null) {
+        return sendJson(res, 200, {
+          database_id: null,
+          error: dbUnavailableError(),
+        });
+      }
+      return sendJson(res, 200, { database_id: databaseId });
     }
     if (url.pathname === "/api/rooms") {
       const result = listRooms();

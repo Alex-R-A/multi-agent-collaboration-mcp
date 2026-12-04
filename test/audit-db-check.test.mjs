@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { expect, test } from "vitest";
-import { ChatStore } from "../src/db.ts";
+import { ChatStore, checkedDatabasePath } from "../src/db.ts";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
+
+const AGENT_CHAT_APPLICATION_ID = 0x41494348;
 
 test.each(["", " ", " :memory: "])("anonymous SQLite path %j remains supported", (path) => {
   const store = new ChatStore(path);
@@ -28,6 +30,186 @@ test("a file-backed store exposes the canonical path it opened", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("database ownership and browser scope identifiers are durable and distinct", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-database-identity-"));
+  const firstPath = join(dir, "first.db");
+  const secondPath = join(dir, "second.db");
+  let first;
+  let second;
+  let reopened;
+  try {
+    first = new ChatStore(firstPath);
+    second = new ChatStore(secondPath);
+    const firstId = first.db
+      .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
+      .pluck()
+      .get();
+    const secondId = second.db
+      .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
+      .pluck()
+      .get();
+    expect(firstId).toMatch(/^[0-9a-f]{32}$/);
+    expect(secondId).toMatch(/^[0-9a-f]{32}$/);
+    expect(secondId).not.toBe(firstId);
+    first.close();
+    first = null;
+    reopened = new ChatStore(firstPath);
+    expect(
+      reopened.db
+        .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
+        .pluck()
+        .get(),
+    ).toBe(firstId);
+    const header = readFileSync(firstPath).subarray(0, 72);
+    expect(header.readUInt32BE(68)).toBe(AGENT_CHAT_APPLICATION_ID);
+  } finally {
+    reopened?.close();
+    first?.close();
+    second?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a pre-existing empty file remains a valid initialization input", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-empty-database-"));
+  const path = join(dir, "empty.db");
+  let store;
+  try {
+    writeFileSync(path, "");
+    store = new ChatStore(path);
+    expect(store.listRooms().rooms).toEqual([]);
+    expect(readFileSync(path).readUInt32BE(68)).toBe(AGENT_CHAT_APPLICATION_ID);
+  } finally {
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent first starts serialize database ownership", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-concurrent-ownership-"));
+  const path = join(dir, "chat.db");
+  const dbModule = new URL("../dist/db.js", import.meta.url).href;
+  const childCode = `
+    import { ChatStore } from ${JSON.stringify(dbModule)};
+    process.stdout.write("ready\\n");
+    process.stdin.once("data", () => {
+      try {
+        new ChatStore(process.argv[1]).close();
+        process.stdout.write("ok\\n");
+      } catch (error) {
+        process.stderr.write(String(error?.stack || error));
+        process.exitCode = 1;
+      }
+    });
+  `;
+  const children = Array.from({ length: 2 }, () => {
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "--eval", childCode, path],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`startup timed out: ${stderr}`)), 5_000);
+      child.stdout.on("data", () => {
+        if (!stdout.includes("ready\n")) return;
+        clearTimeout(timer);
+        resolve();
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => {
+        if (!stdout.includes("ready\n")) reject(new Error(`startup exited ${code}: ${stderr}`));
+      });
+    });
+    const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+    return { child, ready, exited, output: () => ({ stdout, stderr }) };
+  });
+  try {
+    await Promise.all(children.map(({ ready }) => ready));
+    for (const { child } of children) child.stdin.end("start\n");
+    expect(await Promise.all(children.map(({ exited }) => exited))).toEqual([0, 0]);
+    for (const entry of children) {
+      expect(entry.output()).toMatchObject({ stdout: expect.stringContaining("ok\n"), stderr: "" });
+    }
+    const store = new ChatStore(path);
+    try {
+      expect(store.listRooms().rooms).toEqual([]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    for (const { child } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "an unrelated valid SQLite database is rejected without any mutation",
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "aichat-foreign-sqlite-"));
+    const path = join(dir, "business.db");
+    let store;
+    try {
+      const business = new Database(path);
+      business.exec(
+        "CREATE TABLE business_records (id INTEGER PRIMARY KEY, value TEXT NOT NULL);" +
+          "INSERT INTO business_records (value) VALUES ('preserve-me')",
+      );
+      business.pragma("journal_mode = DELETE");
+      business.close();
+      chmodSync(path, 0o644);
+      const before = readFileSync(path);
+      const beforeMode = statSync(path).mode & 0o777;
+      const sidecars = ["-wal", "-shm", "-journal"];
+      expect(sidecars.map((suffix) => existsSync(path + suffix))).toEqual([
+        false,
+        false,
+        false,
+      ]);
+
+      expect(() => checkedDatabasePath(path)).toThrow(/not an Agent Chat database/);
+      expect(() => {
+        store = new ChatStore(path);
+      }).toThrow(/not an Agent Chat database/);
+
+      expect(readFileSync(path).equals(before)).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(beforeMode);
+      expect(sidecars.map((suffix) => existsSync(path + suffix))).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      const observer = new Database(path, { readonly: true, fileMustExist: true });
+      try {
+        expect(observer.pragma("journal_mode", { simple: true })).toBe("delete");
+        expect(
+          observer
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .pluck()
+            .all(),
+        ).toEqual(["business_records"]);
+        expect(observer.prepare("SELECT * FROM business_records").all()).toEqual([
+          { id: 1, value: "preserve-me" },
+        ]);
+      } finally {
+        observer.close();
+      }
+    } finally {
+      store?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test.skipIf(process.platform === "win32")(
   "permission hardening does not drop a live writer's WAL locks",

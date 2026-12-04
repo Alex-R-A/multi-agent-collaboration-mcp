@@ -69,7 +69,7 @@ check(
 // absences, and an absence is exactly what an endpoint test cannot observe.
 check(
   "membership mutations serialize on Web Locks with no same-tab-only fallback",
-  /function withMembershipLock\(fn\) \{\s*return navigator\.locks\.request\("agent-chat\.membership", fn\);\s*\}/.test(
+  /function withMembershipLock\(fn\) \{[\s\S]{0,220}?return navigator\.locks\.request\(MEMBERSHIP_LOCK, fn\);\s*\}/.test(
     viewerSource,
   ) && !viewerSource.includes("membershipChain"),
   null,
@@ -88,13 +88,15 @@ check(
   null,
 );
 check(
-  "viewer uses the v2 state namespace",
+  "viewer scopes state and locks to the database identity",
   [
-    'const ROOM_KEY = "agent-chat.v2.room";',
-    'const SEEN_KEY = "agent-chat.v2.seen";',
-    'const IDENT_KEY = "agent-chat.v2.identity";',
-    'const JOINED_KEY = "agent-chat.v2.joined";',
-    'const GHOST_KEY = "agent-chat.v2.ghosts";',
+    'const prefix = "agent-chat.v3." + id + ".";',
+    'ROOM_KEY = prefix + "room";',
+    'SEEN_KEY = prefix + "seen";',
+    'IDENT_KEY = prefix + "identity";',
+    'JOINED_KEY = prefix + "joined";',
+    'GHOST_KEY = prefix + "ghosts";',
+    'MEMBERSHIP_LOCK = prefix + "membership-lock";',
   ].every((line) => viewerSource.includes(line)),
   null,
 );
@@ -569,7 +571,7 @@ check(
   );
   check(
     "visible room polling retries durable membership cleanup without another user action",
-    /if \(!document\.hidden\) \{\s*loadRooms\(\);\s*[\s\S]{0,180}?loadGhosts\(\)\.length > 0\) retryGhosts\(\);/.test(
+    /setInterval\(\(\) => \{\s*if \(document\.hidden\) return;\s*if \(!viewerInitialized\) \{[\s\S]{0,180}?return;\s*\}\s*loadRooms\(\);[\s\S]{0,220}?loadGhosts\(\)\.length > 0\) retryGhosts\(\);/.test(
       viewerSource,
     ),
     null,

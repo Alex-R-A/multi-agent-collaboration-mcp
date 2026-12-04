@@ -36,6 +36,72 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test("viewer storage and replay are scoped after the database identity is known", () => {
+  const stored = new Map();
+  const localStorage = {
+    getItem(key) {
+      return stored.get(key) ?? null;
+    },
+    setItem(key, value) {
+      stored.set(key, value);
+    },
+  };
+  const scope = Function(
+    "localStorage",
+    `"use strict";\n${section("let databaseId = null;", "const IDENTITY_VERSION = 2;")}\n` +
+      `const IDENTITY_VERSION = 2;\n${section("function emptyIdentityState()", "let browserIdentity =")}\n` +
+      "return { setDatabaseScope, readIdentityState, keys: () => ({ ROOM_KEY, SEEN_KEY, SEEN_LOCK, IDENT_KEY, JOINED_KEY, GHOST_KEY, MEMBERSHIP_LOCK }) };",
+  )(localStorage);
+  const firstId = "1".repeat(32);
+  const secondId = "2".repeat(32);
+  scope.setDatabaseScope(firstId);
+  const first = scope.keys();
+  expect(first).toEqual({
+    ROOM_KEY: `agent-chat.v3.${firstId}.room`,
+    SEEN_KEY: `agent-chat.v3.${firstId}.seen`,
+    SEEN_LOCK: `agent-chat.v3.${firstId}.seen-lock`,
+    IDENT_KEY: `agent-chat.v3.${firstId}.identity`,
+    JOINED_KEY: `agent-chat.v3.${firstId}.joined`,
+    GHOST_KEY: `agent-chat.v3.${firstId}.ghosts`,
+    MEMBERSHIP_LOCK: `agent-chat.v3.${firstId}.membership-lock`,
+  });
+  localStorage.setItem(
+    first.IDENT_KEY,
+    JSON.stringify({
+      version: 2,
+      current: { base_name: "reader", agent_id: "human-reader-1" },
+      pending_allocation: null,
+    }),
+  );
+  expect(scope.readIdentityState().current.agent_id).toBe("human-reader-1");
+  scope.setDatabaseScope(secondId);
+  expect(Object.values(scope.keys()).every((key) => !key.includes(firstId))).toBe(true);
+  expect(scope.readIdentityState()).toEqual({
+    version: 2,
+    current: null,
+    pending_allocation: null,
+  });
+  expect(() => scope.setDatabaseScope("not-a-database-id")).toThrow(
+    /invalid database identity/,
+  );
+
+  const initialization = section(
+    "async function initializeViewer()",
+    "setInterval(() => {",
+  );
+  const context = initialization.indexOf('requestJson("/api/context")');
+  const scopeSet = initialization.indexOf("setDatabaseScope(context.database_id)");
+  const seenLoad = initialization.indexOf("state.seen = loadSeen()");
+  const identityLoad = initialization.indexOf("reloadIdentityState()");
+  const replay = initialization.indexOf("recoverPendingAllocation()");
+  expect([context, scopeSet, seenLoad, identityLoad, replay].every((n) => n >= 0)).toBe(true);
+  expect(context).toBeLessThan(scopeSet);
+  expect(scopeSet).toBeLessThan(seenLoad);
+  expect(seenLoad).toBeLessThan(identityLoad);
+  expect(identityLoad).toBeLessThan(replay);
+  expect(source).not.toContain("agent-chat.v2.");
+});
+
 test("ghost retry releases the membership lock after one transient failure", async () => {
   const ghosts = [1, 2, 3].map((room) => ({
     room,
@@ -617,6 +683,36 @@ afterAll(async () => {
   await stopViewer(server);
   store?.close();
   if (directory) rmSync(directory, { recursive: true, force: true });
+});
+
+test("viewer context is stable across restart and distinct for a fresh database", async () => {
+  const current = await (await fetch(base + "/api/context")).json();
+  expect(current.database_id).toMatch(/^[0-9a-f]{32}$/);
+  let sameViewer;
+  let otherViewer;
+  let otherStore;
+  try {
+    sameViewer = await startViewer(store.path);
+    expect(
+      (await (await fetch(sameViewer.url + "/api/context")).json()).database_id,
+    ).toBe(current.database_id);
+    await stopViewer(sameViewer.child);
+    sameViewer = await startViewer(store.path);
+    expect(
+      (await (await fetch(sameViewer.url + "/api/context")).json()).database_id,
+    ).toBe(current.database_id);
+
+    const otherPath = join(directory, "other-context.db");
+    otherStore = new ChatStore(otherPath);
+    otherViewer = await startViewer(otherPath);
+    const other = await (await fetch(otherViewer.url + "/api/context")).json();
+    expect(other.database_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(other.database_id).not.toBe(current.database_id);
+  } finally {
+    await stopViewer(sameViewer?.child);
+    await stopViewer(otherViewer?.child);
+    otherStore?.close();
+  }
 });
 
 async function post(path, payload, origin = base) {

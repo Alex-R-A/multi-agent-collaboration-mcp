@@ -1244,12 +1244,30 @@
     <script>
       "use strict";
 
-      const ROOM_KEY = "agent-chat.v2.room";
-      const SEEN_KEY = "agent-chat.v2.seen";
-      const SEEN_LOCK = "agent-chat.seen";
-      const IDENT_KEY = "agent-chat.v2.identity";
-      const JOINED_KEY = "agent-chat.v2.joined";
-      const GHOST_KEY = "agent-chat.v2.ghosts";
+      let databaseId = null;
+      let ROOM_KEY = null;
+      let SEEN_KEY = null;
+      let SEEN_LOCK = null;
+      let IDENT_KEY = null;
+      let JOINED_KEY = null;
+      let GHOST_KEY = null;
+      let MEMBERSHIP_LOCK = null;
+
+      function setDatabaseScope(id) {
+        if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) {
+          throw new Error("server returned an invalid database identity");
+        }
+        databaseId = id;
+        const prefix = "agent-chat.v3." + id + ".";
+        ROOM_KEY = prefix + "room";
+        SEEN_KEY = prefix + "seen";
+        SEEN_LOCK = prefix + "seen-lock";
+        IDENT_KEY = prefix + "identity";
+        JOINED_KEY = prefix + "joined";
+        GHOST_KEY = prefix + "ghosts";
+        MEMBERSHIP_LOCK = prefix + "membership-lock";
+      }
+
       const IDENTITY_VERSION = 2;
       const POLL_MS = 1500;
       const ROOMS_MS = 30000;
@@ -1291,7 +1309,7 @@
         // Truthy for the full lifetime of a message load and awaitable by jumps.
         msgsLoad: null,
         loadingRooms: false,
-        seen: loadSeen(),
+        seen: {},
         replyTo: null, // { seq, label } the composer is replying to
         sending: false,
         lastReadSent: 0, // highest seq reported to /api/read for this room
@@ -1353,7 +1371,10 @@
       // in; there is no fallback path, because a same-tab-only fallback would
       // silently drop the cross-tab guarantee this exists to provide.
       function withMembershipLock(fn) {
-        return navigator.locks.request("agent-chat.membership", fn);
+        if (!MEMBERSHIP_LOCK) {
+          return Promise.reject(new Error("database is not ready"));
+        }
+        return navigator.locks.request(MEMBERSHIP_LOCK, fn);
       }
 
       function emptyIdentityState() {
@@ -1402,7 +1423,7 @@
         return emptyIdentityState();
       }
 
-      let browserIdentity = readIdentityState();
+      let browserIdentity = emptyIdentityState();
 
       function reloadIdentityState() {
         browserIdentity = readIdentityState();
@@ -3653,6 +3674,10 @@
       });
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;
+        if (!viewerInitialized) {
+          initializeViewer().catch(showInitializationError);
+          return;
+        }
         loadNew(false);
         loadRooms();
         // Record hidden arrivals only after the visible frame can paint them.
@@ -3669,6 +3694,7 @@
       // only for OTHER documents, so same-tab writes never loop through here;
       // a discarded in-flight initial load re-arms via pendingInitial.)
       window.addEventListener("storage", (e) => {
+        if (!databaseId) return;
         if (e.key === SEEN_KEY) {
           const before = parseSeen(e.oldValue);
           const after = parseSeen(e.newValue);
@@ -3732,38 +3758,74 @@
         }
       });
 
+      let viewerInitialized = false;
+      let initialization = null;
+
+      function showInitializationError(error) {
+        showPlaceholder(
+          "Viewer unavailable.",
+          String((error && error.message) || error),
+        );
+      }
+
+      async function initializeViewer() {
+        if (viewerInitialized) return true;
+        if (initialization) return initialization;
+        initialization = (async () => {
+          showPlaceholder("Loading...", "");
+          if (!databaseId) {
+            const context = await requestJson("/api/context");
+            if (!context.database_id) {
+              showPlaceholder("Waiting for database.", context.error || "");
+              return false;
+            }
+            setDatabaseScope(context.database_id);
+            state.seen = loadSeen();
+            reloadIdentityState();
+          }
+          const recovered = await recoverPendingAllocation();
+          if (recovered) retryGhosts();
+          await loadRooms();
+          let savedId = null;
+          try {
+            const saved = JSON.parse(localStorage.getItem(ROOM_KEY));
+            if (saved && saved.id) savedId = saved.id;
+          } catch {}
+          const room = state.rooms.find((r) => r.id === savedId);
+          viewerInitialized = true;
+          if (room) {
+            openRoom(room);
+          } else if (state.rooms.length) {
+            showPlaceholder(
+              "Pick a room.",
+              "Rooms are listed on the left; the activity dot marks messages you have not seen.",
+            );
+          }
+          return true;
+        })();
+        try {
+          return await initialization;
+        } finally {
+          initialization = null;
+        }
+      }
+
       setInterval(() => {
-        if (!document.hidden) loadNew(false);
+        if (!document.hidden && viewerInitialized) loadNew(false);
       }, POLL_MS);
       setInterval(() => {
-        if (!document.hidden) {
-          loadRooms();
-          // Failed leaves and uncertain rejoins must converge even when the
-          // user keeps this page open and performs no later identity action.
-          if (loadGhosts().length > 0) retryGhosts();
+        if (document.hidden) return;
+        if (!viewerInitialized) {
+          initializeViewer().catch(showInitializationError);
+          return;
         }
+        loadRooms();
+        // Failed leaves and uncertain rejoins must converge even when the
+        // user keeps this page open and performs no later identity action.
+        if (loadGhosts().length > 0) retryGhosts();
       }, ROOMS_MS);
 
-      (async function init() {
-        showPlaceholder("Loading...", "");
-        const recovered = await recoverPendingAllocation();
-        if (recovered) retryGhosts();
-        await loadRooms();
-        let savedId = null;
-        try {
-          const saved = JSON.parse(localStorage.getItem(ROOM_KEY));
-          if (saved && saved.id) savedId = saved.id;
-        } catch {}
-        const room = state.rooms.find((r) => r.id === savedId);
-        if (room) {
-          openRoom(room);
-        } else if (state.rooms.length) {
-          showPlaceholder(
-            "Pick a room.",
-            "Rooms are listed on the left; the activity dot marks messages you have not seen.",
-          );
-        }
-      })();
+      initializeViewer().catch(showInitializationError);
     </script>
   </body>
 </html>

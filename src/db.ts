@@ -741,9 +741,15 @@ function chmodBestEffort(path: string, mode: number): void {
 const CHECK_OPEN_FLAGS =
   constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 const SQLITE_FILE_HEADER = Buffer.from("SQLite format 3\0");
+const SQLITE_DATABASE_HEADER_BYTES = 72;
+const SQLITE_APPLICATION_ID_OFFSET = 68;
+// SQLite reserves this header field for application ownership. "AICH" is
+// written before WAL mode or schema creation, so an unrelated SQLite file can
+// be rejected from raw bytes before SQLite or chmod sees it.
+const AGENT_CHAT_APPLICATION_ID = 0x41494348;
 
 /** Preflight before SQLite can open or clean up neighboring files. */
-export function checkedDatabasePath(path: string): string {
+export function checkedDatabasePath(path: string, allowEmpty = false): string {
   const filename = realpathSync(path);
   const named = lstatSync(filename, { bigint: true });
   if (!named.isFile()) throw new Error("database path must be a regular file");
@@ -757,10 +763,20 @@ export function checkedDatabasePath(path: string): string {
       throw new Error("database path changed during preflight");
     }
     if (file.nlink !== 1n) throw new Error("database file must not be hard-linked");
-    const header = Buffer.alloc(SQLITE_FILE_HEADER.length);
+    const header = Buffer.alloc(SQLITE_DATABASE_HEADER_BYTES);
     const bytes = readSync(fd, header, 0, header.length, 0);
-    if (file.size !== 0n && (bytes !== header.length || !header.equals(SQLITE_FILE_HEADER))) {
+    if (file.size === 0n) {
+      if (!allowEmpty) throw new Error("file is not an Agent Chat database");
+    } else if (
+      bytes < SQLITE_FILE_HEADER.length ||
+      !header.subarray(0, SQLITE_FILE_HEADER.length).equals(SQLITE_FILE_HEADER)
+    ) {
       throw new Error("file is not a database");
+    } else if (
+      bytes < SQLITE_DATABASE_HEADER_BYTES ||
+      header.readUInt32BE(SQLITE_APPLICATION_ID_OFFSET) !== AGENT_CHAT_APPLICATION_ID
+    ) {
+      throw new Error("file is not an Agent Chat database");
     }
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       const sidecarPath = filename + suffix;
@@ -871,7 +887,7 @@ export class ChatStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      sqlitePath = checkedDatabasePath(filePath);
+      sqlitePath = checkedDatabasePath(filePath, true);
     }
     // Report the same pathname SQLite actually opened. In WAL mode, mixing a
     // symlink alias with the canonical path can make independent connections
@@ -881,6 +897,41 @@ export class ChatStore {
     this.path = sqlitePath;
     this.db = new Database(sqlitePath, { fileMustExist: !anonymous });
     try {
+      const applicationId = this.db.pragma("application_id", {
+        simple: true,
+      }) as number;
+      if (applicationId !== AGENT_CHAT_APPLICATION_ID) {
+        this.db.pragma("busy_timeout = 2000");
+        this.db
+          .transaction(() => {
+            // A second initializer may have committed while this connection
+            // waited for the write lock. Re-read under the lock before
+            // deciding whether the file is still a safe empty input.
+            const lockedApplicationId = this.db.pragma("application_id", {
+              simple: true,
+            }) as number;
+            if (lockedApplicationId === AGENT_CHAT_APPLICATION_ID) return;
+            const objects = this.db
+              .prepare(
+                "SELECT COUNT(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+              )
+              .get() as { count: number };
+            if (lockedApplicationId !== 0 || objects.count !== 0) {
+              throw new Error("new database is not empty");
+            }
+            // Do this while the database is still in rollback-journal mode.
+            // If it were first written in WAL, a crash could leave the marker
+            // only in a sidecar while raw preflight saw an unowned main file.
+            this.db.pragma(`application_id = ${AGENT_CHAT_APPLICATION_ID}`);
+          })
+          .immediate();
+        if (
+          this.db.pragma("application_id", { simple: true }) !==
+          AGENT_CHAT_APPLICATION_ID
+        ) {
+          throw new Error("failed to mark Agent Chat database ownership");
+        }
+      }
       enableWalWithRetry(this.db);
       this.db.pragma("busy_timeout = 5000");
       this.db.pragma("foreign_keys = ON");
@@ -921,12 +972,24 @@ export class ChatStore {
 
   /**
    * Create the current schema. NOT a migration: there is exactly one schema,
-   * every statement is CREATE ... IF NOT EXISTS, and a database written by an
-   * older build is neither detected nor upgraded -- its queries fail raw.
+   * schema objects use CREATE ... IF NOT EXISTS, and the database identity is
+   * seeded only for a fresh current-format database. A database written by an
+   * older build is rejected by the ownership preflight rather than upgraded.
    * Replacing the file is a deployment step.
    */
   private initializeSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS database_identity (
+        singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
+        database_id TEXT NOT NULL UNIQUE
+          CHECK (length(database_id) = 32
+                 AND database_id NOT GLOB '*[^0-9a-f]*')
+      ) WITHOUT ROWID;
+
+      INSERT INTO database_identity (singleton, database_id)
+      SELECT 1, lower(hex(randomblob(16)))
+      WHERE NOT EXISTS (SELECT 1 FROM database_identity);
+
       CREATE TABLE IF NOT EXISTS rooms (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         name        TEXT NOT NULL UNIQUE,
