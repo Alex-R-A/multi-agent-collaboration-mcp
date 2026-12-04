@@ -1407,6 +1407,33 @@ export class ChatStore {
         SELECT RAISE(ABORT, 'message body contains a NUL character (U+0000), which SQLite cannot store without silently truncating');
       END;
 
+      -- Directed-message queries call json_each(mentions), and response rows
+      -- expose the parsed value as string[]. Enforce that shared invariant for
+      -- every database writer. CASE is intentionally ordered: json_type and
+      -- json_each must not evaluate malformed JSON.
+      CREATE TRIGGER IF NOT EXISTS messages_mentions_shape_insert
+      BEFORE INSERT ON messages WHEN NEW.mentions IS NOT NULL BEGIN
+        SELECT CASE
+          WHEN json_valid(NEW.mentions) = 0
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+          WHEN json_type(NEW.mentions) != 'array'
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+          WHEN EXISTS (SELECT 1 FROM json_each(NEW.mentions) WHERE type != 'text')
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+        END;
+      END;
+      CREATE TRIGGER IF NOT EXISTS messages_mentions_shape_update
+      BEFORE UPDATE OF mentions ON messages WHEN NEW.mentions IS NOT NULL BEGIN
+        SELECT CASE
+          WHEN json_valid(NEW.mentions) = 0
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+          WHEN json_type(NEW.mentions) != 'array'
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+          WHEN EXISTS (SELECT 1 FROM json_each(NEW.mentions) WHERE type != 'text')
+            THEN RAISE(ABORT, 'message mentions must be a JSON array containing only strings')
+        END;
+      END;
+
       -- Metadata listings also use SQLite substr()/length(), so no writer may
       -- introduce a silently truncated value. UPDATE guards are per-column so
       -- one malformed room field never blocks repairing the other.

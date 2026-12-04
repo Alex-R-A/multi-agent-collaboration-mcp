@@ -309,6 +309,63 @@ describe("ChatStore edge behavior", () => {
     });
   });
 
+  it("rejects malformed mention metadata from direct message writers", () => {
+    withStore((store) => {
+      const writer = identifyPersona(store, "mention-writer").persona.id;
+      const reader = identifyPersona(store, "mention-reader").persona.id;
+      const room = store.createRoom("mention-shape", null, null, writer);
+      store.joinRoom(room.id, writer);
+      store.joinRoom(room.id, reader);
+      const insert = store.db.prepare(
+        `INSERT INTO messages
+           (room_id, seq, agent_id, format, body, body_len, mentions)
+         VALUES (?, 1, ?, 'text', 'direct', 6, ?)`,
+      );
+      const invalid = [
+        "not-json",
+        JSON.stringify(reader),
+        JSON.stringify({ recipient: reader }),
+        JSON.stringify([reader, 1]),
+      ];
+      for (const mentions of invalid) {
+        expect(() => insert.run(room.id, writer, mentions)).toThrow(
+          /mentions must be a JSON array containing only strings/,
+        );
+      }
+
+      const valid = JSON.stringify([reader]);
+      insert.run(room.id, writer, valid);
+      expect(store.getMessage(room.id, 1)?.to).toEqual([reader]);
+      expect(store.myMentions(reader, 10).messages[0]?.to).toEqual([reader]);
+      expect(store.unreadByRoom(reader, 10).rooms).toMatchObject([
+        { room_id: room.id, unread: 1, directed: 1 },
+      ]);
+      expect(store.pendingDirected(10, undefined, reader).pending).toMatchObject([
+        { agent_id: reader, room_id: room.id, directed_unread: 1 },
+      ]);
+      expect(
+        store.postMessage(room.id, reader, "response", "text", null, null, null),
+      ).toMatchObject({ posted: true, crossed: 1, crossed_directed: 1 });
+
+      const update = store.db.prepare(
+        "UPDATE messages SET mentions = ? WHERE room_id = ? AND seq = 1",
+      );
+      for (const mentions of invalid) {
+        expect(() => update.run(mentions, room.id)).toThrow(
+          /mentions must be a JSON array containing only strings/,
+        );
+        expect(store.getMessage(room.id, 1)?.to).toEqual([reader]);
+      }
+      expect(update.run("[]", room.id).changes).toBe(1);
+      expect(store.getMessage(room.id, 1)?.to).toEqual([]);
+      expect(store.myMentions(reader, 10).messages).toEqual([]);
+      expect(store.unreadByRoom(reader, 10).rooms).toMatchObject([
+        { room_id: room.id, unread: 1, directed: 0 },
+      ]);
+      expect(store.pendingDirected(10, undefined, reader).pending).toEqual([]);
+    });
+  });
+
   it("uses the retained reply author after the parent body is pruned", () => {
     withStore((store) => {
       const author = identifyPersona(store, "parent").persona.id;
