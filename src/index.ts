@@ -4,6 +4,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type {
   CallToolRequest,
+  JSONRPCMessage,
+  RequestId,
   ServerNotification,
   ServerRequest,
   ServerResult,
@@ -864,6 +866,126 @@ type CallToolHandler = (
   extra: CallToolExtra,
 ) => ServerResult | Promise<ServerResult>;
 
+// Four blocking waits may remain open without preventing short calls from
+// running. Keep four additional response slots, but do not let a stalled
+// stdout consumer admit an unbounded number of completed tool results.
+const MAX_UNDRAINED_TOOL_RESPONSES = MAX_CONCURRENT_WAITS * 2;
+type ToolResponsePermit = { release(): void };
+type ToolResponseWaiter = {
+  signal: AbortSignal;
+  resolve(permit: ToolResponsePermit | null): void;
+  onAbort(): void;
+};
+type TrackedToolResponsePermit = {
+  release(): void;
+};
+
+let activeToolResponsePermits = 0;
+const toolResponseWaiters: ToolResponseWaiter[] = [];
+const toolResponsePermits = new Map<RequestId, TrackedToolResponsePermit[]>();
+
+function fillToolResponsePermits(): void {
+  while (
+    activeToolResponsePermits < MAX_UNDRAINED_TOOL_RESPONSES &&
+    toolResponseWaiters.length > 0
+  ) {
+    const waiter = toolResponseWaiters.shift()!;
+    waiter.signal.removeEventListener("abort", waiter.onAbort);
+    if (waiter.signal.aborted) {
+      waiter.resolve(null);
+      continue;
+    }
+    waiter.resolve(createToolResponsePermit());
+  }
+}
+
+function createToolResponsePermit(): ToolResponsePermit {
+  activeToolResponsePermits++;
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      activeToolResponsePermits--;
+      fillToolResponsePermits();
+    },
+  };
+}
+
+function acquireToolResponsePermit(
+  signal: AbortSignal,
+): Promise<ToolResponsePermit | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  if (activeToolResponsePermits < MAX_UNDRAINED_TOOL_RESPONSES) {
+    return Promise.resolve(createToolResponsePermit());
+  }
+  return new Promise((resolve) => {
+    let waiter!: ToolResponseWaiter;
+    const onAbort = () => {
+      const index = toolResponseWaiters.indexOf(waiter);
+      if (index < 0) return;
+      toolResponseWaiters.splice(index, 1);
+      resolve(null);
+    };
+    waiter = { signal, resolve, onAbort };
+    toolResponseWaiters.push(waiter);
+    signal.addEventListener("abort", waiter.onAbort, { once: true });
+  });
+}
+
+function trackToolResponsePermit(
+  requestId: RequestId,
+  signal: AbortSignal,
+  permit: ToolResponsePermit,
+): TrackedToolResponsePermit {
+  let released = false;
+  let tracked!: TrackedToolResponsePermit;
+  const onAbort = () => tracked.release();
+  tracked = {
+    release() {
+      if (released) return;
+      released = true;
+      signal.removeEventListener("abort", onAbort);
+      const queued = toolResponsePermits.get(requestId);
+      const index = queued?.indexOf(tracked) ?? -1;
+      if (queued && index >= 0) {
+        queued.splice(index, 1);
+        if (queued.length === 0) toolResponsePermits.delete(requestId);
+      }
+      permit.release();
+    },
+  };
+  const queued = toolResponsePermits.get(requestId) ?? [];
+  queued.push(tracked);
+  toolResponsePermits.set(requestId, queued);
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) tracked.release();
+  return tracked;
+}
+
+function releaseSentToolResponse(requestId: RequestId): void {
+  toolResponsePermits.get(requestId)?.[0]?.release();
+}
+
+class FlowControlledStdioServerTransport extends StdioServerTransport {
+  private sendTail: Promise<void> = Promise.resolve();
+
+  override send(message: JSONRPCMessage): Promise<void> {
+    const pending = this.sendTail.then(() => super.send(message));
+    const finished = pending.finally(() => {
+      if (
+        "id" in message &&
+        !("method" in message) &&
+        (typeof message.id === "string" || typeof message.id === "number")
+      ) {
+        releaseSentToolResponse(message.id);
+      }
+    });
+    this.sendTail = finished.catch(() => undefined);
+    return finished;
+  }
+}
+
 let toolStartTail = Promise.resolve();
 const toolStartTickets = new WeakMap<AbortSignal, ToolStartTicket>();
 const activeToolRequests = new Set<Promise<ServerResult>>();
@@ -902,7 +1024,16 @@ server.server.setRequestHandler = ((
     const ticket = issueToolStartTicket();
     toolStartTickets.set(extra.signal, ticket);
     const pending = (async () => {
+      let trackedResponse: TrackedToolResponsePermit | null = null;
       try {
+        const responsePermit = await acquireToolResponsePermit(extra.signal);
+        if (!responsePermit) return fail("request cancelled before execution");
+        trackedResponse = trackToolResponsePermit(
+          extra.requestId,
+          extra.signal,
+          responsePermit,
+        );
+        if (extra.signal.aborted) return fail("request cancelled before execution");
         // Zod's array length bound still validates each element. Reject
         // oversized recipient lists before it allocates per-element issues.
         if (request.params.name === "post_message") {
@@ -913,6 +1044,10 @@ server.server.setRequestHandler = ((
         }
         return await sdkHandler(request, extra);
       } finally {
+        // The SDK suppresses a cancelled request's response, so it never
+        // reaches the stdio transport. Ordinary calls hold their slot until
+        // their serialized response has drained.
+        if (extra.signal.aborted) trackedResponse?.release();
         ticket.release();
         toolStartTickets.delete(extra.signal);
       }
@@ -982,6 +1117,7 @@ const LIMITS = {
   wait_seconds_max: WAIT_CAP_SECONDS,
   wait_seconds_default_max: DEFAULT_WAIT_CAP_SECONDS,
   wait_seconds_configurable_hard_max: HARD_WAIT_CAP_SECONDS,
+  undrained_tool_response_cap: MAX_UNDRAINED_TOOL_RESPONSES,
   crossed_preview_chars_max: MAX_CROSSED_PREVIEW_CHARS,
   client_message_id_max_chars: MAX_CLIENT_MESSAGE_ID_CHARS,
   default_page_limits: {
@@ -3444,7 +3580,10 @@ async function main(): Promise<void> {
     diag("initialized", {});
   };
   startOwnerLease();
-  const transport = new StdioServerTransport(boundedInput, process.stdout);
+  const transport = new FlowControlledStdioServerTransport(
+    boundedInput,
+    process.stdout,
+  );
   await server.connect(transport);
   process.stdin.once("error", (error) => boundedInput.destroy(error));
   process.stdin.pipe(boundedInput);
