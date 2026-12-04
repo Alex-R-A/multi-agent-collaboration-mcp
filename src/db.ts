@@ -39,6 +39,7 @@ const MAX_BULK_RESULT_CHARS = 400_000;
 const MIN_NONADVANCING_RESULT_CHARS = 1_000;
 const MAX_BULK_READ_ROWS = 500;
 const MAX_GET_MESSAGE_CHARS = 400_000;
+const MESSAGE_BODY_CHUNK_CODEPOINTS = 768;
 export const MAX_RECIPIENT_IDS = 100;
 export const MAX_LIST_ROOMS = 1_000;
 /** Caller-supplied post idempotency keys are opaque, room/author scoped, and
@@ -344,6 +345,66 @@ function cutToCodepoints(s: string, n: number): string {
     count++;
   }
   return units >= s.length ? s : s.slice(0, units);
+}
+
+/** Extract a bounded codepoint window without constructing an Array from the
+ *  whole string. Callers pass either one small body or a bounded run of body
+ *  chunks, so this never scans an unbounded prefix. */
+function sliceCodepoints(s: string, start: number, count: number): string {
+  if (count <= 0) return "";
+  let codepoints = 0;
+  let units = 0;
+  let fromUnits = start === 0 ? 0 : -1;
+  let toUnits = s.length;
+  for (const ch of s) {
+    if (codepoints === start) fromUnits = units;
+    if (codepoints === start + count) {
+      toUnits = units;
+      break;
+    }
+    units += ch.length;
+    codepoints++;
+  }
+  if (fromUnits < 0 && codepoints === start) fromUnits = units;
+  return fromUnits < 0 ? "" : s.slice(fromUnits, toUnits);
+}
+
+function needsMessageBodyChunks(body: string): boolean {
+  let codepoints = 0;
+  for (const _ of body) {
+    codepoints++;
+    if (codepoints > MESSAGE_BODY_CHUNK_CODEPOINTS) return true;
+  }
+  return false;
+}
+
+/** Store fixed-codepoint chunks after the owning message insert, inside the
+ *  same transaction. Only bodies larger than one chunk call this helper. */
+function insertMessageBodyChunks(
+  db: Database.Database,
+  messageId: number,
+  body: string,
+): void {
+  const insert = db.prepare(
+    `INSERT INTO message_body_chunks (message_id, chunk_no, body)
+     VALUES (?, ?, ?)`,
+  );
+  let chunkNo = 0;
+  let chunkStart = 0;
+  let chunkEnd = 0;
+  let codepoints = 0;
+  for (const ch of body) {
+    chunkEnd += ch.length;
+    codepoints++;
+    if (codepoints === MESSAGE_BODY_CHUNK_CODEPOINTS) {
+      insert.run(messageId, chunkNo++, body.slice(chunkStart, chunkEnd));
+      chunkStart = chunkEnd;
+      codepoints = 0;
+    }
+  }
+  if (chunkStart < body.length) {
+    insert.run(messageId, chunkNo, body.slice(chunkStart));
+  }
 }
 
 /**
@@ -699,6 +760,7 @@ export type MarkReadDelivery = {
 export type MentionRow = MessageRow & { room_id: number; room_name: string };
 
 type RawMessage = {
+  id: number;
   seq: number;
   agent_id: string;
   format: "text" | "json";
@@ -709,10 +771,11 @@ type RawMessage = {
    *  fallback. SQLite's length() under-counts astral text, which is why the
    *  value is stamped at insert rather than computed at read time. */
   body_len: number;
-  /** Full body length in CODEPOINTS (length(body)); the reported `length`
-   *  field's unit, consistent with get_message. Present on every fetched row.
-   *  Absent (undefined) only on synthetic rows the code builds in-memory. */
+  /** Stored full body length in CODEPOINTS; the reported `length` field's
+   *  unit, consistent with get_message. Present on every fetched row. Absent
+   *  (undefined) only on synthetic rows the code builds in-memory. */
   body_cp?: number;
+  body_chunked: number;
   mentions: string | null;
   reply_to_seq: number | null;
   reply_from: string | null;
@@ -737,24 +800,33 @@ function codepointLen(r: RawMessage): number {
 // superseded_by resolves ONE hop (the latest direct superseder); readers follow
 // chains by looking at that message's own superseded_by.
 //
-// The body is fetched CAPPED (substr in codepoints, which always covers at
-// least as many UTF-16 units): a legal body can be ~1 GB, and loading it whole
-// to serve a 100k-char page held gigabytes in the JS heap, sometimes inside an
-// IMMEDIATE write transaction. bodyCap is the most body a response could ever
-// carry (a row serializes no smaller than its raw body, so content beyond the
-// byte budget can never survive shrinking). body_len rides along so truncation
-// flags and `length` fields stay exact for capped rows.
-function messageCols(bodyCap: number): string {
+// Bodies larger than one fixed chunk are projected from only the prefix chunks
+// that can survive bodyCap. Small bodies use the original row directly. This
+// prevents a bounded read from making SQLite materialize a complete 10 MB TEXT
+// value before slicing it. body_len and body_cp ride along so truncation flags
+// and reported lengths stay exact for capped rows.
+function messageBodyPrefix(alias: string, bodyCap: number): string {
   const cap = Math.max(1, Math.floor(bodyCap));
-  // body_cp = length(g.body) is the full CODEPOINT count (a memory-safe
-  // scalar, never the body itself). The reported `length` field uses it so a
-  // message's length is the SAME character count everywhere -- get_message
-  // (which pages in codepoints) and the bulk reads used to disagree by the
-  // astral factor (an emoji is 1 codepoint but 2 UTF-16 units). NUL is
-  // rejected/sanitized, so length() is exact.
-  return `g.seq, g.agent_id,
-          g.format, g.priority, substr(g.body, 1, ${cap}) AS body, g.body_len,
-          length(g.body) AS body_cp,
+  const lastChunk = Math.floor((cap - 1) / MESSAGE_BODY_CHUNK_CODEPOINTS);
+  return `CASE WHEN ${alias}.body_chunked = 1 THEN
+            substr(COALESCE(
+              (SELECT group_concat(c.body, '' ORDER BY c.chunk_no)
+                 FROM message_body_chunks c
+                WHERE c.message_id = ${alias}.id
+                  AND c.chunk_no <= ${lastChunk}), ''), 1, ${cap})
+          ELSE substr(${alias}.body, 1, ${cap}) END`;
+}
+
+function messageCols(bodyCap: number, includeBody = true): string {
+  const cap = Math.max(1, Math.floor(bodyCap));
+  // body_cp is the stored full CODEPOINT count. The reported `length` field
+  // uses it so a message's length is the SAME character count everywhere --
+  // get_message (which pages in codepoints) and the bulk reads used to disagree
+  // by the astral factor (an emoji is 1 codepoint but 2 UTF-16 units).
+  return `g.id, g.seq, g.agent_id,
+          g.format, g.priority,
+          ${includeBody ? messageBodyPrefix("g", cap) : "''"} AS body,
+          g.body_len, g.body_cp, g.body_chunked,
           g.mentions, g.reply_to_seq,
           datetime(g.created_at, 'localtime') AS created_local,
           unixepoch(g.created_at) AS created_unix,
@@ -762,7 +834,9 @@ function messageCols(bodyCap: number): string {
           (SELECT MAX(s.seq)
              FROM messages s INDEXED BY idx_messages_supersedes
             WHERE s.room_id = g.room_id AND s.supersedes_seq = g.seq) AS superseded_by,
-          g.reply_to_agent AS reply_from, substr(p.body, 1, 101) AS reply_preview`;
+          g.reply_to_agent AS reply_from,
+          CASE WHEN p.id IS NULL THEN NULL
+               ELSE ${messageBodyPrefix("p", 101)} END AS reply_preview`;
 }
 
 // No join to agents: a message envelope carries the author id and nothing else
@@ -1287,6 +1361,15 @@ export class ChatStore {
         -- direct SQL writer that omits it is rejected rather than producing a
         -- row whose reported length is silently wrong for astral text.
         body_len     INTEGER NOT NULL,
+        -- Full codepoint length is calculated once when the row is stored.
+        -- Reading it from every bounded page avoids rescanning the complete
+        -- body for an unchanged scalar.
+        body_cp      INTEGER GENERATED ALWAYS AS (length(body)) STORED,
+        -- Large bodies are duplicated into fixed-codepoint rows so bounded
+        -- readers never make SQLite materialize or seek through the complete
+        -- value. A direct writer may leave the flag at its default only for a
+        -- one-chunk body; larger writes must add every chunk in one transaction.
+        body_chunked INTEGER NOT NULL DEFAULT 0,
         mentions     TEXT,
         reply_to_seq INTEGER,
         -- Denormalized reply author, so my_mentions finds a reply whose parent
@@ -1295,7 +1378,18 @@ export class ChatStore {
         supersedes_seq INTEGER,
         client_message_id TEXT,
         created_at   TEXT NOT NULL DEFAULT (datetime('now')),
-        UNIQUE (room_id, seq)
+        UNIQUE (room_id, seq),
+        CHECK (body_chunked = (body_cp > ${MESSAGE_BODY_CHUNK_CODEPOINTS}))
+      );
+
+      CREATE TABLE IF NOT EXISTS message_body_chunks (
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        chunk_no   INTEGER NOT NULL,
+        body       TEXT NOT NULL,
+        body_cp    INTEGER GENERATED ALWAYS AS (length(body)) STORED,
+        PRIMARY KEY (message_id, chunk_no),
+        CHECK (typeof(chunk_no) = 'integer' AND chunk_no >= 0),
+        CHECK (body_cp BETWEEN 1 AND ${MESSAGE_BODY_CHUNK_CODEPOINTS})
       );
     `);
 
@@ -2786,6 +2880,7 @@ export class ChatStore {
         `message body exceeds the ${MAX_MESSAGE_BODY_BYTES}-byte safety limit`,
       );
     }
+    const bodyChunked = needsMessageBodyChunks(body);
     // Defense in depth for DIRECT store callers (the MCP handler already
     // validated pre-serialization): a json body can hide a nested lone
     // surrogate as an ASCII \uXXXX escape that assertStorable's raw-string check
@@ -3002,8 +3097,8 @@ export class ChatStore {
         .get(roomId) as { next: number };
       const info = this.db
         .prepare(
-          `INSERT INTO messages (room_id, seq, agent_id, format, priority, body, body_len, mentions, reply_to_seq, reply_to_agent, supersedes_seq, client_message_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO messages (room_id, seq, agent_id, format, priority, body, body_len, body_chunked, mentions, reply_to_seq, reply_to_agent, supersedes_seq, client_message_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           roomId,
@@ -3013,12 +3108,20 @@ export class ChatStore {
           opts.priority === true ? 1 : 0,
           body,
           body.length, // exact UTF-16; readers use it when the fetch is capped
+          bodyChunked ? 1 : 0,
           mentionsJson,
           replyToSeq,
           replyToAgent,
           supersedesSeq,
           clientMessageId,
         );
+      if (bodyChunked) {
+        insertMessageBodyChunks(
+          this.db,
+          Number(info.lastInsertRowid),
+          body,
+        );
+      }
       // Own rows are never returned by catch_up, so leaving a cursor behind an
       // own-only suffix made every 5s poll (and every 500ms blocking probe) walk
       // that suffix forever. If crossing found peers after `from`, its MAX is
@@ -3316,11 +3419,9 @@ export class ChatStore {
    * sliced json body is returned as a raw partial string, not a parsed object.
    *
    * offset, length and next_offset are CODEPOINT counts (= UTF-16 units for
-   * BMP text; they diverge only for astral characters). The window is fetched
-   * with SQLite substr, so memory is bounded by maxChars regardless of offset
-   * or the body's true size (up to ~1 GB) -- a deep page no longer
-   * materializes the whole prefix in JS -- and a codepoint window never splits
-   * a surrogate pair.
+   * BMP text; they diverge only for astral characters). Large bodies are read
+   * through fixed-codepoint rows, so a deep page touches only the chunks that
+   * overlap its window. A codepoint window never splits a surrogate pair.
    */
   getMessage(
     roomId: number,
@@ -3339,23 +3440,66 @@ export class ChatStore {
       MAX_GET_MESSAGE_CHARS,
       Math.max(1, Math.floor(maxChars)),
     );
-    // Fetch the envelope and full codepoint length once, retaining one body
-    // character. Reuse that length rather than scanning the full body twice.
-    const env = this.getRawMessage(roomId, seq, 1);
+    // The envelope deliberately projects no target body bytes. Reading even a
+    // one-character SQL substr makes SQLite materialize the complete TEXT
+    // value before slicing it.
+    const env = this.getRawMessage(roomId, seq, 1, false);
     if (!env) return undefined;
-    // substr operates in codepoints and materializes at most `cap` codepoints
-    // in JS no matter how deep the offset is.
-    const win = this.db
-      .prepare(
-        `SELECT substr(body, ?, ?) AS body
-         FROM messages WHERE room_id = ? AND seq = ?`,
-      )
-      .get(off + 1, cap, roomId, seq) as
-      | { body: string | null }
-      | undefined;
-    if (!win) return undefined;
     const total = codepointLen(env);
-    let chunk = win.body ?? "";
+    let chunk = "";
+    if (off < total && env.body_chunked === 1) {
+      const startChunk = Math.floor(off / MESSAGE_BODY_CHUNK_CODEPOINTS);
+      const endOffset = Math.min(total, off + cap);
+      const endChunk = Math.floor(
+        (endOffset - 1) / MESSAGE_BODY_CHUNK_CODEPOINTS,
+      );
+      const rows = this.db
+        .prepare(
+          `SELECT chunk_no, body, body_cp
+           FROM message_body_chunks
+           WHERE message_id = ? AND chunk_no BETWEEN ? AND ?
+           ORDER BY chunk_no`,
+        )
+        .all(env.id, startChunk, endChunk) as {
+        chunk_no: number;
+        body: string;
+        body_cp: number;
+      }[];
+      const expectedRows = endChunk - startChunk + 1;
+      const finalChunk = Math.floor(
+        (total - 1) / MESSAGE_BODY_CHUNK_CODEPOINTS,
+      );
+      const chunksValid =
+        rows.length === expectedRows &&
+        rows.every((row, index) => {
+          const chunkNo = startChunk + index;
+          const expectedCodepoints =
+            chunkNo === finalChunk
+              ? total - chunkNo * MESSAGE_BODY_CHUNK_CODEPOINTS
+              : MESSAGE_BODY_CHUNK_CODEPOINTS;
+          return (
+            row.chunk_no === chunkNo && row.body_cp === expectedCodepoints
+          );
+        });
+      if (!chunksValid) {
+        const exists = this.db
+          .prepare("SELECT 1 FROM messages WHERE id = ?")
+          .get(env.id);
+        if (!exists) return undefined;
+        throw new Error(`message ${seq} has incomplete body chunks`);
+      }
+      chunk = sliceCodepoints(
+        rows.map((row) => row.body).join(""),
+        off - startChunk * MESSAGE_BODY_CHUNK_CODEPOINTS,
+        cap,
+      );
+    } else if (off < total) {
+      const win = this.db
+        .prepare("SELECT body FROM messages WHERE id = ?")
+        .get(env.id) as { body: string } | undefined;
+      if (!win) return undefined;
+      chunk = sliceCodepoints(win.body, off, cap);
+    }
     // Serialized-size correction: maxChars caps RAW characters, but JSON
     // escaping inflates control-heavy bodies up to 6x on the wire (100k NULs
     // would serialize past 600k -- though NUL is now rejected at write). Shrink
@@ -3386,7 +3530,7 @@ export class ChatStore {
     const partial = off > 0 || off + consumed < total;
     if (!partial) {
       // Whole body in hand: parse json / return the string normally.
-      return this.rowToMessage({ ...env, body: chunk, body_len: total });
+      return this.rowToMessage({ ...env, body: chunk });
     }
     // Build the envelope without parsing the (possibly huge) body.
     const base = this.rowToMessage({ ...env, body: "", body_len: 0 });
@@ -3707,10 +3851,11 @@ export class ChatStore {
     roomId: number,
     seq: number,
     bodyCap: number = DEFAULT_MAX_BYTES,
+    includeBody = true,
   ): RawMessage | undefined {
     return this.db
       .prepare(
-        `SELECT ${messageCols(bodyCap)} FROM ${MESSAGE_FROM}
+        `SELECT ${messageCols(bodyCap, includeBody)} FROM ${MESSAGE_FROM}
          WHERE g.room_id = ? AND g.seq = ?`,
       )
       .get(roomId, seq) as RawMessage | undefined;

@@ -1370,6 +1370,37 @@ try {
       body: "hello",
     });
     check("the human can post", posted.status === 200, posted);
+    const chunkedBody = ("q" + "\u{1F600}").repeat(700);
+    const chunkedPost = await post("/api/post", {
+      room: rid,
+      agent_id: patId,
+      body: chunkedBody,
+    });
+    const chunkedStore = new ChatStore(DB);
+    const chunkedPage =
+      chunkedPost.status === 200
+        ? chunkedStore.getMessage(rid, chunkedPost.data.seq, 900, 300)
+        : null;
+    const chunkRows =
+      chunkedPost.status === 200
+        ? chunkedStore.db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM message_body_chunks c
+               JOIN messages m ON m.id = c.message_id
+               WHERE m.room_id = ? AND m.seq = ?`,
+            )
+            .get(rid, chunkedPost.data.seq).n
+        : 0;
+    chunkedStore.close();
+    check(
+      "a chunked web post pages exactly through the store reader",
+      chunkedPost.status === 200 &&
+        chunkRows === 2 &&
+        chunkedPage?.content ===
+          Array.from(chunkedBody).slice(900, 1_100).join("") &&
+        chunkedPage?.next_offset === 1_100,
+      { chunkedPost, chunkRows, chunkedPage },
+    );
     const wl = await post("/api/leave", { room: rid, agent_id: patId });
     const s2 = new ChatStore(DB);
     const m = s2.getMembership(rid, patId);

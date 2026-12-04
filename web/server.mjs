@@ -244,6 +244,41 @@ function roomExists(roomId) {
 // reply_to_agent lets the client style replies-to-me without needing the
 // parent row loaded.
 const MAX_BODY_CHARS = 100_000; // matches the agents' per-page read budget
+// Keep this private format constant aligned with src/db.ts. The web/store
+// interoperability regression crosses a chunk boundary to catch drift.
+const MESSAGE_BODY_CHUNK_CODEPOINTS = 768;
+
+function needsMessageBodyChunks(body) {
+  let codepoints = 0;
+  for (const _ of body) {
+    codepoints++;
+    if (codepoints > MESSAGE_BODY_CHUNK_CODEPOINTS) return true;
+  }
+  return false;
+}
+
+function insertMessageBodyChunks(d, messageId, body) {
+  const insert = d.prepare(
+    `INSERT INTO message_body_chunks (message_id, chunk_no, body)
+     VALUES (?, ?, ?)`,
+  );
+  let chunkNo = 0;
+  let chunkStart = 0;
+  let chunkEnd = 0;
+  let codepoints = 0;
+  for (const ch of body) {
+    chunkEnd += ch.length;
+    codepoints++;
+    if (codepoints === MESSAGE_BODY_CHUNK_CODEPOINTS) {
+      insert.run(messageId, chunkNo++, body.slice(chunkStart, chunkEnd));
+      chunkStart = chunkEnd;
+      codepoints = 0;
+    }
+  }
+  if (chunkStart < body.length) {
+    insert.run(messageId, chunkNo, body.slice(chunkStart));
+  }
+}
 
 const MSG_COLS = `g.seq, g.agent_id AS "from",
               a.brand, a.model, a.version, a.is_human,
@@ -665,6 +700,7 @@ function joinRoom(d, roomId, form) {
 function postMessage(d, roomId, agentId, body, replyToSeq, mentions, clientMessageId) {
   const mentionsJson =
     mentions && mentions.length > 0 ? JSON.stringify(mentions) : null;
+  const bodyChunked = needsMessageBodyChunks(body);
   // Same shape as ChatStore.postMessage: validate membership and the reply
   // target and allocate the next per-room seq inside one IMMEDIATE
   // transaction, so a concurrent agent writer cannot take the same seq, the
@@ -727,10 +763,13 @@ function postMessage(d, roomId, agentId, body, replyToSeq, mentions, clientMessa
     // body_len is the exact UTF-16 length (same stamp ChatStore.postMessage
     // writes). The column is NOT NULL in the current schema, so stamping it is
     // required, not optional.
-    d.prepare(
-      `INSERT INTO messages (room_id, seq, agent_id, format, body, body_len, mentions, reply_to_seq, reply_to_agent, client_message_id)
-       VALUES (?, ?, ?, 'text', ?, ?, ?, ?, ?, ?)`,
-    ).run(roomId, next, agentId, body, body.length, mentionsJson, replyToSeq, replyToAgent, clientMessageId);
+    const info = d.prepare(
+      `INSERT INTO messages (room_id, seq, agent_id, format, body, body_len, body_chunked, mentions, reply_to_seq, reply_to_agent, client_message_id)
+       VALUES (?, ?, ?, 'text', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(roomId, next, agentId, body, body.length, bodyChunked ? 1 : 0, mentionsJson, replyToSeq, replyToAgent, clientMessageId);
+    if (bodyChunked) {
+      insertMessageBodyChunks(d, Number(info.lastInsertRowid), body);
+    }
     // Own rows are excluded from unread delivery. Move only cursors at/after the
     // proven safe floor through this row; a lagging peer remains unread.
     d.prepare(

@@ -98,11 +98,11 @@ test("searchMessages projects bodies only until the response budget is full", ()
       if (
         typeof sql === "string" &&
         sql.includes("WHERE g.id = ?") &&
-        sql.includes("substr(g.body, 1,")
+        sql.includes("group_concat(c.body, '' ORDER BY c.chunk_no)")
       ) {
         const instrumented = sql.replace(
-          /(substr\(g\.body, 1, \d+\)) AS body/,
-          "observe_preview($1) AS body",
+          "group_concat(c.body, '' ORDER BY c.chunk_no)",
+          "observe_preview(group_concat(c.body, '' ORDER BY c.chunk_no))",
         );
         if (instrumented === sql) {
           throw new Error("search body projection SQL was not instrumented");

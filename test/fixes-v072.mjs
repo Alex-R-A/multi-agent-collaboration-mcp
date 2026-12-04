@@ -4,6 +4,7 @@
 //     one going around the store with raw SQL
 //  2  `length` is CODEPOINTS everywhere (get_message and the bulk reads agreed
 //     to disagree by the astral factor)
+//  2b paged reads reuse the stored codepoint length instead of rescanning body
 //  5  fetchBounded charges mentions too (empty-body/huge-mention rows no longer
 //     materialize ~10 MB), fitRows reserves the response envelope
 //  6  wait_for_messages refuses a doomed watch (room never joined / no rooms)
@@ -97,6 +98,218 @@ const throws = (fn, re) => {
     "history and get_message report the SAME length, in codepoints (200, not 400)",
     hist.length === 200 && gm.length === 200,
     { hist: hist.length, gm: gm.length },
+  );
+  s.close();
+}
+
+// --- 2b: paged reads do not recompute the full body length --------------------
+{
+  const s = new ChatStore(":memory:");
+  const r = mkRoom(s, "stored-codepoint-length", null, null).id;
+  for (const id of ["a", "b"]) {
+    mkAgent(s, id);
+    s.joinRoom(r, id, {});
+  }
+  const body = ("a" + "\u{1F600}").repeat(4_096);
+  s.postMessage(r, "b", body, "text", null, null, null);
+  const stored = s.db
+    .prepare(
+      `SELECT id, body_len, body_cp, body_chunked,
+              (SELECT COUNT(*) FROM message_body_chunks c
+                WHERE c.message_id = messages.id) AS chunks
+       FROM messages WHERE room_id = ? AND seq = 1`,
+    )
+    .get(r);
+  const bodyCpColumn = s.db
+    .prepare("PRAGMA table_xinfo(messages)")
+    .all()
+    .find((column) => column.name === "body_cp");
+  check(
+    "body_cp is stored exactly and the large body has fixed-size chunks",
+    stored.body_len === body.length &&
+      stored.body_cp === 8_192 &&
+      stored.body_chunked === 1 &&
+      stored.chunks === 11 &&
+      bodyCpColumn?.hidden === 3,
+    { stored, bodyCpColumn },
+  );
+  const chunkPlan = s.db
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT chunk_no, body, body_cp FROM message_body_chunks
+       WHERE message_id = ? AND chunk_no BETWEEN ? AND ? ORDER BY chunk_no`,
+    )
+    .all(stored.id, 2, 4);
+  check(
+    "paged chunk reads seek the composite primary key",
+    chunkPlan.some((row) =>
+      String(row.detail).includes(
+        "USING INDEX sqlite_autoindex_message_body_chunks_1 (message_id=? AND chunk_no>? AND chunk_no<?)",
+      ),
+    ),
+    chunkPlan,
+  );
+  s.postMessage(r, "b", "x".repeat(768), "text", null, null, null);
+  s.postMessage(
+    r,
+    "b",
+    "x".repeat(768) + "\u{1F600}",
+    "text",
+    null,
+    null,
+    null,
+  );
+  const boundaries = s.db
+    .prepare(
+      `SELECT m.seq, m.body_chunked,
+              (SELECT COUNT(*) FROM message_body_chunks c
+                WHERE c.message_id = m.id) AS chunks
+       FROM messages m WHERE m.room_id = ? AND m.seq IN (2, 3)
+       ORDER BY m.seq`,
+    )
+    .all(r);
+  const exactBoundary = s.getMessage(r, 2, 767, 4);
+  const overBoundary = s.getMessage(r, 3, 767, 4);
+  check(
+    "chunking starts only above 768 codepoints and preserves the boundary",
+    boundaries[0]?.body_chunked === 0 &&
+      boundaries[0]?.chunks === 0 &&
+      boundaries[1]?.body_chunked === 1 &&
+      boundaries[1]?.chunks === 2 &&
+      exactBoundary?.content === "x" &&
+      exactBoundary?.truncated === false &&
+      overBoundary?.content === "x\u{1F600}" &&
+      overBoundary?.next_offset === 769 &&
+      overBoundary?.truncated === false,
+    { boundaries, exactBoundary, overBoundary },
+  );
+  let unflaggedLargeError = "";
+  try {
+    s.db
+      .prepare(
+        `INSERT INTO messages
+           (room_id, seq, agent_id, format, body, body_len)
+         VALUES (?, 99, 'b', 'text', ?, ?)`,
+      )
+      .run(r, "z".repeat(769), 769);
+  } catch (error) {
+    unflaggedLargeError = String(error.message);
+  }
+  check(
+    "a large direct writer cannot silently omit chunk metadata",
+    /CHECK constraint failed/.test(unflaggedLargeError),
+    unflaggedLargeError,
+  );
+  s.db
+    .prepare(
+      `INSERT INTO messages
+         (room_id, seq, agent_id, format, body, body_len, body_chunked)
+       VALUES (?, 99, 'b', 'text', ?, ?, 1)`,
+    )
+    .run(r, "z".repeat(769), 769);
+  let missingChunksError = "";
+  try {
+    s.getMessage(r, 99, 0, 100);
+  } catch (error) {
+    missingChunksError = String(error.message);
+  }
+  check(
+    "a flagged direct write with missing chunks fails loudly on paging",
+    /incomplete body chunks/.test(missingChunksError),
+    missingChunksError,
+  );
+  s.db.prepare("DELETE FROM messages WHERE room_id = ? AND seq = 99").run(r);
+
+  let lengthCalls = 0;
+  let lengthInputCodepoints = 0;
+  let pagedChunkRows = 0;
+  let pagedChunkCodepoints = 0;
+  s.db.function("length", { deterministic: true }, (value) => {
+    if (value === null) return null;
+    let codepoints = 0;
+    for (const _ of String(value)) codepoints++;
+    lengthCalls++;
+    lengthInputCodepoints += codepoints;
+    return codepoints;
+  });
+  s.db.function("observe_paged_chunk", (value) => {
+    pagedChunkRows++;
+    let codepoints = 0;
+    for (const _ of value) codepoints++;
+    pagedChunkCodepoints += codepoints;
+    return value;
+  });
+  const prepare = s.db.prepare;
+  s.db.prepare = function (sql) {
+    const text = String(sql);
+    if (
+      text.includes("SELECT chunk_no, body, body_cp") &&
+      text.includes("FROM message_body_chunks")
+    ) {
+      return prepare.call(
+        this,
+        text.replace(
+          "SELECT chunk_no, body, body_cp",
+          "SELECT chunk_no, observe_paged_chunk(body) AS body, body_cp",
+        ),
+      );
+    }
+    return prepare.call(this, sql);
+  };
+  let offset = 0;
+  let reconstructed = "";
+  let pages = 0;
+  let advancing = true;
+  try {
+    while (true) {
+      const page = s.getMessage(r, 1, offset, 127);
+      if (!page) {
+        advancing = false;
+        break;
+      }
+      pages++;
+      reconstructed += page.content;
+      if (!page.truncated) break;
+      advancing &&= page.next_offset !== undefined && page.next_offset > offset;
+      offset = page.next_offset ?? offset;
+      if (pages > 1_000) {
+        advancing = false;
+        break;
+      }
+    }
+  } finally {
+    s.db.prepare = prepare;
+  }
+  check(
+    "a paged walk is exact and reads only its overlapping chunks",
+    advancing &&
+      pages > 1 &&
+      reconstructed === body &&
+      lengthCalls === 0 &&
+      lengthInputCodepoints === 0 &&
+      pagedChunkRows > 0 &&
+      pagedChunkRows <= pages * 2 &&
+      pagedChunkCodepoints <= pages * 2 * 768,
+    {
+      advancing,
+      pages,
+      reconstructedLength: reconstructed.length,
+      lengthCalls,
+      lengthInputCodepoints,
+      pagedChunkRows,
+      pagedChunkCodepoints,
+    },
+  );
+  s.db.prepare("DELETE FROM messages WHERE id = ?").run(stored.id);
+  const retainedChunks = s.db
+    .prepare(
+      "SELECT COUNT(*) AS n FROM message_body_chunks WHERE message_id = ?",
+    )
+    .get(stored.id).n;
+  check(
+    "deleting a large message cascades its body chunks",
+    retainedChunks === 0,
+    retainedChunks,
   );
   s.close();
 }
