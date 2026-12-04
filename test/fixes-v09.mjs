@@ -67,10 +67,18 @@ const check = (n, c, x) => {
   );
   // Paging still reaches the whole result set if a continuation is emitted.
   const seen = new Set();
-  let off = 0, guard = 0;
+  let off = 0, guard = 0, searchSnapshot;
   for (;;) {
     if (++guard > 100) break;
-    const p = s.searchMessages(r, "needle", 20, off);
+    const p = s.searchMessages(
+      r,
+      "needle",
+      20,
+      off,
+      undefined,
+      searchSnapshot,
+    );
+    searchSnapshot = p.search_snapshot;
     for (const m of p.matches) seen.add(m.seq);
     if (p.next_offset === undefined) break;
     off = p.next_offset;

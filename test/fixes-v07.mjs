@@ -581,16 +581,25 @@ function mcpClient(env) {
   }
   const seen = new Set();
   let offset = 0;
+  let searchSnapshot;
   let pages = 0;
   for (;;) {
-    const res = s.searchMessages(r, "needle", 2, offset);
+    const res = s.searchMessages(
+      r,
+      "needle",
+      2,
+      offset,
+      undefined,
+      searchSnapshot,
+    );
+    searchSnapshot = res.search_snapshot;
     for (const m of res.matches) seen.add(m.seq);
     pages++;
     if (res.next_offset === undefined || pages > 5) break;
     offset = res.next_offset;
   }
   check("offset paging reaches every match behind the limit", seen.size === 5, [...seen]);
-  const last = s.searchMessages(r, "needle", 2, 4);
+  const last = s.searchMessages(r, "needle", 2, 4, undefined, searchSnapshot);
   check(
     "final search page omits next_offset",
     last.matches.length === 1 && last.next_offset === undefined,

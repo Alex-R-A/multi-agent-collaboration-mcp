@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync,
   mkdirSync, openSync, readSync, realpathSync,
@@ -169,8 +170,13 @@ const HISTORY_ENVELOPE =
     byte_limited: true,
   }).length - 2;
 const SEARCH_ENVELOPE =
-  JSON.stringify({ matches: [], byte_limited: true, next_offset: WIDE }).length -
-  2;
+  JSON.stringify({
+    matches: [],
+    byte_limited: true,
+    next_offset: WIDE,
+    search_snapshot: "f".repeat(64),
+  }).length - 2;
+const SEARCH_SNAPSHOT_RE = /^[0-9a-f]{64}$/;
 // by_room's placeholder 0 (1 char) is subtracted; its real serialized length
 // (brackets included) is measured and charged at call time.
 const MENTIONS_ENVELOPE =
@@ -4986,15 +4992,18 @@ export class ChatStore {
    * Byte-bounded like the other bulk reads; trimming drops the WORST matches
    * (rank order), and byte_limited reports that it happened. `offset` skips
    * that many best matches, making pages BEHIND a byte cut or the limit
-   * reachable; next_offset points at the first match not returned.
+   * reachable; next_offset points at the first match not returned. A nonzero
+   * offset requires the prior page's search_snapshot, so a changed corpus
+   * fails with a restart instruction instead of shifting the ranked window.
    *
    * ORDER BY rank, g.id: the g.id tie-break makes the order TOTAL and stable
    * (bare `rank` left equal-scoring rows in an arbitrary, run-varying order, so
-   * offset paging could repeat or skip them within a snapshot). Paging is still
-   * only coherent against a fixed corpus: a better-ranked message inserted
-   * BETWEEN pages shifts everything down by one, which no offset scheme over a
-   * relevance sort can avoid; callers wanting exactly-once delivery should page
-   * in one burst.
+   * offset paging could repeat or skip them within a snapshot). FTS rank uses
+   * global corpus statistics, so search_snapshot covers every room rather than
+   * only this one. The fingerprint uses COUNT plus the highest AUTOINCREMENT id:
+   * every supported insert raises the maximum, while every net deletion changes
+   * the count or maximum. Hashing also binds it to this database, room, and
+   * query without disclosing global message counts.
    */
   searchMessages(
     roomId: number,
@@ -5002,15 +5011,58 @@ export class ChatStore {
     limit: number,
     offset = 0,
     maxBytes: number = DEFAULT_MAX_BYTES,
-  ): { matches: MessageRow[]; byte_limited?: boolean; next_offset?: number } {
+    searchSnapshot?: string,
+  ): {
+    matches: MessageRow[];
+    search_snapshot: string;
+    byte_limited?: boolean;
+    next_offset?: number;
+  } {
     maxBytes = requireIntegerInRange(
       maxBytes,
       "search_messages max_bytes",
       MIN_NONADVANCING_RESULT_CHARS,
       DEFAULT_MAX_BYTES,
     );
+    if (
+      searchSnapshot !== undefined &&
+      !SEARCH_SNAPSHOT_RE.test(searchSnapshot)
+    ) {
+      throw new Error(
+        "search_messages search_snapshot must be 64 lowercase hexadecimal characters",
+      );
+    }
     const off = Math.max(0, Math.floor(offset));
+    if (off > 0 && searchSnapshot === undefined) {
+      throw new Error(
+        "search_messages search_snapshot is required when offset is greater than zero; restart at offset 0",
+      );
+    }
     const tx = this.db.transaction(() => {
+      // Keep the aggregate subqueries separate. SQLite can count table rows and
+      // seek the rightmost INTEGER PRIMARY KEY without scanning message bodies;
+      // combining COUNT and MAX in one aggregate forces a full table scan.
+      const { corpus } = this.db
+        .prepare(
+          `SELECT database_id || ':' ||
+                  CAST((SELECT COUNT(*) FROM messages) AS TEXT) || ':' ||
+                  CAST(COALESCE((
+                    SELECT id FROM messages ORDER BY id DESC LIMIT 1
+                  ), 0) AS TEXT) AS corpus
+             FROM database_identity WHERE singleton = 1`,
+        )
+        .get() as { corpus: string };
+      const currentSnapshot = createHash("sha256")
+        .update(JSON.stringify([roomId, query, corpus]))
+        .digest("hex");
+      if (
+        searchSnapshot !== undefined &&
+        searchSnapshot !== currentSnapshot
+      ) {
+        throw new Error(
+          "search results changed while paging; restart at offset 0 without search_snapshot",
+        );
+      }
       // Rank only numeric ids first. Projecting body previews in this ordered
       // query makes SQLite prepare every row in the LIMIT window before the JS
       // byte budget can stop iteration. The transaction keeps this id window
@@ -5072,6 +5124,7 @@ export class ChatStore {
         byteLimited || (hasExtra && matches.length === limit);
       return {
         matches,
+        search_snapshot: currentSnapshot,
         ...(byteLimited ? { byte_limited: true as const } : {}),
         ...(more && matches.length > 0
           ? { next_offset: off + matches.length }

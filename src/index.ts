@@ -3282,8 +3282,9 @@ server.registerTool(
       "first. `query` is FTS5 syntax: bare terms are ANDed; supports OR, NOT, " +
       'quoted "phrases", and prefix* . Use this instead of paging read_history ' +
       "to find where a topic was discussed. `next_offset` present = more " +
-      "matches exist (a byte cut or the limit); pass it back as `offset` to " +
-      "page the rest.",
+      "matches exist (a byte cut or the limit); pass it back as `offset` with " +
+      "the same response's `search_snapshot`. If messages changed, the " +
+      "continuation fails; restart at offset 0 without a snapshot.",
     inputSchema: z.object({
       query: z.string().min(1).max(1000).describe("FTS5 search query"),
       limit: z
@@ -3299,9 +3300,14 @@ server.registerTool(
         .nonnegative()
         .optional()
         .describe("Skip this many best matches (prior page's next_offset)"),
+      search_snapshot: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .optional()
+        .describe("Prior page's opaque snapshot; required with a nonzero offset"),
     }).strict(),
   },
-  async ({ query, limit, offset }) => {
+  async ({ query, limit, offset, search_snapshot }) => {
     try {
       touchSession();
       const { agentId, roomId } = requireActive();
@@ -3314,6 +3320,7 @@ server.registerTool(
           limit ?? 20,
           offset ?? 0,
           DEFAULT_MAX_BYTES - disclosureReserve(lost),
+          search_snapshot,
         ),
       });
     } catch (e) {

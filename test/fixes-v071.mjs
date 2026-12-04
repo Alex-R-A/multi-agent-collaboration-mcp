@@ -228,8 +228,17 @@ const throws = (fn, re) => {
   }
   const seen = new Set();
   let offset = 0;
+  let searchSnapshot;
   for (let i = 0; i < 6; i++) {
-    const res = s.searchMessages(r, "needle", 2, offset);
+    const res = s.searchMessages(
+      r,
+      "needle",
+      2,
+      offset,
+      undefined,
+      searchSnapshot,
+    );
+    searchSnapshot = res.search_snapshot;
     for (const m of res.matches) seen.add(m.seq);
     if (res.next_offset === undefined) break;
     offset = res.next_offset;
@@ -241,6 +250,67 @@ const throws = (fn, re) => {
     "a page of exactly `limit` matches emits no false next_offset",
     exact.matches.length === 4 && exact.next_offset === undefined,
     exact.next_offset,
+  );
+
+  const first = s.searchMessages(r, "needle", 2, 0);
+  const inserted = s.postMessage(
+    r,
+    "b",
+    "needle ".repeat(8),
+    "text",
+    null,
+    null,
+    null,
+  );
+  check(
+    "search continuation requires the prior page snapshot",
+    throws(
+      () => s.searchMessages(r, "needle", 2, first.next_offset),
+      /search_snapshot is required.*restart at offset 0/,
+    ),
+    null,
+  );
+  check(
+    "a concurrent higher-ranked post invalidates the old search snapshot",
+    throws(
+      () =>
+        s.searchMessages(
+          r,
+          "needle",
+          2,
+          first.next_offset,
+          undefined,
+          first.search_snapshot,
+        ),
+      /search results changed.*restart at offset 0/,
+    ),
+    null,
+  );
+  const restarted = s.searchMessages(r, "needle", 2, 0);
+  check(
+    "restarting search includes the newly best-ranked message",
+    restarted.matches[0]?.seq === inserted.seq &&
+      restarted.search_snapshot !== first.search_snapshot,
+    restarted,
+  );
+  s.db
+    .prepare("DELETE FROM messages WHERE room_id = ? AND seq = ?")
+    .run(r, 1);
+  check(
+    "a concurrent deletion also invalidates the old search snapshot",
+    throws(
+      () =>
+        s.searchMessages(
+          r,
+          "needle",
+          2,
+          restarted.next_offset,
+          undefined,
+          restarted.search_snapshot,
+        ),
+      /search results changed.*restart at offset 0/,
+    ),
+    null,
   );
   s.close();
 }

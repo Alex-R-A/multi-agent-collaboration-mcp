@@ -2141,7 +2141,7 @@ try {
       fixture.postMessage(
         searchRoom.data.room_id,
         author.id,
-        "needle820 " + "x".repeat(820),
+        "needle829 " + "x".repeat(829 + (i === 0 ? 60 : 0)),
         "text",
         null,
         searchRoot,
@@ -2163,7 +2163,7 @@ try {
       ...disclosure,
       ...fixture.searchMessages(
         searchRoom.data.room_id,
-        "needle820",
+        "needle829",
         100,
         0,
       ),
@@ -2183,7 +2183,7 @@ try {
       seq: threadRoot,
     });
     const search = await runtime.call("search_messages", {
-      query: "needle820",
+      query: "needle829",
       limit: 100,
     });
     const historyAtMinimum = await runtime.call("read_history", {
