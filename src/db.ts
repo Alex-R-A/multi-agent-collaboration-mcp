@@ -1392,6 +1392,11 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS idx_messages_directed_global
         ON messages(id)
         WHERE mentions IS NOT NULL OR reply_to_agent IS NOT NULL;
+      -- Crossing counts exclude the poster. Drive from room authors, then seek
+      -- each author's unread suffix, so a growing self-authored tail is never
+      -- walked merely to discard it.
+      CREATE INDEX IF NOT EXISTS idx_messages_room_author_seq
+        ON messages(room_id, agent_id, seq);
 
       -- The memberships PK starts with room_id, while all-rooms poller probes
       -- start with one agent. Without this reverse index every quiet interval
@@ -2474,6 +2479,42 @@ export class ChatStore {
   }
 
   /**
+   * Exact peer-message aggregate after one persona's room cursor. Every
+   * supported writer creates a membership before posting, and soft leave keeps
+   * it, so memberships provide a bounded author set without scanning message
+   * history. The author-first message index then seeks directly past afterSeq
+   * for each peer instead of revisiting the caller's own suffix.
+   */
+  private crossingAfter(
+    roomId: number,
+    afterSeq: number,
+    agentId: string,
+  ): {
+    c: number;
+    mn: number | null;
+    mx: number | null;
+    d: number | null;
+  } {
+    return this.db
+      .prepare(
+        `SELECT COUNT(*) AS c, MIN(g.seq) AS mn, MAX(g.seq) AS mx,
+                SUM(CASE WHEN ${directedAt("g")} THEN 1 ELSE 0 END) AS d
+         FROM memberships authors INDEXED BY sqlite_autoindex_memberships_1
+         CROSS JOIN messages g INDEXED BY idx_messages_room_author_seq
+         WHERE authors.room_id = ? AND authors.agent_id != ?
+           AND g.room_id = authors.room_id
+           AND g.agent_id = authors.agent_id
+           AND g.seq > ?`,
+      )
+      .get(agentId, agentId, roomId, agentId, afterSeq) as {
+      c: number;
+      mn: number | null;
+      mx: number | null;
+      d: number | null;
+    };
+  }
+
+  /**
    * Agents in a room, bounded like listRooms: at most `limit` rows (with the
    * filtered total riding along) and descriptions cut to listing previews.
    */
@@ -2890,19 +2931,7 @@ export class ChatStore {
             pruned_through_seq: oldest - 1,
           };
         }
-        const stale = this.db
-          .prepare(
-            `SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx,
-                    SUM(CASE WHEN ${directedAt("messages")} THEN 1 ELSE 0 END) AS d
-             FROM messages
-             WHERE room_id = ? AND seq > ? AND agent_id != ?`,
-          )
-          .get(agentId, agentId, roomId, ifToken, agentId) as {
-          c: number;
-          mn: number | null;
-          mx: number | null;
-          d: number | null;
-        };
+        const stale = this.crossingAfter(roomId, ifToken, agentId);
         if (stale.c > 0) {
           const { rows, remaining } = this.crossedRows(
             roomId,
@@ -2964,16 +2993,7 @@ export class ChatStore {
         d: number | null;
       } = { c: 0, mn: null, mx: null, d: null };
       if (ifToken === null) {
-        // The directedAt pair binds FIRST (it sits in the SELECT list, ahead of
-        // the WHERE placeholders).
-        crossing = this.db
-          .prepare(
-            `SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx,
-                    SUM(CASE WHEN ${directedAt("messages")} THEN 1 ELSE 0 END) AS d
-             FROM messages
-             WHERE room_id = ? AND seq > ? AND agent_id != ?`,
-          )
-          .get(agentId, agentId, roomId, from, agentId) as typeof crossing;
+        crossing = this.crossingAfter(roomId, from, agentId);
       }
       const { next } = this.db
         .prepare(

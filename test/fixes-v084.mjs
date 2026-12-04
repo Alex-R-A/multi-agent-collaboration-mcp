@@ -7,6 +7,7 @@
 //     schema caps
 //  - thread focal/parent/replies share one deferred snapshot
 //  - successful CAS posts reuse their zero-crossing proof
+//  - crossing counts skip a growing self-authored tail
 //  - my_mentions pages use a global directed index without repeated summaries
 //  - room activity follows the highest message seq, not timestamp ordering
 //  - catch_up computes its advisory cross-room summary outside IMMEDIATE
@@ -257,12 +258,8 @@ await (async () => {
   s.db.prepare = function (sql) {
     const normalized = String(sql).replace(/\s+/g, " ");
     if (
-      normalized.includes(
-        "SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx,",
-      ) &&
-      normalized.includes(
-        "FROM messages WHERE room_id = ? AND seq > ? AND agent_id != ?",
-      )
+      normalized.includes("SELECT COUNT(*) AS c, MIN(g.seq) AS mn") &&
+      normalized.includes("idx_messages_room_author_seq")
     ) {
       crossingAggregates++;
     }
@@ -291,6 +288,136 @@ await (async () => {
       posted.crossed_range === null &&
       crossingAggregates === 1,
     { posted, crossingAggregates },
+  );
+  s.close();
+}
+
+// --- DB review: crossing counts never rescan the poster's own tail ------------
+{
+  const s = new ChatStore(":memory:");
+  const room = mkRoom(s, "crossing-own-tail", null, null).id;
+  for (const id of ["me", "peer"]) {
+    mkAgent(s, id);
+    s.joinRoom(room, id, {});
+  }
+  const firstPeer = s.postMessage(
+    room,
+    "peer",
+    "directed",
+    "text",
+    ["me"],
+    null,
+    null,
+  );
+  s.leaveRoom(room, "peer");
+  const prepare = s.db.prepare;
+  let crossingSql = "";
+  let observedRows = 0;
+  s.db.function("observe_crossing_row", (_seq) => {
+    observedRows++;
+    return 1;
+  });
+  s.db.prepare = function (sql) {
+    const text = String(sql);
+    if (
+      text.includes("SELECT COUNT(*) AS c, MIN(g.seq) AS mn") &&
+      text.includes("idx_messages_room_author_seq")
+    ) {
+      crossingSql = text;
+      return prepare.call(
+        this,
+        text.replace(
+          "AND g.seq > ?",
+          "AND g.seq > ? AND observe_crossing_row(g.seq)",
+        ),
+      );
+    }
+    return prepare.call(this, sql);
+  };
+  const postObserved = (author, body, mentions = null) => {
+    const before = observedRows;
+    const result = s.postMessage(
+      room,
+      author,
+      body,
+      "text",
+      mentions,
+      null,
+      null,
+    );
+    return { result, visits: observedRows - before };
+  };
+  const ownTailVisits = [];
+  let ownTailExact = true;
+  try {
+    for (let i = 0; i < 65; i++) {
+      const sample = postObserved("me", `own ${i}`);
+      ownTailVisits.push(sample.visits);
+      ownTailExact &&=
+        sample.result.crossed === 1 &&
+        sample.result.crossed_directed === 1 &&
+        sample.result.crossed_range?.from_seq === firstPeer.seq &&
+        sample.result.crossed_range?.to_seq === firstPeer.seq;
+    }
+
+    s.joinRoom(room, "peer", {});
+    const secondPeer = postObserved("peer", "broadcast").result;
+    const afterPeer = postObserved("me", "after peer");
+
+    s.catchUp(room, "me", 500, undefined, 100_000);
+    s.markRead(room, "me", 0);
+    const afterRewind = postObserved("me", "after rewind");
+
+    const pruned = s.pruneMessages(room, "me", 1, true);
+    s.markRead(room, "me", 0);
+    const afterPrune = postObserved("me", "after prune");
+
+    check(
+      "crossing changes exactly when peer traffic, rewind, and pruning change it",
+      ownTailVisits.every((visits) => visits === 1) &&
+        ownTailExact &&
+        afterPeer.visits === 2 &&
+        afterPeer.result.crossed === 2 &&
+        afterPeer.result.crossed_directed === 1 &&
+        afterPeer.result.crossed_range?.to_seq === secondPeer.seq &&
+        afterRewind.visits === 2 &&
+        afterRewind.result.crossed === 2 &&
+        afterRewind.result.crossed_directed === 1 &&
+        pruned.deleted > 0 &&
+        afterPrune.visits === 0 &&
+        afterPrune.result.crossed === 0 &&
+        afterPrune.result.crossed_range === null,
+      {
+        sampledOwnTailVisits: [
+          ownTailVisits[0],
+          ownTailVisits[8],
+          ownTailVisits[16],
+          ownTailVisits[32],
+          ownTailVisits[64],
+        ],
+        afterPeer,
+        afterRewind,
+        afterPrune,
+        pruned,
+      },
+    );
+  } finally {
+    s.db.prepare = prepare;
+  }
+
+  const crossingPlan = crossingSql
+    ? prepare
+        .call(s.db, `EXPLAIN QUERY PLAN ${crossingSql}`)
+        .all("me", "me", room, "me", 0)
+    : [];
+  check(
+    "crossing seeks each peer's unread suffix through the author index",
+    crossingPlan.some((row) =>
+      String(row.detail).includes(
+        "SEARCH g USING INDEX idx_messages_room_author_seq (room_id=? AND agent_id=? AND seq>?)",
+      ),
+    ),
+    crossingPlan,
   );
   s.close();
 }
