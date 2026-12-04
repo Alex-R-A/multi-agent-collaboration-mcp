@@ -1,0 +1,444 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { expect, test } from "vitest";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PREPARE = join(ROOT, "scripts", "prepare.mjs");
+const STAMP = join(ROOT, "scripts", "stamp-build.mjs");
+const TSCONFIG = join(ROOT, "tsconfig.json");
+
+function writeJson(path, value) {
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function copyBuildScripts(root) {
+  const scripts = join(root, "scripts");
+  mkdirSync(scripts, { recursive: true });
+  copyFileSync(PREPARE, join(scripts, "prepare.mjs"));
+  copyFileSync(STAMP, join(scripts, "stamp-build.mjs"));
+}
+
+function makeStampFixture(root, dependencies = {}) {
+  copyBuildScripts(root);
+  mkdirSync(join(root, "dist"), { recursive: true });
+  writeJson(join(root, "package.json"), {
+    name: "build-fixture",
+    version: "1.0.0",
+    type: "module",
+    dependencies,
+  });
+  writeFileSync(join(root, "dist", "index.js"), "export const current = true;\n");
+}
+
+function runNode(script, options = {}) {
+  return spawnSync(
+    process.execPath,
+    [...(options.nodeArgs ?? []), script],
+    {
+      cwd: options.cwd ?? dirname(script),
+      env: { ...process.env, ...options.env },
+      encoding: "utf8",
+      timeout: options.timeout ?? 30_000,
+    },
+  );
+}
+
+function readBuildInfo(root) {
+  return JSON.parse(readFileSync(join(root, "dist", "build-info.json"), "utf8"));
+}
+
+test("prepare resolves a compiler hoisted to a workspace ancestor", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "aichat-hoisted-compiler-"));
+  try {
+    const app = join(workspace, "packages", "app");
+    const compiler = join(workspace, "node_modules", "typescript");
+    mkdirSync(join(app, "src"), { recursive: true });
+    mkdirSync(join(app, "dist"), { recursive: true });
+    mkdirSync(join(compiler, "bin"), { recursive: true });
+    copyBuildScripts(app);
+    writeJson(join(app, "package.json"), {
+      name: "hoisted-compiler-fixture",
+      version: "1.0.0",
+      type: "module",
+      dependencies: {},
+    });
+    writeFileSync(join(app, "src", "index.ts"), "export const source = true;\n");
+    writeFileSync(join(app, "dist", "index.js"), "export const source = true;\n");
+    writeJson(join(compiler, "package.json"), {
+      name: "typescript",
+      version: "0.0.0-fixture",
+    });
+    writeFileSync(
+      join(compiler, "bin", "tsc"),
+      `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const outDir = args[args.indexOf("--outDir") + 1];
+fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(path.join(outDir, "index.js"), "export const source = true;\\n");
+fs.writeFileSync("compiler-ran.txt", "yes");
+`,
+    );
+
+    writeJson(join(app, ".aichat-build.lock"), {
+      pid: process.pid,
+      token: "held-by-test-parent",
+    });
+    const blocked = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
+    expect(blocked.status).not.toBe(0);
+    expect(blocked.stderr).toContain("another build lock belongs to live pid");
+    expect(existsSync(join(app, "compiler-ran.txt"))).toBe(false);
+    rmSync(join(app, ".aichat-build.lock"));
+
+    writeJson(join(app, ".aichat-build.lock"), {
+      pid: 0,
+      token: "invalid-holder",
+    });
+    const stale = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
+    expect(stale.status).not.toBe(0);
+    expect(stale.stderr).toContain("stale or invalid build lock");
+    expect(existsSync(join(app, "compiler-ran.txt"))).toBe(false);
+    rmSync(join(app, ".aichat-build.lock"));
+
+    const result = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(app, "compiler-ran.txt"), "utf8")).toBe("yes");
+    expect(readBuildInfo(app).artifact_hash).toMatch(/^[0-9a-f]{64}$/);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("prepare cleans staging when compiler resolution fails", () => {
+  const root = mkdtempSync(join(tmpdir(), "aichat-missing-compiler-"));
+  try {
+    copyBuildScripts(root);
+    mkdirSync(join(root, "src"));
+    mkdirSync(join(root, "dist"));
+    mkdirSync(join(root, "node_modules", "typescript"), { recursive: true });
+    writeJson(join(root, "package.json"), {
+      name: "missing-compiler-fixture",
+      version: "1.0.0",
+      type: "module",
+      dependencies: {},
+    });
+    writeJson(join(root, "node_modules", "typescript", "package.json"), {
+      name: "typescript",
+      version: "0.0.0-blocked",
+      type: "module",
+      exports: { ".": "./index.js" },
+    });
+    writeFileSync(join(root, "node_modules", "typescript", "index.js"), "");
+
+    const result = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("not defined by \"exports\"");
+    expect(existsSync(join(root, ".aichat-build.lock"))).toBe(false);
+    expect(
+      readdirSync(join(root, "dist")).some((name) =>
+        name.startsWith(".aichat-build-"),
+      ),
+    ).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed TypeScript build preserves the last executable and stamp", () => {
+  const root = mkdtempSync(join(ROOT, ".aichat-build-test-"));
+  try {
+    copyBuildScripts(root);
+    copyFileSync(TSCONFIG, join(root, "tsconfig.json"));
+    mkdirSync(join(root, "src"));
+    writeJson(join(root, "package.json"), {
+      name: "failed-build-fixture",
+      version: "1.0.0",
+      type: "module",
+      dependencies: {},
+    });
+    writeFileSync(
+      join(root, "src", "index.ts"),
+      'const value: string = "working";\nconsole.log(value.toUpperCase());\n',
+    );
+    const good = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(good.status, good.stderr).toBe(0);
+    const firstHash = readBuildInfo(root).artifact_hash;
+    const repeated = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(repeated.status, repeated.stderr).toBe(0);
+    expect(readBuildInfo(root).artifact_hash).toBe(firstHash);
+    const executable = readFileSync(join(root, "dist", "index.js"));
+    const stamp = readFileSync(join(root, "dist", "build-info.json"));
+
+    writeFileSync(
+      join(root, "src", "index.ts"),
+      "const value: string = 1;\nconsole.log(value.toUpperCase());\n",
+    );
+    const failed = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(failed.status).not.toBe(0);
+    expect(readFileSync(join(root, "dist", "index.js"))).toEqual(executable);
+    expect(readFileSync(join(root, "dist", "build-info.json"))).toEqual(stamp);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed staged stamp preserves the prior executable and stamp", () => {
+  if (process.platform === "win32" || process.getuid?.() === 0) return;
+  const workspace = mkdtempSync(join(tmpdir(), "aichat-failed-stamp-"));
+  try {
+    const app = join(workspace, "packages", "app");
+    const compiler = join(workspace, "node_modules", "typescript");
+    mkdirSync(join(app, "src"), { recursive: true });
+    mkdirSync(join(app, "dist"), { recursive: true });
+    mkdirSync(join(compiler, "bin"), { recursive: true });
+    copyBuildScripts(app);
+    writeJson(join(app, "package.json"), {
+      name: "failed-stamp-fixture",
+      version: "1.0.0",
+      type: "module",
+      dependencies: {},
+    });
+    writeFileSync(join(app, "src", "index.ts"), "export const value = 2;\n");
+    writeFileSync(join(app, "dist", "index.js"), "export const value = 1;\n");
+    writeFileSync(join(app, "dist", "build-info.json"), "complete-old-stamp\n");
+    writeJson(join(compiler, "package.json"), {
+      name: "typescript",
+      version: "0.0.0-fixture",
+    });
+    writeFileSync(
+      join(compiler, "bin", "tsc"),
+      `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const outDir = args[args.indexOf("--outDir") + 1];
+fs.writeFileSync(path.join(outDir, "index.js"), "export const value = 2;\\n");
+fs.chmodSync(path.join(outDir, "index.js"), 0);
+`,
+    );
+    const executable = readFileSync(join(app, "dist", "index.js"));
+    const stamp = readFileSync(join(app, "dist", "build-info.json"));
+
+    const failed = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
+    expect(failed.status).not.toBe(0);
+    expect(readFileSync(join(app, "dist", "index.js"))).toEqual(executable);
+    expect(readFileSync(join(app, "dist", "build-info.json"))).toEqual(stamp);
+    expect(
+      readdirSync(join(app, "dist")).some((name) =>
+        name.startsWith(".aichat-build-"),
+      ),
+    ).toBe(false);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a successful build removes output for a deleted TypeScript module", () => {
+  const root = mkdtempSync(join(ROOT, ".aichat-build-test-"));
+  try {
+    copyBuildScripts(root);
+    copyFileSync(TSCONFIG, join(root, "tsconfig.json"));
+    mkdirSync(join(root, "src"));
+    writeJson(join(root, "package.json"), {
+      name: "stale-output-fixture",
+      version: "1.0.0",
+      type: "module",
+      dependencies: {},
+    });
+    writeFileSync(
+      join(root, "src", "index.ts"),
+      'import { value } from "./old.js";\nconsole.log(value);\n',
+    );
+    writeFileSync(join(root, "src", "old.ts"), 'export const value = "old";\n');
+    const first = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(first.status, first.stderr).toBe(0);
+    expect(existsSync(join(root, "dist", "old.js"))).toBe(true);
+
+    renameSync(join(root, "src", "old.ts"), join(root, "src", "new.ts"));
+    writeFileSync(join(root, "src", "new.ts"), 'export const value = "new";\n');
+    writeFileSync(
+      join(root, "src", "index.ts"),
+      'import { value } from "./new.js";\nconsole.log(value);\n',
+    );
+    const second = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(second.status, second.stderr).toBe(0);
+    expect(existsSync(join(root, "dist", "new.js"))).toBe(true);
+    expect(existsSync(join(root, "dist", "old.js"))).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the artifact hash includes a hoisted runtime dependency version", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "aichat-hoisted-runtime-"));
+  try {
+    const app = join(workspace, "packages", "app");
+    const dependency = join(workspace, "node_modules", "fixture-runtime");
+    mkdirSync(dependency, { recursive: true });
+    makeStampFixture(app, { "fixture-runtime": "^1.0.0" });
+    writeFileSync(join(dependency, "index.js"), "export const value = true;\n");
+    const manifest = (version) =>
+      writeJson(join(dependency, "package.json"), {
+        name: "fixture-runtime",
+        version,
+        type: "module",
+        exports: { ".": "./index.js" },
+      });
+
+    manifest("1.0.1");
+    const first = runNode(join(app, "scripts", "stamp-build.mjs"), { cwd: app });
+    expect(first.status, first.stderr).toBe(0);
+    const firstHash = readBuildInfo(app).artifact_hash;
+    manifest("1.0.2");
+    const second = runNode(join(app, "scripts", "stamp-build.mjs"), { cwd: app });
+    expect(second.status, second.stderr).toBe(0);
+    expect(readBuildInfo(app).artifact_hash).not.toBe(firstHash);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("build commit provenance rejects an ignored vendor and accepts a tracked package", () => {
+  const repository = mkdtempSync(join(tmpdir(), "aichat-stamp-provenance-"));
+  const git = (...args) =>
+    spawnSync("git", args, {
+      cwd: repository,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  try {
+    expect(git("init", "-q").status).toBe(0);
+    expect(git("config", "user.email", "build-test@example.invalid").status).toBe(0);
+    expect(git("config", "user.name", "Build Test").status).toBe(0);
+    writeFileSync(join(repository, ".gitignore"), "vendor/\n");
+    expect(git("add", ".gitignore").status).toBe(0);
+    expect(git("commit", "-qm", "fixture root").status).toBe(0);
+
+    const ignored = join(repository, "vendor", "app");
+    makeStampFixture(ignored);
+    mkdirSync(join(ignored, "src"));
+    writeFileSync(join(ignored, "src", "index.ts"), "export const current = true;\n");
+    const ignoredRun = runNode(join(ignored, "scripts", "stamp-build.mjs"), {
+      cwd: ignored,
+    });
+    expect(ignoredRun.status, ignoredRun.stderr).toBe(0);
+    expect(readBuildInfo(ignored).commit).toBe("unknown");
+
+    const tracked = join(repository, "packages", "app");
+    makeStampFixture(tracked);
+    mkdirSync(join(tracked, "src"));
+    writeFileSync(join(tracked, "src", "index.ts"), "export const current = true;\n");
+    expect(git("add", "packages/app").status).toBe(0);
+    expect(git("commit", "-qm", "tracked package").status).toBe(0);
+    const head = git("rev-parse", "--short", "HEAD").stdout.trim();
+    const trackedRun = runNode(join(tracked, "scripts", "stamp-build.mjs"), {
+      cwd: tracked,
+    });
+    expect(trackedRun.status, trackedRun.stderr).toBe(0);
+    expect(readBuildInfo(tracked).commit).toBe(head);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("stamp replacement does not follow symlink or hard-link aliases", () => {
+  const root = mkdtempSync(join(tmpdir(), "aichat-atomic-stamp-"));
+  try {
+    makeStampFixture(root);
+    const stamp = join(root, "dist", "build-info.json");
+    const marker = join(root, "marker.txt");
+    writeFileSync(marker, "precious-data");
+
+    if (process.platform !== "win32") {
+      symlinkSync(marker, stamp);
+      const symlinkRun = runNode(join(root, "scripts", "stamp-build.mjs"), {
+        cwd: root,
+      });
+      expect(symlinkRun.status, symlinkRun.stderr).toBe(0);
+      expect(readFileSync(marker, "utf8")).toBe("precious-data");
+      expect(lstatSync(stamp).isSymbolicLink()).toBe(false);
+      rmSync(stamp);
+    }
+
+    linkSync(marker, stamp);
+    const hardLinkRun = runNode(join(root, "scripts", "stamp-build.mjs"), {
+      cwd: root,
+    });
+    expect(hardLinkRun.status, hardLinkRun.stderr).toBe(0);
+    expect(readFileSync(marker, "utf8")).toBe("precious-data");
+    expect(readBuildInfo(root).artifact_hash).toMatch(/^[0-9a-f]{64}$/);
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const previous = "complete-old-stamp\n";
+      writeFileSync(stamp, previous);
+      chmodSync(join(root, "dist"), 0o555);
+      const failed = runNode(join(root, "scripts", "stamp-build.mjs"), {
+        cwd: root,
+      });
+      chmodSync(join(root, "dist"), 0o755);
+      expect(failed.status).not.toBe(0);
+      expect(readFileSync(stamp, "utf8")).toBe(previous);
+    }
+  } finally {
+    try {
+      chmodSync(join(root, "dist"), 0o755);
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("artifact hashing does not read a generated JavaScript file as one buffer", () => {
+  const root = mkdtempSync(join(tmpdir(), "aichat-stream-hash-"));
+  try {
+    makeStampFixture(root);
+    const artifact = Buffer.alloc(2 * 1024 * 1024, 0x61);
+    writeFileSync(join(root, "dist", "index.js"), artifact);
+    const preload = join(root, "reject-whole-js-read.mjs");
+    writeFileSync(
+      preload,
+      `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const original = fs.readFileSync;
+fs.readFileSync = function (path, ...args) {
+  if (String(path).endsWith(".js")) throw new Error("whole JS read rejected");
+  return original.call(this, path, ...args);
+};
+syncBuiltinESMExports();
+`,
+    );
+    const result = runNode(join(root, "scripts", "stamp-build.mjs"), {
+      cwd: root,
+      nodeArgs: ["--import", preload],
+    });
+    expect(result.status, result.stderr).toBe(0);
+
+    const expected = createHash("sha256");
+    expected.update(JSON.stringify({ version: "1.0.0", dependencies: [] }));
+    expected.update("\0");
+    expected.update("dist/index.js");
+    expected.update("\0");
+    expected.update(artifact);
+    expected.update("\0");
+    expect(readBuildInfo(root).artifact_hash).toBe(expected.digest("hex"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

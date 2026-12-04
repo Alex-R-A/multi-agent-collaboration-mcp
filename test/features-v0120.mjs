@@ -916,6 +916,10 @@ if [ "$1" = "rev-parse" ]; then
   printf 'abc123\n'
   exit 0
 fi
+if [ "$1" = "ls-files" ]; then
+  printf 'package.json\nsrc/index.ts\n'
+  exit 0
+fi
 if [ "$1" = "status" ]; then
   [ "$FAKE_GIT_FAILURE" = "status" ] && exit 32
   for arg in "$@"; do

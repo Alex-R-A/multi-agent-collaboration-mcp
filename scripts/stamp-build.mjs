@@ -5,16 +5,71 @@
 // source HEAD, which masks the "edited source, forgot to rebuild" skew this exists
 // to surface. dist/build-info.json is gitignored (dist/ is not tracked).
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, relative } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const defaultDist = join(root, "dist");
+const args = process.argv.slice(2);
+let dist = defaultDist;
+if (args.length > 0) {
+  if (args.length !== 2 || args[0] !== "--dist") {
+    throw new Error("usage: stamp-build.mjs [--dist <staging-directory>]");
+  }
+  const candidate = resolve(args[1]);
+  const rel = relative(defaultDist, candidate);
+  if (
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    isAbsolute(rel) ||
+    dirname(rel) !== "." ||
+    !basename(rel).startsWith(".aichat-build-")
+  ) {
+    throw new Error("--dist must name a prepare-created staging directory");
+  }
+  dist = candidate;
+}
 
 let commit = "unknown";
 try {
+  // A containing repository is valid provenance only when it actually tracks
+  // this package's manifest and source. An ignored vendored copy otherwise
+  // inherits an unrelated clean HEAD that contains none of its implementation.
+  const tracked = execFileSync(
+    "git",
+    ["ls-files", "--", "package.json", "src"],
+    { cwd: root, encoding: "utf8", timeout: 10_000 },
+  )
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (
+    !tracked.includes("package.json") ||
+    !tracked.some((path) => path.startsWith("src/"))
+  ) {
+    throw new Error("the enclosing Git repository does not track this package");
+  }
   const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
     cwd: root,
     encoding: "utf8",
@@ -43,7 +98,6 @@ try {
 // diagnostics and ordering ONLY -- it is never compared to decide staleness,
 // and there is no fallback for a stamp without a hash: every stamp this script
 // writes carries one.
-const dist = join(root, "dist");
 const files = [];
 const walk = (dir) => {
   for (const name of readdirSync(dir)) {
@@ -60,34 +114,73 @@ const walk = (dir) => {
 walk(dist);
 // Code-unit comparison is deterministic across LANG/LC_ALL. localeCompare
 // made identical artifacts hash differently under locales such as cs_CZ.
+const artifactPath = (path) =>
+  `dist/${relative(dist, path).split(sep).join("/")}`;
 files.sort((a, b) => {
-  const ar = relative(root, a);
-  const br = relative(root, b);
+  const ar = artifactPath(a);
+  const br = artifactPath(b);
   return ar < br ? -1 : ar > br ? 1 : 0;
 });
 const hash = createHash("sha256");
+
+const readInstalledPackage = (name) => {
+  const readMatchingManifest = (path) => {
+    try {
+      const manifest = JSON.parse(readFileSync(path, "utf8"));
+      return manifest.name === name && typeof manifest.version === "string"
+        ? manifest
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  try {
+    let dir = dirname(fileURLToPath(import.meta.resolve(name)));
+    for (;;) {
+      const manifest = readMatchingManifest(join(dir, "package.json"));
+      if (manifest) return manifest;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {}
+  // Some packages expose no root entry. Follow Node's ancestor node_modules
+  // search without requiring package.json to be an exported subpath.
+  for (let dir = root; ; dir = dirname(dir)) {
+    const manifest = readMatchingManifest(
+      join(dir, "node_modules", ...name.split("/"), "package.json"),
+    );
+    if (manifest) return manifest;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+  }
+  return null;
+};
 const runtimeDependencies = Object.keys(pkg.dependencies ?? {})
   .sort()
   .map((name) => {
-    try {
-      const installed = JSON.parse(
-        readFileSync(join(root, "node_modules", name, "package.json"), "utf8"),
-      );
-      return [name, installed.version];
-    } catch {
-      // A normal build has dependencies installed. Keep the declared range in
-      // the identity if a nonstandard packager compiles without node_modules.
-      return [name, pkg.dependencies[name]];
-    }
+    const installed = readInstalledPackage(name);
+    // A normal build has dependencies installed. Keep the declared range in
+    // the identity if a nonstandard packager compiles without node_modules.
+    return [name, installed?.version ?? pkg.dependencies[name]];
   });
 hash.update(
   JSON.stringify({ version: pkg.version, dependencies: runtimeDependencies }),
 );
 hash.update("\0");
+const readBuffer = Buffer.allocUnsafe(64 * 1024);
 for (const path of files) {
-  hash.update(relative(root, path));
+  hash.update(artifactPath(path));
   hash.update("\0");
-  hash.update(readFileSync(path));
+  const fd = openSync(path, "r");
+  try {
+    let bytesRead;
+    while ((bytesRead = readSync(fd, readBuffer, 0, readBuffer.length, null)) > 0) {
+      hash.update(readBuffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
   hash.update("\0");
 }
 
@@ -97,5 +190,25 @@ const info = {
   built_at: new Date().toISOString(),
   artifact_hash: hash.digest("hex"),
 };
-writeFileSync(join(root, "dist", "build-info.json"), JSON.stringify(info) + "\n");
+const stampPath = join(dist, "build-info.json");
+const temporaryStamp = join(
+  dist,
+  `.build-info.${process.pid}.${randomUUID()}.tmp`,
+);
+let stampFd;
+try {
+  stampFd = openSync(temporaryStamp, "wx", 0o644);
+  writeFileSync(stampFd, JSON.stringify(info) + "\n", "utf8");
+  fsyncSync(stampFd);
+  closeSync(stampFd);
+  stampFd = undefined;
+  // rename replaces the directory entry itself, so a pre-existing symlink or
+  // hard link is not followed and the old complete stamp survives write errors.
+  renameSync(temporaryStamp, stampPath);
+} finally {
+  if (stampFd !== undefined) closeSync(stampFd);
+  try {
+    unlinkSync(temporaryStamp);
+  } catch {}
+}
 console.log("stamped dist/build-info.json:", JSON.stringify(info));

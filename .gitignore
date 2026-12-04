@@ -9,4 +9,5 @@ dist/
 .DS_Store
 .serena/
 .aichat-v0120-*/
+.aichat-build.lock
 coverage/
