@@ -868,8 +868,9 @@ function markRead(d, roomId, agentId, seq) {
 }
 
 // Full room deletion, mirroring ChatStore.deleteRoom: messages first (so the
-// FTS delete-trigger fires), then memberships, wait leases, claims, and the
-// room row, in one IMMEDIATE transaction.
+// FTS delete-trigger fires), then memberships, wait leases, room-local claims,
+// and the room row, in one IMMEDIATE transaction. Explicit shared claims have
+// NULL room_id and survive until holder retirement, release, or TTL expiry.
 // Unauthenticated by design, exactly like the MCP delete_room tool.
 function deleteRoomFull(d, roomId) {
   const tx = d.transaction(() => {

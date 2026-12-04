@@ -308,7 +308,7 @@ POSTING
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an armed seat stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
 - priority:true marks an immutable high-signal checkpoint for priority-only catch-up. Use it sparingly; correct a priority post with a new priority post + supersedes_seq rather than mutating history.
-- claim/release_claim: atomic single-winner advisory locks with TTL expiry (a crashed holder cannot block forever). A successful claim returns claim_id; live same-holder renewal preserves it, while release/reacquisition creates a new one. Pass that id to release_claim so an uncertain old release cannot delete a later tenure. Claims are mutual exclusion between live writers; they do not verify content.
+- claim/release_claim: atomic single-winner advisory locks with TTL expiry (a crashed holder cannot block forever). Claims are room-local by default. To coordinate one resource across rooms in this database, every claim, release, and listing must pass the same explicit shared_scope; scopes are never inferred from paths. A successful claim returns claim_id; live same-holder renewal preserves it, while release/reacquisition creates a new one. Pass that id to release_claim so an uncertain old release cannot delete a later tenure. Claims are mutual exclusion between cooperating writers; they neither fence writes nor prove an expired holder stopped writing.
 
 IDENTITY
 - A PERSONA is the durable identity: its brand/model/version, rooms, read positions, room-local roles, and claims. It belongs to ONE MCP server process incarnation and ONE exact tuple, for its whole life. There is no takeover, no resume, and no credential.
@@ -3406,6 +3406,20 @@ server.registerTool(
   },
 );
 
+const sharedClaimScopeSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((scope) => scope.trim().length > 0, {
+    message: "shared_scope must not be blank",
+  })
+  .optional()
+  .describe(
+    "Explicit database-local namespace shared across rooms. Use the exact " +
+      "same value for claim, release_claim, and list_claims; omit for the " +
+      "ordinary room-local boundary. Never inferred from a path.",
+  );
+
 server.registerTool(
   "claim",
   {
@@ -3417,9 +3431,11 @@ server.registerTool(
       "Returns claim_id plus RFC3339-UTC expires_at. Claims expire after " +
       "ttl_seconds (default 900); re-claim your own key to renew without " +
       "changing claim_id. Retain that id for release_claim. Advisory only: " +
-      "nothing is physically locked, " +
-      "cooperating agents must check. Ownership is per agent_id. Pass room " +
-      "to operate in another joined room without changing the active room.",
+      "nothing is physically locked, and expiry does not prove a writer " +
+      "stopped. Ownership is per agent_id. Claims are room-local unless " +
+      "shared_scope explicitly selects one database-local namespace across " +
+      "rooms. Pass room to choose your joined context without changing the " +
+      "active room.",
     inputSchema: z.object({
       room: z
         .string()
@@ -3446,9 +3462,10 @@ server.registerTool(
         .max(2000)
         .optional()
         .describe("What you are doing with it (shown to other agents)"),
+      shared_scope: sharedClaimScopeSchema,
     }).strict(),
   },
-  async ({ room, key, ttl_seconds, note }) => {
+  async ({ room, key, ttl_seconds, note, shared_scope }) => {
     try {
       touchSession();
       const { agentId, roomId, roomName } = resolveTargetRoom(room);
@@ -3456,12 +3473,14 @@ server.registerTool(
       return ok({
         room_id: roomId,
         room_name: roomName,
+        ...(shared_scope !== undefined ? { shared_scope } : {}),
         ...store.claimResource(
           roomId,
           key,
           agentId,
           ttl_seconds ?? 900,
           note ?? null,
+          shared_scope ?? null,
         ),
       });
     } catch (e) {
@@ -3478,8 +3497,9 @@ server.registerTool(
       "Release a claim you hold so others can take it. Expired claims can be " +
       "released by anyone; an active claim requires its matching claim_id and " +
       "can be released only by its holder. A stale id never releases a later " +
-      "claim tenure. Pass room to operate in another joined room without " +
-      "changing the active room.",
+      "claim tenure. Pass the same shared_scope used to acquire a cross-room " +
+      "claim; omit it for a room-local claim. Pass room to choose a joined " +
+      "context without changing the active room.",
     inputSchema: z.object({
       room: z
         .string()
@@ -3500,9 +3520,10 @@ server.registerTool(
           "Tenure id returned by claim or list_claims. Required for an " +
             "active claim; omit only to clean an already-expired row.",
         ),
+      shared_scope: sharedClaimScopeSchema,
     }).strict(),
   },
-  async ({ room, key, claim_id }) => {
+  async ({ room, key, claim_id, shared_scope }) => {
     try {
       touchSession();
       const { agentId, roomId, roomName } = resolveJoinedRoom(room);
@@ -3510,7 +3531,14 @@ server.registerTool(
       return ok({
         room_id: roomId,
         room_name: roomName,
-        ...store.releaseClaim(roomId, key, agentId, claim_id),
+        ...(shared_scope !== undefined ? { shared_scope } : {}),
+        ...store.releaseClaim(
+          roomId,
+          key,
+          agentId,
+          claim_id,
+          shared_scope ?? null,
+        ),
       });
     } catch (e) {
       return failFrom(e);
@@ -3523,8 +3551,9 @@ server.registerTool(
   {
     title: "List claims",
     description:
-      "List active (unexpired) claims in the active or named joined room " +
-      "without changing the active room (up to `limit`, " +
+      "List active (unexpired) claims in the active or named joined room, or " +
+      "in one explicit database-local shared_scope, without changing the " +
+      "active room (up to `limit`, " +
       "`total` active count rides along): claim_id, key, holder, note (listing preview, " +
       "note_truncated flags a cut), and seconds until expiry. Check before " +
       "starting work that overlaps someone's claim. `next_key` present = more " +
@@ -3556,10 +3585,11 @@ server.registerTool(
             "Keyset paging cursor: the prior page's next_key. Returns claims " +
               "whose key sorts after it.",
           ),
+        shared_scope: sharedClaimScopeSchema,
       })
       .strict(),
   },
-  async ({ room, limit, after_key }) => {
+  async ({ room, limit, after_key, shared_scope }) => {
     try {
       touchSession();
       const { agentId, roomId, roomName } = resolveJoinedRoom(room);
@@ -3568,11 +3598,13 @@ server.registerTool(
         roomId,
         limit ?? 200,
         after_key ?? "",
+        shared_scope ?? null,
       );
       return ok({
         ...lossDisclosure(agentId),
         room_id: roomId,
         room_name: roomName,
+        ...(shared_scope !== undefined ? { shared_scope } : {}),
         claims,
         total,
         ...(next_key !== undefined ? { next_key, truncated: true } : {}),

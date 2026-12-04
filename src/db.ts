@@ -453,6 +453,14 @@ function assertMaxLen(value: string | null, field: string, max: number): void {
   }
 }
 
+function assertSharedClaimScope(scope: string | null): void {
+  assertStorable(scope, "shared claim scope");
+  assertMaxLen(scope, "shared claim scope", 200);
+  if (scope !== null && scope.trim() === "") {
+    throw new Error("shared claim scope must not be blank");
+  }
+}
+
 /**
  * NULL is the only way to say "no role". An empty or whitespace-only string is
  * a third state that renders as no role while still being a set value, so the
@@ -1639,17 +1647,32 @@ export class ChatStore {
 
       -- Advisory single-winner work claims with TTL. Purely advisory: nothing
       -- fences the claimed resource itself; expiry frees claims from crashed
-      -- holders.
+      -- holders. Ordinary claims belong to one room. An explicit shared scope
+      -- instead stores NULL room_id, so deleting either participant's room
+      -- cannot erase cross-room coordination owned by the holder's persona.
       CREATE TABLE IF NOT EXISTS claims (
-        claim_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-        room_id    INTEGER NOT NULL REFERENCES rooms(id),
-        key        TEXT NOT NULL,
-        agent_id   TEXT NOT NULL,
-        note       TEXT,
-        expires_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-        UNIQUE (room_id, key)
+        claim_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id     INTEGER REFERENCES rooms(id),
+        shared_scope TEXT,
+        key         TEXT NOT NULL,
+        agent_id    TEXT NOT NULL,
+        note        TEXT,
+        expires_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        CHECK (
+          (room_id IS NOT NULL AND shared_scope IS NULL)
+          OR
+          (room_id IS NULL
+           AND shared_scope IS NOT NULL
+           AND length(trim(shared_scope)) > 0
+           AND length(shared_scope) <= 200
+           AND instr(shared_scope, char(0)) = 0)
+        )
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_room_key
+        ON claims(room_id, key) WHERE shared_scope IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_shared_scope_key
+        ON claims(shared_scope, key) WHERE room_id IS NULL;
 
       -- In-turn wait leases: a row exists ONLY while a persona's blocking
       -- catch_up wait is open in that room, making "actively watching" a
@@ -5682,10 +5705,12 @@ export class ChatStore {
    * winner: the read-check and upsert run in one IMMEDIATE transaction, so two
    * simultaneous claimants cannot both be granted (unlike two "I claim X" chat
    * posts, which can cross). Re-claiming your own key renews the TTL; an
-   * expired claim is grantable to anyone. Ownership is per PERSONA, and a
-   * persona belongs to one connection for life, so a claim has exactly one
-   * holder until it expires, is released, or its holder is retired (retirement
-   * DELETES it rather than transferring it).
+   * expired claim is grantable to anyone. The default boundary is one room;
+   * callers may instead opt into one explicitly named database-local shared
+   * scope. Ownership is per PERSONA, and a persona belongs to one connection
+   * for life, so a claim has exactly one holder until it expires, is released,
+   * or its holder is retired (retirement DELETES it rather than transferring
+   * it).
    */
   claimResource(
     roomId: number,
@@ -5693,6 +5718,7 @@ export class ChatStore {
     agentId: string,
     ttlSeconds: number,
     note: string | null,
+    sharedScope: string | null = null,
   ):
     | {
         granted: true;
@@ -5714,6 +5740,7 @@ export class ChatStore {
     assertMaxLen(key, "claim key", 500);
     assertStorable(note, "claim note");
     assertMaxLen(note, "claim note", 2000);
+    assertSharedClaimScope(sharedScope);
     if (
       !Number.isSafeInteger(ttlSeconds) ||
       ttlSeconds < 1 ||
@@ -5727,14 +5754,19 @@ export class ChatStore {
       this.requireLive(agentId);
       // Taking a claim requires presence; releasing one remains cleanup.
       this.requirePresent(roomId, agentId);
+      const scopeWhere =
+        sharedScope === null
+          ? "room_id = ? AND shared_scope IS NULL"
+          : "room_id IS NULL AND shared_scope = ?";
+      const scopeValue: number | string = sharedScope ?? roomId;
       const row = this.db
         .prepare(
           `SELECT claim_id, agent_id, note,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
-           FROM claims WHERE room_id = ? AND key = ?`,
+           FROM claims WHERE ${scopeWhere} AND key = ?`,
         )
-        .get(roomId, key) as
+        .get(scopeValue, key) as
         | {
             claim_id: number;
             agent_id: string;
@@ -5757,30 +5789,54 @@ export class ChatStore {
       // Claim writes already hold the writer lock. The read-only listing
       // filters expired rows without taking that lock or deleting anything.
       this.db
-        .prepare("DELETE FROM claims WHERE room_id = ? AND expires_at <= strftime('%Y-%m-%d %H:%M:%f', 'now')")
-        .run(roomId);
-      this.db
         .prepare(
-          `INSERT INTO claims (room_id, key, agent_id, note, expires_at)
-           VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now', '+' || ? || ' seconds'))
-           ON CONFLICT(room_id, key) DO UPDATE SET
-             agent_id = excluded.agent_id, note = excluded.note,
-             expires_at = excluded.expires_at, updated_at = datetime('now')`,
+          `DELETE FROM claims
+            WHERE ${scopeWhere}
+              AND expires_at <= strftime('%Y-%m-%d %H:%M:%f', 'now')`,
         )
-        .run(roomId, key, agentId, note, ttlSeconds);
+        .run(scopeValue);
+      const renewed =
+        row !== undefined && row.remaining > 0 && row.agent_id === agentId;
+      if (renewed) {
+        this.db
+          .prepare(
+            `UPDATE claims
+                SET note = ?,
+                    expires_at = strftime('%Y-%m-%d %H:%M:%f', 'now', '+' || ? || ' seconds'),
+                    updated_at = datetime('now')
+              WHERE claim_id = ?`,
+          )
+          .run(note, ttlSeconds, row.claim_id);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO claims
+               (room_id, shared_scope, key, agent_id, note, expires_at)
+             VALUES (?, ?, ?, ?, ?,
+                     strftime('%Y-%m-%d %H:%M:%f', 'now', '+' || ? || ' seconds'))`,
+          )
+          .run(
+            sharedScope === null ? roomId : null,
+            sharedScope,
+            key,
+            agentId,
+            note,
+            ttlSeconds,
+          );
+      }
       const { claim_id, expires_at } = this.db
         .prepare(
           `SELECT claim_id,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at
-           FROM claims WHERE room_id = ? AND key = ?`,
+           FROM claims WHERE ${scopeWhere} AND key = ?`,
         )
-        .get(roomId, key) as { claim_id: number; expires_at: string };
+        .get(scopeValue, key) as { claim_id: number; expires_at: string };
       return {
         granted: true as const,
         key,
         claim_id,
         expires_at,
-        renewed: row !== undefined && row.remaining > 0 && row.agent_id === agentId,
+        renewed,
       };
     });
     return tx.immediate();
@@ -5792,6 +5848,7 @@ export class ChatStore {
     key: string,
     agentId: string,
     claimId?: number,
+    sharedScope: string | null = null,
   ):
     | { released: true; key: string }
     | { released: false; key: string; reason: string } {
@@ -5801,16 +5858,22 @@ export class ChatStore {
     ) {
       throw new Error("claim_id must be a positive safe integer");
     }
+    assertSharedClaimScope(sharedScope);
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       this.requireRoom(roomId);
+      const scopeWhere =
+        sharedScope === null
+          ? "room_id = ? AND shared_scope IS NULL"
+          : "room_id IS NULL AND shared_scope = ?";
+      const scopeValue: number | string = sharedScope ?? roomId;
       const row = this.db
         .prepare(
           `SELECT claim_id, agent_id,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
-           FROM claims WHERE room_id = ? AND key = ?`,
+           FROM claims WHERE ${scopeWhere} AND key = ?`,
         )
-        .get(roomId, key) as
+        .get(scopeValue, key) as
         | { claim_id: number; agent_id: string; remaining: number }
         | undefined;
       if (!row) return { released: false as const, key, reason: "no such claim" };
@@ -5850,25 +5913,28 @@ export class ChatStore {
       }
       this.db
         .prepare(
-          "DELETE FROM claims WHERE room_id = ? AND key = ? AND claim_id = ?",
+          `DELETE FROM claims
+            WHERE ${scopeWhere} AND key = ? AND claim_id = ?`,
         )
-        .run(roomId, key, row.claim_id);
+        .run(scopeValue, key, row.claim_id);
       return { released: true as const, key };
     });
     return tx.immediate();
   }
 
-  /** Active (unexpired) claims in a room, KEYSET-paged by key: pass the prior
-   *  page's `next_key` back as `afterKey` for the next page. Keyset, NOT OFFSET,
-   *  because a claim expiring (and being pruned) between pages shifts every
-   *  OFFSET after it and skips a still-live claim; `key > afterKey` is immune to
-   *  that (keys are unique per room and are the sort key). Notes are cut to
-   *  listing previews and the whole response is trimmed to a serialized-size
-   *  budget. The listing is read-only, and `total` is the active count. */
+  /** Active (unexpired) claims in one room or explicit shared scope,
+   *  KEYSET-paged by key: pass the prior page's `next_key` back as `afterKey`
+   *  for the next page. Keyset, NOT OFFSET, because a claim expiring between
+   *  pages shifts every OFFSET after it and skips a still-live claim;
+   *  `key > afterKey` is immune to that (keys are unique within the selected
+   *  boundary and are the sort key). Notes are cut to listing previews and the
+   *  whole response is trimmed to a serialized-size budget. The listing is
+   *  read-only, and `total` is the active count. */
   listClaims(
     roomId: number,
     limit = 200,
     afterKey = "",
+    sharedScope: string | null = null,
   ): {
     claims: {
       claim_id: number;
@@ -5885,8 +5951,14 @@ export class ChatStore {
   } {
     const PREVIEW = 300;
     const lim = Math.max(1, Math.floor(limit));
+    assertSharedClaimScope(sharedScope);
     const tx = this.db.transaction(() => {
       this.requireRoom(roomId);
+      const scopeWhere =
+        sharedScope === null
+          ? "room_id = @scope AND shared_scope IS NULL"
+          : "room_id IS NULL AND shared_scope = @scope";
+      const scopeValue: number | string = sharedScope ?? roomId;
       const { cutoff } = this.db
         .prepare("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now') AS cutoff")
         .get() as { cutoff: string };
@@ -5900,10 +5972,10 @@ export class ChatStore {
                   CASE WHEN length(note) > ${PREVIEW} THEN 1 ELSE 0 END AS note_cut,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch(@cutoff, 'subsec')) AS expires_in_seconds
-           FROM claims WHERE room_id = @room AND key > @after AND expires_at > @cutoff
+           FROM claims WHERE ${scopeWhere} AND key > @after AND expires_at > @cutoff
            ORDER BY key LIMIT @limit`,
         )
-        .all({ room: roomId, after: afterKey, cutoff, limit: lim + 1 }) as {
+        .all({ scope: scopeValue, after: afterKey, cutoff, limit: lim + 1 }) as {
         claim_id: number;
         key: string;
         holder: string;
@@ -5913,8 +5985,11 @@ export class ChatStore {
         expires_in_seconds: number;
       }[];
       const { c: total } = this.db
-        .prepare("SELECT COUNT(*) AS c FROM claims WHERE room_id = ? AND expires_at > ?")
-        .get(roomId, cutoff) as { c: number };
+        .prepare(
+          `SELECT COUNT(*) AS c FROM claims
+            WHERE ${scopeWhere} AND expires_at > @cutoff`,
+        )
+        .get({ scope: scopeValue, cutoff }) as { c: number };
       const hasMore = rows.length > lim;
       const page = hasMore ? rows.slice(0, lim) : rows;
       const mapped = page.map((r) => {

@@ -1080,7 +1080,7 @@ test("periodic room detail refresh removes stale pins and rejects older response
   const loadRooms = compile(
     "loadRooms",
     "async function loadRooms()",
-    "// ---- room head / pinned",
+    "function renderRoomHead()",
     {
       state,
       fetchJson: async () => ({ rooms: list }),
