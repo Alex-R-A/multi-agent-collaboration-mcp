@@ -1316,6 +1316,7 @@
         // Truthy for the full lifetime of a message load and awaitable by jumps.
         msgsLoad: null,
         loadingRooms: false,
+        roomDetailGeneration: 0,
         roomFilterRooms: [],
         roomFilterQuery: "",
         roomFilterPending: false,
@@ -2071,6 +2072,10 @@
               // so a still-existing open room is never falsely reported gone.
               confirmRoomGone(state.current);
             }
+            // Refresh the selected room's complete intro on the bounded room
+            // cadence. The detail generation prevents an older response from
+            // restoring a pin after a newer refresh has applied.
+            void fetchRoomDetail(state.current, state.roomEpoch);
           } else if (
             state.rooms.length &&
             el.placeholder.hidden === false &&
@@ -3698,12 +3703,17 @@
       }
 
       // The recurring sidebar list carries only selection metadata. Fetch the
-      // full intro once when a room is opened; decorative history counts are
-      // intentionally omitted rather than repeatedly recomputed.
+      // full intro when a room opens and after each bounded room-list refresh;
+      // decorative history counts remain omitted.
       async function fetchRoomDetail(room, epoch) {
+        const generation = ++state.roomDetailGeneration;
         try {
           const data = await fetchJson(`/api/room?id=${room.id}`);
-          if (!sameView(room, epoch) || !data.room) return;
+          if (
+            generation !== state.roomDetailGeneration ||
+            !sameView(room, epoch) ||
+            !data.room
+          ) return;
           state.current = { ...state.current, ...data.room };
           renderRoomHead();
         } catch {}

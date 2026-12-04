@@ -1042,6 +1042,110 @@ test("room filter exact lookups cancel and ignore stale responses", async () => 
   expect(source).toContain('el.filter.addEventListener("input", filterRooms);');
 });
 
+test("periodic room detail refresh removes stale pins and rejects older responses", async () => {
+  const summary = {
+    id: 7,
+    name: "selected-room",
+    description: "short description",
+    members: 2,
+    last_activity: null,
+    last_seq: null,
+  };
+  const state = {
+    loadingRooms: false,
+    rooms: [],
+    current: {
+      ...summary,
+      description: "full description",
+      pinned: "old instructions",
+    },
+    roomEpoch: 4,
+    roomDetailGeneration: 0,
+  };
+  const detailCalls = [];
+  const goneCalls = [];
+  let list = [summary];
+  const loadRooms = compile(
+    "loadRooms",
+    "async function loadRooms()",
+    "// ---- room head / pinned",
+    {
+      state,
+      fetchJson: async () => ({ rooms: list }),
+      noteOk() {},
+      noteFail() {},
+      showPlaceholder() {},
+      renderRoomHead() {},
+      renderRooms() {},
+      fetchRoomDetail: (room, epoch) => {
+        detailCalls.push({ room: structuredClone(room), epoch });
+      },
+      confirmRoomGone: (room) => { goneCalls.push(room.id); },
+      el: { placeholder: { hidden: true } },
+      stickyPlaceholder: false,
+    },
+  );
+
+  await loadRooms();
+  expect(state.current).toMatchObject({
+    id: 7,
+    members: 2,
+    description: "full description",
+    pinned: "old instructions",
+  });
+  expect(detailCalls).toEqual([{
+    room: expect.objectContaining({ id: 7, pinned: "old instructions" }),
+    epoch: 4,
+  }]);
+  expect(goneCalls).toEqual([]);
+
+  list = [];
+  await loadRooms();
+  expect(goneCalls).toEqual([7]);
+  expect(detailCalls).toHaveLength(2);
+
+  const responses = [];
+  let renders = 0;
+  const fetchRoomDetail = compile(
+    "fetchRoomDetail",
+    "async function fetchRoomDetail(room, epoch)",
+    "// ---- wiring",
+    {
+      state,
+      fetchJson() {
+        const response = deferred();
+        responses.push(response);
+        return response.promise;
+      },
+      sameView: (room, epoch) =>
+        room.id === state.current?.id && epoch === state.roomEpoch,
+      renderRoomHead: () => { renders++; },
+    },
+  );
+
+  const room = state.current;
+  const older = fetchRoomDetail(room, state.roomEpoch);
+  const newer = fetchRoomDetail(room, state.roomEpoch);
+  responses[1].resolve({ room: { ...summary, pinned: null } });
+  await newer;
+  expect(state.current.pinned).toBeNull();
+  expect(renders).toBe(1);
+
+  responses[0].resolve({ room: { ...summary, pinned: "old instructions" } });
+  await older;
+  expect(state.current.pinned).toBeNull();
+  expect(renders).toBe(1);
+
+  const failed = fetchRoomDetail(state.current, state.roomEpoch);
+  responses[2].reject(new Error("temporary outage"));
+  await failed;
+  const retry = fetchRoomDetail(state.current, state.roomEpoch);
+  responses[3].resolve({ room: { ...summary, pinned: "replacement" } });
+  await retry;
+  expect(state.current.pinned).toBe("replacement");
+  expect(renders).toBe(2);
+});
+
 let directory;
 let store;
 let server;
