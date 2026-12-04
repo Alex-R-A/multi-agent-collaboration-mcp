@@ -2350,20 +2350,31 @@ try {
     const joined = await runtime.call("join_room", { room: "workflow-room" });
     const joinNext = joined.data.next ?? "";
     const catchIndex = joinNext.indexOf("catch_up");
-    const armIndex = joinNext.indexOf("poller_cmd");
+    const launchIndex = joinNext.indexOf("poller_launch");
+    const shellIndex = joinNext.indexOf("poller_command");
     const workIndex = joinNext.indexOf("work");
     check(
       "join_room keeps the handoff and teaches drain-then-arm with its mechanism",
       joined.isError !== true &&
         typeof joined.data.poller_cmd === "string" &&
+        typeof joined.data.poller_command?.text === "string" &&
+        typeof joined.data.poller_command?.shell === "string" &&
+        typeof joined.data.poller_launch?.command === "string" &&
+        Array.isArray(joined.data.poller_launch?.args) &&
         joined.data.server_build !== undefined &&
         /remaining/.test(joinNext) &&
         catchIndex >= 0 &&
-        catchIndex < armIndex &&
-        armIndex < workIndex &&
+        catchIndex < launchIndex &&
+        launchIndex < shellIndex &&
+        shellIndex < workIndex &&
         /exit immediately/i.test(joinNext) &&
         /cannot launch/i.test(joinNext),
-      { next: joinNext, poller_cmd: joined.data.poller_cmd },
+      {
+        next: joinNext,
+        poller_cmd: joined.data.poller_cmd,
+        poller_command: joined.data.poller_command,
+        poller_launch: joined.data.poller_launch,
+      },
     );
     check(
       "join_room states what active and watching do NOT prove",

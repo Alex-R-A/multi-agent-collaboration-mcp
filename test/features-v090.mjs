@@ -624,23 +624,26 @@ await (async () => {
     info.data.limits,
   );
   const wfm = await call("wait_for_messages", { timeout: 90, interval: 5 });
+  const wfmArgs = wfm.data.poller_launch?.args ?? [];
   check(
     "B3 wait_for_messages threads timeout/interval into the command",
-    wfm.data.command.includes("--timeout '90'") &&
-      wfm.data.command.includes("--interval '5'") &&
-      wfm.data.command.includes("--owner-pid") &&
-      wfm.data.command.includes("--ok-on-timeout"),
-    wfm.data.command,
+    wfmArgs[wfmArgs.indexOf("--timeout") + 1] === "90" &&
+      wfmArgs[wfmArgs.indexOf("--interval") + 1] === "5" &&
+      wfmArgs.includes("--owner-pid") &&
+      wfmArgs.includes("--ok-on-timeout"),
+    wfm.data,
   );
   const wfmDefault = await call("wait_for_messages", {});
+  const defaultArgs = wfmDefault.data.poller_launch?.args ?? [];
   check(
     "B3 omitted valued knobs keep defaults; generated timeout is benign",
-    !/--timeout(?:=|\s)/.test(wfmDefault.data.command) &&
-      !wfmDefault.data.command.includes("--interval") &&
-      wfmDefault.data.command.includes("--ok-on-timeout") &&
+    !defaultArgs.includes("--timeout") &&
+      !defaultArgs.includes("--interval") &&
+      defaultArgs.includes("--ok-on-timeout") &&
       wfmDefault.data.command.includes("poller.js") &&
+      wfmDefault.data.poller_launch?.command === process.execPath &&
       wfmDefault.data.single_process === true,
-    wfmDefault.data.command,
+    wfmDefault.data,
   );
 
   s.close();

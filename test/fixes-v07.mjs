@@ -15,7 +15,7 @@
 // - check: unsafe-integer --since rejected
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, statSync, existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -285,25 +285,42 @@ function mcpClient(env) {
     model: "runtime",
     version: "1.0",
   });
-  await cp.call("join_room", { room: "strict" });
+  const pollerJoin = await cp.call("join_room", { room: "strict" });
   const w = await cp.call("wait_for_messages", {});
+  const wArgs = w.poller_launch?.args;
+  const argValue = (args, flag) => {
+    const index = Array.isArray(args) ? args.indexOf(flag) : -1;
+    return index >= 0 ? args[index + 1] : undefined;
+  };
   check(
-    "wait_for_messages returns a runnable command for THIS identity",
-    typeof w.command === "string" &&
+    "watcher handoffs return one structured launch for THIS identity",
+    pollerJoin.poller_launch?.command === process.execPath &&
+      Array.isArray(pollerJoin.poller_launch?.args) &&
+      pollerJoin.poller_command?.shell === (process.platform === "win32" ? "powershell" : "posix") &&
+      w.poller_launch?.command === process.execPath &&
+      Array.isArray(wArgs) &&
+      w.poller_command?.shell === (process.platform === "win32" ? "powershell" : "posix") &&
+      (process.platform === "win32"
+        ? w.poller_command.text.startsWith("& ") && w.poller_command.text !== w.command
+        : w.poller_command.text === w.command) &&
+      typeof w.command === "string" &&
       w.command.includes("poller.js") &&
       w.command.includes(`--agent '${pollerPersona.agent_id}'`) &&
-      w.command.includes("--owner-pid") &&
-      w.command.includes("--ok-on-timeout") &&
-      !w.command.includes("--since") &&
-      !w.command.includes("--room") &&
-      !w.command.includes("--mentions-only"),
-    w.command,
+      argValue(wArgs, "--agent") === pollerPersona.agent_id &&
+      argValue(wArgs, "--owner-pid") !== undefined &&
+      argValue(wArgs, "--owner-token") !== undefined &&
+      wArgs.includes("--ok-on-timeout") &&
+      !wArgs.includes("--since") &&
+      !wArgs.includes("--room") &&
+      !wArgs.includes("--mentions-only"),
+    w,
   );
   const wScoped = await cp.call("wait_for_messages", { room: "strict", mentions_only: true });
   check(
     "wait_for_messages honors room + mentions_only (room resolved to its id)",
-    wScoped.command.includes("--room '1'") && wScoped.command.includes("--mentions-only"),
-    wScoped.command,
+    argValue(wScoped.poller_launch?.args, "--room") === "1" &&
+      wScoped.poller_launch.args.includes("--mentions-only"),
+    wScoped,
   );
   const wWasteful = await cp.raw("wait_for_messages", { rooms: "strict" });
   check(
@@ -321,18 +338,74 @@ function mcpClient(env) {
   // The returned command must actually RUN and produce a valid poller verdict,
   // not crash. poller-user joined a room with an unread backlog (seqs 1-3 from
   // "other"), so the deterministic result is exit 0 = "new messages".
-  // Run the WHOLE returned command through `bash -c`, appending a short
-  // timeout/interval.
-  const runnable = spawnSync(
-    "bash",
-    ["-c", `${w.command} --timeout 3 --interval 5`],
-    { env: { ...process.env, AGENT_CHAT_DB: DB }, encoding: "utf8", timeout: 15_000 },
-  );
+  // Run the whole rendered command through its declared shell. A finite
+  // five-second fallback prevents a broken unread fixture from orphaning it.
+  const wRunnable = await cp.call("wait_for_messages", { timeout: 5, interval: 5 });
+  const shell = process.platform === "win32"
+    ? join(process.env.SystemRoot ?? "", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    : "bash";
+  const shellArgs = process.platform === "win32"
+    ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wRunnable.poller_command.text]
+    : ["-c", wRunnable.command];
+  const runnable = spawnSync(shell, shellArgs, {
+    env: { ...process.env, AGENT_CHAT_DB: DB }, encoding: "utf8", timeout: 15_000,
+  });
   check(
     "the command wait_for_messages returned actually runs (unread backlog -> exit 0)",
     runnable.status === 0 && /has_updates":true/.test(runnable.stdout),
     { status: runnable.status, stdout: runnable.stdout, stderr: runnable.stderr },
   );
+
+  const indexSource = readFileSync(join(ROOT, "dist", "index.js"), "utf8");
+  const rendererStart = indexSource.indexOf("function shq(");
+  const rendererEnd = indexSource.indexOf("function pollerLaunch(", rendererStart);
+  const renderPollerCommand = Function(
+    `"use strict";\n${indexSource.slice(rendererStart, rendererEnd)}\nreturn renderPollerCommand;`,
+  )();
+  const powershellText = renderPollerCommand(
+    "C:\\Program Files\\Node's\\node.exe",
+    ["C:\\work dir\\poller's.js", "--agent", "", "two words", "$(bad); & `", "trailing\\"],
+    "win32",
+  );
+  check(
+    "PowerShell rendering invokes quoted paths without reinterpreting values",
+    powershellText ===
+      "& 'C:\\Program Files\\Node''s\\node.exe' 'C:\\work dir\\poller''s.js' --agent '' 'two words' '$(bad); & `' 'trailing\\'",
+    powershellText,
+  );
+  check(
+    "POSIX rendering preserves its existing apostrophe-safe quoting",
+    renderPollerCommand("/tmp/Node's/node", ["--agent", "two words", "$(bad)"], "darwin") ===
+      "'/tmp/Node'\\''s/node' --agent 'two words' '$(bad)'",
+    renderPollerCommand("/tmp/Node's/node", ["--agent", "two words", "$(bad)"], "darwin"),
+  );
+
+  if (process.platform === "win32") {
+    const commandDir = mkdtempSync(join(tmpdir(), "aichat command's path "));
+    try {
+      const fixture = join(commandDir, "echo args.mjs");
+      const output = join(commandDir, "received.json");
+      const values = ["", "two words", "quote's", "$(bad); & `", "trailing\\"];
+      writeFileSync(
+        fixture,
+        'import { writeFileSync } from "node:fs";\n' +
+          "writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));\n",
+      );
+      const rendered = renderPollerCommand(process.execPath, [fixture, output, ...values], "win32");
+      const result = spawnSync(shell, [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", rendered,
+      ], { encoding: "utf8", timeout: 10_000 });
+      check(
+        "native PowerShell launches paths and arguments with spaces and apostrophes",
+        result.status === 0 &&
+          existsSync(output) &&
+          JSON.stringify(JSON.parse(readFileSync(output, "utf8"))) === JSON.stringify(values),
+        { status: result.status, stdout: result.stdout, stderr: result.stderr },
+      );
+    } finally {
+      rmSync(commandDir, { recursive: true, force: true });
+    }
+  }
   cp.child.kill();
   c.child.kill();
   rmSync(dir, { recursive: true, force: true });

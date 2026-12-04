@@ -151,11 +151,13 @@ const check = (n, c, x) => {
   // heartbeat correctly refuses to refresh that room, so the two disagreed.
   await call("join_room", { room: "watch-me" });
   const present = await call("wait_for_messages", { room: "watch-me" });
+  const presentArgs = present.data.poller_launch?.args ?? [];
   check(
     "wait_for_messages arms a scoped watch while present",
     !present.isErr &&
       typeof present.data.command === "string" &&
-      present.data.command.includes(`--agent '${identified.data.agent_id}'`),
+      present.data.poller_launch?.command === process.execPath &&
+      presentArgs[presentArgs.indexOf("--agent") + 1] === identified.data.agent_id,
     present,
   );
   await call("leave_room", {});
@@ -186,22 +188,24 @@ const check = (n, c, x) => {
   // a frozen --since value. Every probe reads the current cursor.
   await call("join_room", { room: "watch-me" });
   const scoped = await call("wait_for_messages", { room: "watch-me" });
+  const scopedArgs = scoped.data.poller_launch?.args ?? [];
   check(
     "scoped watch carries owner PID and token, never --since",
     !scoped.isErr &&
-      /--owner-pid /.test(scoped.data.command || "") &&
-      /--owner-token '[0-9a-f-]+'/.test(scoped.data.command || "") &&
-      !/--since /.test(scoped.data.command || ""),
-    scoped.data.command,
+      /^\d+$/.test(scopedArgs[scopedArgs.indexOf("--owner-pid") + 1] ?? "") &&
+      /^[0-9a-f-]+$/.test(scopedArgs[scopedArgs.indexOf("--owner-token") + 1] ?? "") &&
+      !scopedArgs.includes("--since"),
+    scoped.data,
   );
   const allRooms = await call("wait_for_messages", {});
+  const allRoomArgs = allRooms.data.poller_launch?.args ?? [];
   check(
     "all-rooms watch also carries owner PID and token and omits --since",
     !allRooms.isErr &&
-      /--owner-pid /.test(allRooms.data.command || "") &&
-      /--owner-token '[0-9a-f-]+'/.test(allRooms.data.command || "") &&
-      !/--since /.test(allRooms.data.command || ""),
-    allRooms.data.command,
+      /^\d+$/.test(allRoomArgs[allRoomArgs.indexOf("--owner-pid") + 1] ?? "") &&
+      /^[0-9a-f-]+$/.test(allRoomArgs[allRoomArgs.indexOf("--owner-token") + 1] ?? "") &&
+      !allRoomArgs.includes("--since"),
+    allRooms.data,
   );
 
   // #11: JSON.stringify normally turns a semantic lone surrogate into the

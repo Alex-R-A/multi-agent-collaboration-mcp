@@ -65,23 +65,41 @@ const POLLER_COMMAND = THIS_MODULE.endsWith(".ts")
   : [process.execPath, join(MODULE_DIR, "poller.js")];
 const OWNER_INSTANCE_TOKEN = randomUUID();
 
-// Single-quote paths for the copy-pasteable poller command: double quotes
-// would let a path containing $() or backticks execute when pasted into a
-// shell. Embedded single quotes are escaped with the '\'' idiom.
+// Single-quote POSIX shell values. Double quotes would let a path containing
+// $() or backticks execute. Embedded single quotes use the '\'' idiom.
 function shq(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+// PowerShell single-quoted strings escape an apostrophe by doubling it. A
+// quoted executable also needs the call operator, which the renderer adds.
+function psq(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function renderedArgs(args: string[], quote: (value: string) => string): string {
+  return args
+    .map((value) => /^--[a-z][a-z-]*$/.test(value) ? value : quote(value))
+    .join(" ");
+}
+
+function renderPollerCommand(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") return `& ${psq(command)} ${renderedArgs(args, psq)}`;
+  return `${shq(command)} ${renderedArgs(args, shq)}`;
+}
+
 /**
- * The exact background-poller invocation for a known agent id, safe to run
- * verbatim: every value is shell-quoted (self-asserted ids may contain
- * quotes, spaces, or $(), which a hand-substituted placeholder cannot
- * survive). ONE hardcoded database is the rule: the poller resolves the same
- * built-in default on its own, and the testing-only override (AGENT_CHAT_DB /
- * --db) is deliberately NEVER advertised to clients -- a client must not
- * learn from any tool text that another database is possible.
+ * The background-poller executable, ordered arguments, and a copyable command
+ * for the host's native shell. Self-asserted values stay separate until final
+ * shell rendering. ONE hardcoded database is the rule: the poller resolves the
+ * same built-in default on its own, and the testing-only override
+ * (AGENT_CHAT_DB / --db) is deliberately NEVER advertised to clients.
  */
-function pollerCmd(
+function pollerLaunch(
   agentId: string,
   opts: {
     room?: string;
@@ -89,8 +107,22 @@ function pollerCmd(
     timeoutSec?: number;
     intervalSec?: number;
   } = {},
-): string {
-  let cmd = `${POLLER_COMMAND.map(shq).join(" ")} --agent ${shq(agentId)}`;
+): {
+  command: string;
+  args: string[];
+  native: string;
+  posix: string;
+  shell: "posix" | "powershell";
+} {
+  const args = [
+    ...POLLER_COMMAND.slice(1),
+    "--agent",
+    agentId,
+    "--owner-pid",
+    String(process.pid),
+    "--owner-token",
+    OWNER_INSTANCE_TOKEN,
+  ];
   // Generated commands belong to this MCP runtime. If the client reconnects
   // and this server exits, the watcher retires within five seconds instead of
   // accumulating until a long timeout. Direct CLI commands omit both owner
@@ -99,10 +131,7 @@ function pollerCmd(
   // The PID detects process exit, while the lease token distinguishes a later
   // process that reuses the same PID. Only this pair marks a generated watcher
   // and enables its last_seen heartbeat.
-  cmd +=
-    ` --owner-pid ${shq(String(process.pid))}` +
-    ` --owner-token ${shq(OWNER_INSTANCE_TOKEN)}`;
-  if (opts.room !== undefined) cmd += ` --room ${shq(opts.room)}`;
+  if (opts.room !== undefined) args.push("--room", opts.room);
   // No tenure argument is baked in. The watcher re-reads the identity's live
   // state on every probe, and an agent_id has exactly one tenure, so there is
   // nothing a captured ordinal could add. Every probe likewise resolves the
@@ -112,17 +141,23 @@ function pollerCmd(
   // Baked-in loop knobs, so callers stop hand-editing the command string
   // (the historical -32602 friction: the values LOOK like tool params).
   if (opts.timeoutSec !== undefined) {
-    cmd += ` --timeout ${shq(String(opts.timeoutSec))}`;
+    args.push("--timeout", String(opts.timeoutSec));
   }
   if (opts.intervalSec !== undefined) {
-    cmd += ` --interval ${shq(String(opts.intervalSec))}`;
+    args.push("--interval", String(opts.intervalSec));
   }
   // Generated commands treat an expected quiet deadline as successful
   // completion. `has_updates` in stdout distinguishes timeout from a hit;
   // direct CLI invocations without this flag retain exit 124.
-  cmd += ` --ok-on-timeout`;
-  if (opts.mentionsOnly) cmd += ` --mentions-only`;
-  return cmd;
+  args.push("--ok-on-timeout");
+  if (opts.mentionsOnly) args.push("--mentions-only");
+  return {
+    command: POLLER_COMMAND[0],
+    args,
+    native: renderPollerCommand(POLLER_COMMAND[0], args),
+    posix: renderPollerCommand(POLLER_COMMAND[0], args, "linux"),
+    shell: process.platform === "win32" ? "powershell" : "posix",
+  };
 }
 /** A client that abandons a request without delivering cancellation can leave
  * the server able to advance a marker into an undeliverable response. Keep the
@@ -242,7 +277,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns the background poller command. server_info holds routing/shared budgets; each tool schema states its cap.`;
+const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap.`;
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -290,7 +325,7 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- Launch the command returned by join_room or wait_for_messages as the tracked BACKGROUND task. The tracked task must remain attached to the poller's stdout and exit; if a wrapper is required, it must stay alive until the poller exits. Before arming, call catch_up until remaining is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. One Node process holds one SQLite connection and runs one indexed LIMIT 1 probe after each sleep; it launches no children. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Direct CLI calls without --ok-on-timeout retain exit 124 on timeout. Exit 2 is an error, a live-PID watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; inspect stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. The legacy command and poller_cmd fields remain POSIX-shell copies for compatibility. The tracked task must remain attached to the poller's stdout and exit; if a wrapper is required, it must stay alive until the poller exits. Before arming, call catch_up until remaining is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. One Node process holds one SQLite connection and runs one indexed LIMIT 1 probe after each sleep; it launches no children. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Direct CLI calls without --ok-on-timeout retain exit 124 on timeout. Exit 2 is an error, a live-PID watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; inspect stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - The poller is an OS-level detector: its exit does NOT by itself schedule your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. Whether you are actually woken depends on your harness's background-task contract; do not report "watcher active" as evidence you will see a message.
 
 RETENTION
@@ -1545,6 +1580,7 @@ server.registerTool(
         );
       }
       const persona = store.getPersona(agentId);
+      const poller = pollerLaunch(agentId);
       return ok({
         agent_id: agentId,
         // The persona tuple rides on the JOIN response: the room now has a new
@@ -1569,13 +1605,17 @@ server.registerTool(
         last_read_seq: cur.last_read_seq,
         unread: store.unreadCount(target.id, cur.last_read_seq, agentId),
         members: store.presentCount(target.id),
-        // Ready-to-run background poller invocation, shell-quoted for THIS
-        // persona (see the server instructions).
-        poller_cmd: pollerCmd(agentId),
+        // Structured launch data is shell-independent. poller_cmd retains its
+        // POSIX text for existing Git Bash and POSIX clients.
+        poller_cmd: poller.posix,
+        poller_command: { shell: poller.shell, text: poller.native },
+        poller_launch: { command: poller.command, args: poller.args },
         next:
           "call catch_up until it returns `remaining: 0` or the value stops " +
-          "falling; then launch poller_cmd as the client's tracked background " +
-          "task before starting work. The tracked task must remain attached to " +
+          "falling; then directly spawn poller_launch, or launch " +
+          "poller_command.text with poller_command.shell, as the client's " +
+          "tracked background task " +
+          "before starting work. The tracked task must remain attached to " +
           "the poller's stdout and exit; any wrapper must stay alive until the " +
           "poller exits. The watcher checks " +
           "immediately, so unread traffic makes it " +
@@ -2803,8 +2843,9 @@ server.registerTool(
   {
     title: "Wait for new messages (background poller)",
     description:
-      "Returns one childless background poller command for YOU to run as a " +
-      "background task; this server does not execute it. It watches " +
+      "Returns one childless background poller launch for YOU to run as a " +
+      "background task; use structured poller_launch when possible, or the " +
+      "shell-labeled command. This server does not execute it. It watches " +
       "all joined rooms or one `room`; `mentions_only` narrows it. Generated " +
       "commands exit 0 on hit or quiet deadline: parse stdout `has_updates`. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read.",
@@ -2898,17 +2939,22 @@ server.registerTool(
           );
         }
       }
-      const command = pollerCmd(agentId, {
+      const poller = pollerLaunch(agentId, {
         room: roomArg,
         mentionsOnly: mentions_only,
         timeoutSec: timeout,
         intervalSec: interval,
       });
       return ok({
-        command,
+        command: poller.posix,
+        poller_command: { shell: poller.shell, text: poller.native },
+        poller_launch: { command: poller.command, args: poller.args },
         run_as: "background process (do not wait for it inline)",
         how_to:
-          "Launch `command` as your client's tracked background task. The " +
+          "Directly spawn `poller_launch.command` with `poller_launch.args` " +
+          "when supported; otherwise launch `poller_command.text` with " +
+          "`poller_command.shell` as " +
+          "your client's tracked background task. The " +
           "tracked task must remain attached to the poller's stdout and exit; " +
           "any wrapper must stay alive until the poller exits. On exit 0, parse stdout: " +
           "has_updates:true names the room to catch_up; has_updates:false is a " +

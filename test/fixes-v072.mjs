@@ -414,11 +414,13 @@ const throws = (fn, re) => {
   check("wait_for_messages refuses a room you never joined", notJoined.isErr && /never joined/.test(notJoined.data.error), notJoined);
   // The joined room works.
   const ok = await call("wait_for_messages", {});
+  const okArgs = ok.data.poller_launch?.args ?? [];
   check(
     "wait_for_messages returns a command for a joined identity",
     typeof ok.data.command === "string" &&
-      ok.data.command.includes(`--agent '${mcpAgentId}'`) &&
-      ok.data.command.includes("--owner-pid"),
+      ok.data.poller_launch?.command === process.execPath &&
+      okArgs[okArgs.indexOf("--agent") + 1] === mcpAgentId &&
+      okArgs.includes("--owner-pid"),
     ok.data,
   );
   // Leave the only room, then unscoped watch -> refuse (would exit 2).
