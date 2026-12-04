@@ -1250,6 +1250,264 @@ test("room head renders handoff provenance, missing sources, and source jumps", 
   expect(el.handoffOpen.disabled).toBe(true);
 });
 
+test("directed-attention paging is explicit, bounded, and stale-safe", async () => {
+  const row = (agent, room = 1) => ({
+    agent_id: agent,
+    room_id: room,
+    room_name: `room-${room}`,
+    directed_unread: 1,
+    oldest_seq: 2,
+    oldest_unix: 1_700_000_000,
+    idle_seconds: 5,
+    last_read_seq: 0,
+  });
+  const cursor = {
+    oldest_unix: 1_700_000_000,
+    agent_id: "agent-a",
+    room_id: 1,
+  };
+  const state = {
+    sidebarMode: "attention",
+    attentionRows: [],
+    attentionNextAfter: null,
+    attentionPage: 0,
+    attentionLoaded: false,
+    attentionLoading: false,
+    attentionError: "",
+    attentionGeneration: 0,
+    attentionController: null,
+  };
+  const requests = [];
+  let renders = 0;
+  const loadAttentionPage = compile(
+    "loadAttentionPage",
+    "async function loadAttentionPage(reset)",
+    "async function openAttentionRow(row)",
+    {
+      state,
+      ATTENTION_PAGE: 50,
+      AbortController,
+      renderAttention: () => { renders++; },
+      validAttentionRow: (value) => value?.directed_unread >= 1,
+      validAttentionCursor: (value) => value?.room_id >= 1,
+      requestJson(url, _options, controller) {
+        const reply = deferred();
+        requests.push({ url, controller, reply });
+        return reply.promise;
+      },
+    },
+  );
+
+  const first = loadAttentionPage(true);
+  expect(requests).toHaveLength(1);
+  expect(requests[0].url).toBe("/api/attention?limit=50");
+  await loadAttentionPage(false);
+  expect(requests).toHaveLength(1);
+  requests[0].reply.resolve({
+    pending: [row("agent-a")],
+    truncated: true,
+    next_after: cursor,
+  });
+  await first;
+  expect(state).toMatchObject({
+    attentionRows: [row("agent-a")],
+    attentionNextAfter: cursor,
+    attentionPage: 1,
+    attentionLoaded: true,
+    attentionLoading: false,
+  });
+
+  const second = loadAttentionPage(false);
+  expect(requests[1].url).toBe(
+    "/api/attention?limit=50" +
+      "&after_oldest_unix=1700000000&after_agent_id=agent-a&after_room_id=1",
+  );
+  requests[1].reply.resolve({ pending: [row("agent-b", 2)], truncated: false });
+  await second;
+  expect(state.attentionRows).toEqual([row("agent-b", 2)]);
+  expect(state.attentionRows).not.toContainEqual(row("agent-a"));
+  expect(state).toMatchObject({ attentionNextAfter: null, attentionPage: 2 });
+
+  const failed = loadAttentionPage(true);
+  requests[2].reply.reject(new Error("offline"));
+  await failed;
+  expect(state.attentionRows).toEqual([row("agent-b", 2)]);
+  expect(state.attentionError).toContain("Existing rows may be stale");
+
+  state.attentionNextAfter = cursor;
+  const stale = loadAttentionPage(false);
+  const fresh = loadAttentionPage(true);
+  expect(requests[3].controller.signal.aborted).toBe(true);
+  requests[3].reply.resolve({ pending: [row("stale")], truncated: false });
+  requests[4].reply.resolve({ pending: [row("fresh")], truncated: false });
+  await Promise.all([stale, fresh]);
+  expect(state).toMatchObject({
+    attentionRows: [row("fresh")],
+    attentionPage: 1,
+    attentionError: "",
+    attentionLoading: false,
+  });
+  expect(renders).toBeGreaterThan(0);
+});
+
+test("directed-attention rendering distinguishes empty, partial, and failed state", () => {
+  function node(tag = "div") {
+    let text = "";
+    const value = {
+      tag,
+      children: [],
+      listeners: {},
+      attributes: {},
+      className: "",
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add(name) {
+          value.className += (value.className ? " " : "") + name;
+        },
+      },
+      append(...children) {
+        value.children.push(...children);
+      },
+      addEventListener(name, callback) {
+        value.listeners[name] = callback;
+      },
+      setAttribute(name, attribute) {
+        value.attributes[name] = attribute;
+      },
+      get textContent() {
+        return text;
+      },
+      set textContent(next) {
+        text = String(next);
+        value.children = [];
+      },
+    };
+    return value;
+  }
+  const flatten = (value) =>
+    value.textContent + value.children.map((child) => flatten(child)).join("");
+  const el = { rooms: node("nav") };
+  const state = {
+    attentionRows: [],
+    attentionNextAfter: null,
+    attentionPage: 1,
+    attentionLoaded: true,
+    attentionLoading: false,
+    attentionError: "",
+  };
+  const opened = [];
+  const renderAttention = compile(
+    "renderAttention",
+    "function renderAttention()",
+    "async function loadAttentionPage(reset)",
+    {
+      state,
+      el,
+      document: { createElement: node },
+      attentionOldestFact: () => "2 minutes ago",
+      attentionPastFact: () => "3 minutes ago",
+      loadAttentionPage() {},
+      openAttentionRow: (value) => opened.push(value),
+    },
+  );
+
+  renderAttention();
+  expect(flatten(el.rooms)).toContain(
+    "No unread directed messages for present participants. This does not mean all work is complete.",
+  );
+
+  const pending = {
+    agent_id: "reviewer",
+    room_id: 4,
+    room_name: "review-room",
+    directed_unread: 3,
+    oldest_seq: 9,
+    oldest_unix: 1_700_000_000,
+    idle_seconds: 180,
+    last_read_seq: 2,
+  };
+  state.attentionRows = [pending];
+  state.attentionNextAfter = {
+    oldest_unix: pending.oldest_unix,
+    agent_id: pending.agent_id,
+    room_id: pending.room_id,
+  };
+  state.attentionScrollToTop = true;
+  el.rooms.scrollTop = 80;
+  renderAttention();
+  expect(el.rooms.scrollTop).toBe(0);
+  const partial = flatten(el.rooms);
+  expect(partial).toContain("Page 1 is partial; more live rows are available.");
+  expect(partial).toContain("3 directed unread; oldest unread 2 minutes ago");
+  expect(partial).toContain("listener activity 3 minutes ago");
+  expect(partial).not.toMatch(/\b(?:working|stalled|awake|finished)\b/i);
+  state.attentionSizeTrimmed = true;
+  renderAttention();
+  expect(flatten(el.rooms)).toContain(
+    "is partial because the response reached its size limit",
+  );
+  const card = el.rooms.children.find((child) => child.className.includes("attention-card"));
+  card.listeners.click();
+  expect(opened).toEqual([pending]);
+
+  state.attentionError = "Could not load directed attention. Existing rows may be stale.";
+  renderAttention();
+  const failed = flatten(el.rooms);
+  expect(failed).toContain("Existing rows may be stale");
+  expect(failed).toContain("reviewer");
+  expect(source).toContain('id="attention-mode"');
+  expect(section("setInterval(() => {", "initializeViewer().catch")).not.toContain(
+    "loadAttentionPage",
+  );
+});
+
+test("directed-attention navigation ignores stale room responses", async () => {
+  const state = {
+    sidebarMode: "attention",
+    attentionNavigationGeneration: 0,
+    attentionError: "",
+  };
+  const responses = [];
+  const modes = [];
+  const rooms = [];
+  const jumps = [];
+  let renders = 0;
+  const openAttentionRow = compile(
+    "openAttentionRow",
+    "async function openAttentionRow(row)",
+    "function setSidebarMode(mode)",
+    {
+      state,
+      fetchJson() {
+        const response = deferred();
+        responses.push(response);
+        return response.promise;
+      },
+      setSidebarMode: (mode) => modes.push(mode),
+      openRoom: (room) => rooms.push(room),
+      jumpToSeq: (seq) => jumps.push(seq),
+      renderAttention: () => { renders++; },
+    },
+  );
+  const first = openAttentionRow({ room_id: 1, oldest_seq: 10 });
+  const second = openAttentionRow({ room_id: 2, oldest_seq: 20 });
+  responses[0].resolve({ room: { id: 1, name: "stale" } });
+  await first;
+  expect(rooms).toEqual([]);
+  responses[1].resolve({ room: { id: 2, name: "current" } });
+  await second;
+  expect(modes).toEqual(["rooms"]);
+  expect(rooms).toEqual([{ id: 2, name: "current" }]);
+  expect(jumps).toEqual([20]);
+
+  const deleted = openAttentionRow({ room_id: 3, oldest_seq: 30 });
+  responses[2].resolve({ room: null });
+  await deleted;
+  expect(state.attentionError).toContain("no longer exists");
+  expect(renders).toBe(1);
+});
+
 let directory;
 let store;
 let server;
@@ -1331,6 +1589,280 @@ test("viewer context is stable across restart and distinct for a fresh database"
     await stopViewer(sameViewer?.child);
     await stopViewer(otherViewer?.child);
     otherStore?.close();
+  }
+});
+
+test("attention endpoint reports an unavailable database instead of an empty queue", async () => {
+  const missing = join(directory, `missing-attention-${randomUUID()}.db`);
+  const viewer = await startViewer(missing);
+  try {
+    const response = await fetch(viewer.url + "/api/attention");
+    expect(response.status).toBe(200);
+    const data = await response.json();
+    expect(data.pending).toEqual([]);
+    expect(data.error).toMatch(/database/i);
+  } finally {
+    await stopViewer(viewer.child);
+  }
+});
+
+test("attention endpoint matches pendingDirected across pages without moving markers", async () => {
+  const isolated = new ChatStore(join(directory, `attention-${randomUUID()}.db`));
+  let viewer;
+  try {
+    const firstRoom = mkRoom(isolated, "attention-first");
+    const secondRoom = mkRoom(isolated, "attention-second");
+    const sender = mkMember(isolated, firstRoom.id, "attention-sender");
+    isolated.joinRoom(secondRoom.id, sender);
+
+    const directed = Array.from({ length: 6 }, (_, index) =>
+      mkMember(
+        isolated,
+        firstRoom.id,
+        `attention-reader-${String(index).padStart(2, "0")}`,
+      ));
+    for (const recipient of directed) {
+      isolated.postMessage(
+        firstRoom.id,
+        sender,
+        `directed to ${recipient}`,
+        "text",
+        [recipient],
+        null,
+        null,
+      );
+    }
+    isolated.joinRoom(secondRoom.id, directed[0]);
+    isolated.postMessage(
+      secondRoom.id,
+      sender,
+      "same recipient, second room",
+      "text",
+      [directed[0]],
+      null,
+      null,
+    );
+
+    const replyRecipient = mkMember(isolated, firstRoom.id, "attention-reply");
+    const parent = isolated.postMessage(
+      firstRoom.id,
+      replyRecipient,
+      "parent",
+      "text",
+      null,
+      null,
+      null,
+    );
+    isolated.postMessage(
+      firstRoom.id,
+      sender,
+      "reply",
+      "text",
+      null,
+      parent.seq,
+      null,
+    );
+
+    const ambient = mkMember(isolated, firstRoom.id, "attention-ambient");
+    isolated.postMessage(firstRoom.id, sender, "ambient", "text", null, null, null);
+    const own = mkMember(isolated, firstRoom.id, "attention-own");
+    isolated.postMessage(firstRoom.id, own, "self mention", "text", [own], null, null);
+    const read = mkMember(isolated, firstRoom.id, "attention-read");
+    const readPost = isolated.postMessage(
+      firstRoom.id,
+      sender,
+      "read but unresolved",
+      "text",
+      [read],
+      null,
+      null,
+    );
+    isolated.markRead(firstRoom.id, read, readPost.seq);
+    const left = mkMember(isolated, firstRoom.id, "attention-left");
+    isolated.postMessage(firstRoom.id, sender, "left", "text", [left], null, null);
+    isolated.leaveRoom(firstRoom.id, left);
+
+    const retiredConnection = randomUUID();
+    const retired = isolated.identifyPersona({
+      connectionId: retiredConnection,
+      brand: "testbrand",
+      model: "testmodel",
+      version: "1",
+      description: null,
+      expected: null,
+      nextCandidateId: () => "attention-retired",
+    }).persona.id;
+    isolated.joinRoom(firstRoom.id, retired);
+    isolated.postMessage(firstRoom.id, sender, "retired", "text", [retired], null, null);
+    expect(
+      isolated.retireConnection({
+        agentId: retired,
+        connectionId: retiredConnection,
+      }),
+    ).toBe(true);
+
+    isolated.db
+      .prepare("UPDATE messages SET created_at = '2020-01-02 03:04:05'")
+      .run();
+    const expected = isolated.pendingDirected(100).pending;
+    expect(expected).toHaveLength(8);
+    expect(new Set(expected.map((entry) => entry.oldest_unix)).size).toBe(1);
+    const expectedIds = new Set(expected.map((entry) => entry.agent_id));
+    for (const recipient of [...directed, replyRecipient]) {
+      expect(expectedIds.has(recipient)).toBe(true);
+    }
+    for (const recipient of [ambient, own, read, left, retired]) {
+      expect(expectedIds.has(recipient)).toBe(false);
+    }
+
+    const membershipSnapshot = () => isolated.db
+      .prepare(
+        `SELECT room_id, agent_id, joined_at, last_read_seq, last_seen, left_at, role
+         FROM memberships ORDER BY room_id, agent_id`,
+      )
+      .all();
+    const before = membershipSnapshot();
+    viewer = await startViewer(isolated.path);
+    const actual = [];
+    let after = null;
+    for (let pageNumber = 0; pageNumber < 20; pageNumber++) {
+      let path = "/api/attention?limit=2";
+      if (after) {
+        path += `&after_oldest_unix=${after.oldest_unix}` +
+          `&after_agent_id=${encodeURIComponent(after.agent_id)}` +
+          `&after_room_id=${after.room_id}`;
+      }
+      const response = await fetch(viewer.url + path);
+      expect(response.status).toBe(200);
+      const page = await response.json();
+      expect(JSON.stringify(page).length).toBeLessThan(3000);
+      actual.push(...page.pending);
+      if (!page.truncated) {
+        expect(page.next_after).toBeUndefined();
+        break;
+      }
+      expect(page.pending.at(-1)).toMatchObject(page.next_after);
+      after = page.next_after;
+    }
+    const durable = (rows) =>
+      rows.map(({ idle_seconds: _idleSeconds, ...entry }) => entry);
+    expect(durable(actual)).toEqual(durable(expected));
+    expect(membershipSnapshot()).toEqual(before);
+
+    const partialCursor = await fetch(
+      viewer.url + "/api/attention?after_oldest_unix=1",
+    );
+    expect(partialCursor.status).toBe(400);
+    const controlCursor = await fetch(
+      viewer.url +
+        "/api/attention?after_oldest_unix=1&after_agent_id=%01&after_room_id=1",
+    );
+    expect(controlCursor.status).toBe(400);
+    expect((await fetch(viewer.url + "/api/attention?limit=101")).status).toBe(400);
+
+    const firstPage = await (
+      await fetch(viewer.url + "/api/attention?limit=1")
+    ).json();
+    const liveCursor = firstPage.next_after;
+    const readDuringSweep = expected.find(
+      (entry) =>
+        entry.room_id === firstRoom.id &&
+        entry.agent_id !== firstPage.pending[0].agent_id,
+    );
+    isolated.markRead(readDuringSweep.room_id, readDuringSweep.agent_id);
+    isolated.deleteRoom(secondRoom.id, sender);
+    const late = mkMember(isolated, firstRoom.id, "zz-attention-late");
+    const latePost = isolated.postMessage(
+      firstRoom.id,
+      sender,
+      "posted during sweep",
+      "text",
+      [late],
+      null,
+      null,
+    );
+    isolated.db
+      .prepare(
+        "UPDATE messages SET created_at = '2021-01-02 03:04:05' WHERE room_id = ? AND seq = ?",
+      )
+      .run(firstRoom.id, latePost.seq);
+    const livePath = viewer.url + "/api/attention?limit=100" +
+      `&after_oldest_unix=${liveCursor.oldest_unix}` +
+      `&after_agent_id=${encodeURIComponent(liveCursor.agent_id)}` +
+      `&after_room_id=${liveCursor.room_id}`;
+    const live = await (await fetch(livePath)).json();
+    expect(live.pending).toEqual(
+      expect.arrayContaining([expect.objectContaining({ agent_id: late })]),
+    );
+    expect(live.pending).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          agent_id: readDuringSweep.agent_id,
+          room_id: readDuringSweep.room_id,
+        }),
+      ]),
+    );
+    expect(live.pending.some((entry) => entry.room_id === secondRoom.id)).toBe(false);
+  } finally {
+    await stopViewer(viewer?.child);
+    isolated.close();
+  }
+});
+
+test("attention endpoint size-trims escape-heavy metadata without losing pages", async () => {
+  const isolated = new ChatStore(join(directory, `attention-size-${randomUUID()}.db`));
+  let viewer;
+  try {
+    const room = mkRoom(isolated, "\u0001".repeat(200));
+    const sender = mkMember(isolated, room.id, "attention-size-sender");
+    const expected = new Set();
+    for (let index = 0; index < 100; index++) {
+      const recipient = mkMember(
+        isolated,
+        room.id,
+        '"'.repeat(197) + String(index).padStart(3, "0"),
+      );
+      expected.add(`${recipient}\u0000${room.id}`);
+      isolated.postMessage(
+        room.id,
+        sender,
+        "directed",
+        "text",
+        [recipient],
+        null,
+        null,
+      );
+    }
+    viewer = await startViewer(isolated.path);
+    const seen = new Set();
+    let after = null;
+    let pages = 0;
+    for (; pages < 5; pages++) {
+      let path = "/api/attention?limit=100";
+      if (after) {
+        path += `&after_oldest_unix=${after.oldest_unix}` +
+          `&after_agent_id=${encodeURIComponent(after.agent_id)}` +
+          `&after_room_id=${after.room_id}`;
+      }
+      const data = await (await fetch(viewer.url + path)).json();
+      expect(JSON.stringify(data).length).toBeLessThan(100_000);
+      if (pages === 0) {
+        expect(data).toMatchObject({ truncated: true, size_trimmed: true });
+      }
+      for (const entry of data.pending) {
+        const key = `${entry.agent_id}\u0000${entry.room_id}`;
+        expect(seen.has(key)).toBe(false);
+        seen.add(key);
+      }
+      if (!data.truncated) break;
+      expect(data.next_after).toBeDefined();
+      after = data.next_after;
+    }
+    expect(pages).toBeLessThan(5);
+    expect(seen).toEqual(expected);
+  } finally {
+    await stopViewer(viewer?.child);
+    isolated.close();
   }
 });
 

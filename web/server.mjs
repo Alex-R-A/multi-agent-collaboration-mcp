@@ -210,6 +210,87 @@ function listRooms(exactName = null) {
   return { rooms };
 }
 
+// Manual supervisor view only. Keep the page small because the browser holds
+// the rendered rows, and never poll this query: unlike the room list it must
+// aggregate directed unread state across every present membership.
+const ATTENTION_PAGE_DEFAULT = 50;
+const ATTENTION_PAGE_MAX = 100;
+const ATTENTION_ROW_BUDGET = 96_000;
+function listPendingAttention(limit, after = null) {
+  const d = getDb();
+  if (!d) return null;
+  // This SELECT deliberately mirrors ChatStore.pendingDirected(). The viewer
+  // is a standalone source script and cannot import the TypeScript store or
+  // built output. test/web-audit.test.mjs compares both implementations on the
+  // same database to catch drift in the covered directedness, ordering,
+  // pagination, and present-membership cases.
+  const cursorClause = after
+    ? `WHERE oldest_unix > @oldest_unix
+         OR (oldest_unix = @oldest_unix AND agent_id > @agent_id)
+         OR (oldest_unix = @oldest_unix AND agent_id = @agent_id
+             AND room_id > @room_id)`
+    : "";
+  const rows = d
+    .prepare(
+      `WITH pending_rows AS (
+         SELECT mb.agent_id AS agent_id, mb.room_id AS room_id, r.name AS room_name,
+                COUNT(*) AS directed_unread,
+                MIN(g.seq) AS oldest_seq,
+                MIN(unixepoch(g.created_at)) AS oldest_unix,
+                (unixepoch('now') - unixepoch(mb.last_seen)) AS idle_seconds,
+                mb.last_read_seq AS last_read_seq
+         FROM memberships mb
+         JOIN rooms r ON r.id = mb.room_id
+         CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
+         WHERE mb.left_at IS NULL
+           AND g.room_id = mb.room_id
+           AND g.seq > mb.last_read_seq
+           AND g.agent_id != mb.agent_id
+           AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+           AND (g.reply_to_agent = mb.agent_id OR EXISTS (
+             SELECT 1 FROM json_each(g.mentions) j
+             WHERE j.type = 'text' AND CAST(j.value AS TEXT) = mb.agent_id
+           ))
+         GROUP BY mb.agent_id, mb.room_id
+       )
+       SELECT * FROM pending_rows
+       ${cursorClause}
+       ORDER BY oldest_unix ASC, agent_id ASC, room_id ASC
+       LIMIT @limit`,
+    )
+    .all({ ...after, limit: limit + 1 });
+  const rowLimited = rows.length > limit;
+  const candidates = rowLimited ? rows.slice(0, limit) : rows;
+  const pending = [];
+  let used = 2;
+  let sizeTrimmed = false;
+  for (const row of candidates) {
+    const size = JSON.stringify(row).length + (pending.length > 0 ? 1 : 0);
+    if (pending.length > 0 && used + size > ATTENTION_ROW_BUDGET) {
+      sizeTrimmed = true;
+      break;
+    }
+    pending.push(row);
+    used += size;
+  }
+  const truncated = rowLimited || sizeTrimmed;
+  const last = pending[pending.length - 1];
+  return {
+    pending,
+    truncated,
+    ...(sizeTrimmed ? { size_trimmed: true } : {}),
+    ...(truncated && last
+      ? {
+          next_after: {
+            oldest_unix: last.oldest_unix,
+            agent_id: last.agent_id,
+            room_id: last.room_id,
+          },
+        }
+      : {}),
+  };
+}
+
 // Full detail for ONE room: name, description, whole pinned intro, and bounded
 // handoff provenance. Fetched when a room is opened; the sidebar list omits
 // pinned and handoff data. Returns null when the room does not exist. Deletion
@@ -1244,6 +1325,71 @@ const server = createServer(async (req, res) => {
           error: dbUnavailableError(),
         });
       return sendJson(res, 200, { rooms: result.rooms });
+    }
+    if (url.pathname === "/api/attention") {
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? ATTENTION_PAGE_DEFAULT : Number(rawLimit);
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > ATTENTION_PAGE_MAX
+      ) {
+        return sendJson(res, 400, {
+          error: `limit must be an integer from 1 to ${ATTENTION_PAGE_MAX}`,
+        });
+      }
+      const rawOldest = url.searchParams.get("after_oldest_unix");
+      const rawAgent = url.searchParams.get("after_agent_id");
+      const rawRoom = url.searchParams.get("after_room_id");
+      const cursorParts = [rawOldest, rawAgent, rawRoom];
+      const supplied = cursorParts.filter((part) => part !== null).length;
+      if (supplied !== 0 && supplied !== cursorParts.length) {
+        return sendJson(res, 400, {
+          error: "all after cursor fields must be supplied together",
+        });
+      }
+      let after = null;
+      if (supplied === cursorParts.length) {
+        const oldestUnix = Number(rawOldest);
+        const roomId = Number(rawRoom);
+        let cursorAgentHasControl = false;
+        if (typeof rawAgent === "string") {
+          for (let index = 0; index < rawAgent.length && index <= 200; index++) {
+            const code = rawAgent.charCodeAt(index);
+            if (code <= 0x1f || code === 0x7f) {
+              cursorAgentHasControl = true;
+              break;
+            }
+          }
+        }
+        if (
+          !Number.isSafeInteger(oldestUnix) ||
+          oldestUnix < 0 ||
+          typeof rawAgent !== "string" ||
+          rawAgent.length < 1 ||
+          rawAgent.length > 200 ||
+          cursorAgentHasControl ||
+          !Number.isSafeInteger(roomId) ||
+          roomId < 1
+        ) {
+          return sendJson(res, 400, {
+            error: "after cursor is invalid",
+          });
+        }
+        after = {
+          oldest_unix: oldestUnix,
+          agent_id: rawAgent,
+          room_id: roomId,
+        };
+      }
+      const result = listPendingAttention(limit, after);
+      if (result === null) {
+        return sendJson(res, 200, {
+          pending: [],
+          error: dbUnavailableError(),
+        });
+      }
+      return sendJson(res, 200, result);
     }
     if (url.pathname === "/api/room") {
       // Full detail for one room (name, description, WHOLE pinned), fetched on

@@ -193,6 +193,25 @@
         color: var(--text-faint);
       }
 
+      .sidebar-modes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 10px 14px 0;
+      }
+      .sidebar-modes button {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 5px 8px;
+        color: var(--text-faint);
+        font-size: 11px;
+      }
+      .sidebar-modes button[aria-pressed="true"] {
+        border-color: var(--accent-line);
+        background: var(--accent-soft);
+        color: var(--text);
+      }
+
       .filter-wrap {
         padding: 12px 14px 6px;
       }
@@ -287,6 +306,41 @@
         color: var(--text-faint);
         font-size: 12px;
         line-height: 1.6;
+      }
+
+      .attention-intro {
+        padding-top: 8px;
+        padding-bottom: 8px;
+      }
+      .attention-actions {
+        display: flex;
+        gap: 6px;
+        padding: 0 6px 6px;
+      }
+      .attention-actions button {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 5px 8px;
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .attention-actions button:hover {
+        border-color: var(--accent-line);
+        color: var(--text);
+      }
+      .attention-status {
+        padding: 6px 8px 10px;
+        color: var(--text-faint);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+      .attention-status.error {
+        color: var(--danger);
+      }
+      .attention-card .name {
+        padding-right: 0;
+        white-space: normal;
+        overflow-wrap: anywhere;
       }
 
       /* ---- main ----------------------------------------------------------- */
@@ -1177,7 +1231,11 @@
           </div>
           <div class="tagline">live coordination log</div>
         </div>
-        <div class="filter-wrap">
+        <div class="sidebar-modes" role="group" aria-label="Sidebar view">
+          <button id="rooms-mode" type="button" aria-pressed="true">Rooms</button>
+          <button id="attention-mode" type="button" aria-pressed="false">Attention</button>
+        </div>
+        <div id="room-filter-wrap" class="filter-wrap">
           <input
             id="filter"
             type="search"
@@ -1320,6 +1378,7 @@
       const POLL_MS = 1500;
       const ROOMS_MS = 30000;
       const PAGE = 400;
+      const ATTENTION_PAGE = 50;
       const MAX_RENDERED_MESSAGES = 2400;
       const TRIM_RENDERED_TO = 1600;
       // A full wire page is at most about 2 MB, so this keeps multiple pages
@@ -1331,7 +1390,8 @@
 
       const el = {};
       for (const id of [
-        "live-dot", "filter", "rooms", "mobile-title", "rooms-toggle",
+        "live-dot", "rooms-mode", "attention-mode", "room-filter-wrap",
+        "filter", "rooms", "mobile-title", "rooms-toggle",
         "room-head", "room-name", "room-desc", "room-stats",
         "pinned", "pinned-preview", "pinned-body",
         "handoff", "handoff-info", "handoff-open",
@@ -1363,6 +1423,18 @@
         roomFilterQuery: "",
         roomFilterPending: false,
         roomFilterFailed: false,
+        sidebarMode: "rooms",
+        attentionRows: [],
+        attentionNextAfter: null,
+        attentionPage: 0,
+        attentionLoaded: false,
+        attentionLoading: false,
+        attentionError: "",
+        attentionSizeTrimmed: false,
+        attentionGeneration: 0,
+        attentionController: null,
+        attentionNavigationGeneration: 0,
+        attentionScrollToTop: false,
         seen: {},
         replyTo: null, // { seq, label } the composer is replying to
         sending: false,
@@ -1901,6 +1973,11 @@
       let firstRoomsRender = true;
 
       function renderRooms() {
+        if (state.sidebarMode === "attention") {
+          renderAttention();
+          return;
+        }
+        el.rooms.setAttribute("aria-label", "Rooms");
         const filterText = el.filter.value.trim();
         const q = filterText.toLowerCase();
         const scroll = el.rooms.scrollTop;
@@ -2143,6 +2220,248 @@
           }
         } finally {
           state.loadingRooms = false;
+        }
+      }
+
+      function attentionPastFact(seconds) {
+        if (!Number.isSafeInteger(seconds)) return "time unavailable";
+        if (seconds < 0) return "timestamp is in the future";
+        if (seconds < 60) return "less than 1 minute ago";
+        if (seconds < 3600) return Math.floor(seconds / 60) + " minutes ago";
+        if (seconds < 86400) return Math.floor(seconds / 3600) + " hours ago";
+        return Math.floor(seconds / 86400) + " days ago";
+      }
+
+      function attentionOldestFact(oldestUnix) {
+        if (!Number.isSafeInteger(oldestUnix) || oldestUnix < 0) {
+          return "time unavailable";
+        }
+        return attentionPastFact(Math.floor(Date.now() / 1000) - oldestUnix);
+      }
+
+      function validAttentionCursor(cursor) {
+        return !!cursor &&
+          Number.isSafeInteger(cursor.oldest_unix) && cursor.oldest_unix >= 0 &&
+          typeof cursor.agent_id === "string" && cursor.agent_id.length >= 1 &&
+          cursor.agent_id.length <= 200 &&
+          ![...cursor.agent_id].some((character) => {
+            const code = character.charCodeAt(0);
+            return code <= 0x1f || code === 0x7f;
+          }) &&
+          Number.isSafeInteger(cursor.room_id) && cursor.room_id >= 1;
+      }
+
+      function validAttentionRow(row) {
+        return !!row &&
+          typeof row.agent_id === "string" && row.agent_id.length >= 1 &&
+          typeof row.room_name === "string" &&
+          Number.isSafeInteger(row.room_id) && row.room_id >= 1 &&
+          Number.isSafeInteger(row.directed_unread) && row.directed_unread >= 1 &&
+          Number.isSafeInteger(row.oldest_seq) && row.oldest_seq >= 1 &&
+          Number.isSafeInteger(row.oldest_unix) && row.oldest_unix >= 0 &&
+          (row.idle_seconds === null || Number.isSafeInteger(row.idle_seconds)) &&
+          Number.isSafeInteger(row.last_read_seq) && row.last_read_seq >= 0;
+      }
+
+      function renderAttention() {
+        const scroll = state.attentionScrollToTop ? 0 : el.rooms.scrollTop;
+        state.attentionScrollToTop = false;
+        el.rooms.textContent = "";
+        el.rooms.setAttribute("aria-label", "Pending directed attention");
+
+        const intro = document.createElement("div");
+        intro.className = "side-note attention-intro";
+        intro.textContent =
+          "Unread mentions and replies for present participants. Read messages and other coordination state are outside this view.";
+        el.rooms.append(intro);
+
+        const actions = document.createElement("div");
+        actions.className = "attention-actions";
+        const refresh = document.createElement("button");
+        refresh.type = "button";
+        refresh.textContent = state.attentionLoaded ? "Refresh" : "Load";
+        refresh.disabled = state.attentionLoading;
+        refresh.addEventListener("click", () => loadAttentionPage(true));
+        actions.append(refresh);
+        if (state.attentionNextAfter) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.textContent = "Next page";
+          more.disabled = state.attentionLoading;
+          more.addEventListener("click", () => loadAttentionPage(false));
+          actions.append(more);
+        }
+        el.rooms.append(actions);
+
+        const status = document.createElement("div");
+        status.className = "attention-status";
+        if (state.attentionError) {
+          status.classList.add("error");
+          status.textContent = state.attentionError;
+        } else if (state.attentionLoading) {
+          status.textContent = "Loading one bounded live page...";
+        } else if (!state.attentionLoaded) {
+          status.textContent = "Open this view or press Load to query current unread state.";
+        } else if (state.attentionRows.length === 0 && state.attentionPage > 1) {
+          status.textContent =
+            "No rows remain beyond this live cursor. Refresh from the first page. This does not mean all work is complete.";
+        } else if (state.attentionRows.length === 0) {
+          status.textContent =
+            "No unread directed messages for present participants. This does not mean all work is complete.";
+        } else if (state.attentionNextAfter) {
+          const reason = state.attentionSizeTrimmed
+            ? " because the response reached its size limit"
+            : "";
+          status.textContent =
+            `Page ${state.attentionPage} is partial${reason}; more live rows are available. ` +
+            "Rows can move while messages are read or posted.";
+        } else {
+          status.textContent =
+            `Page ${state.attentionPage} has no later rows in this live sweep. ` +
+            "This does not mean all work is complete.";
+        }
+        el.rooms.append(status);
+
+        for (const row of state.attentionRows) {
+          const card = document.createElement("button");
+          card.type = "button";
+          card.className = "room-card attention-card";
+          card.title = `Open ${row.room_name} at message #${row.oldest_seq}`;
+
+          const name = document.createElement("div");
+          name.className = "name";
+          name.textContent = row.agent_id;
+          card.append(name);
+
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent = row.room_name;
+          card.append(meta);
+
+          const facts = document.createElement("div");
+          facts.className = "desc";
+          const count = `${row.directed_unread} directed unread`;
+          const oldest = `oldest unread ${attentionOldestFact(row.oldest_unix)}`;
+          const listener = row.idle_seconds === null
+            ? "listener activity time unavailable"
+            : `listener activity ${attentionPastFact(row.idle_seconds)}`;
+          facts.textContent = `${count}; ${oldest}; ${listener}`;
+          card.append(facts);
+          card.addEventListener("click", () => openAttentionRow(row));
+          el.rooms.append(card);
+        }
+        el.rooms.scrollTop = scroll;
+      }
+
+      async function loadAttentionPage(reset) {
+        if (!reset && (state.attentionLoading || !state.attentionNextAfter)) return;
+        if (reset) {
+          state.attentionGeneration += 1;
+          state.attentionController?.abort();
+        }
+        const generation = state.attentionGeneration;
+        const cursor = reset ? null : state.attentionNextAfter;
+        const controller = new AbortController();
+        state.attentionController = controller;
+        state.attentionLoading = true;
+        state.attentionError = "";
+        renderAttention();
+        let url = `/api/attention?limit=${ATTENTION_PAGE}`;
+        if (cursor) {
+          url += `&after_oldest_unix=${cursor.oldest_unix}` +
+            `&after_agent_id=${encodeURIComponent(cursor.agent_id)}` +
+            `&after_room_id=${cursor.room_id}`;
+        }
+        try {
+          const data = await requestJson(url, {}, controller);
+          if (generation !== state.attentionGeneration) return;
+          if (data.error) throw new Error(data.error);
+          if (!Array.isArray(data.pending) || !data.pending.every(validAttentionRow)) {
+            throw new Error("the server returned invalid attention rows");
+          }
+          const truncated = data.truncated === true;
+          const sizeTrimmed = data.size_trimmed === true;
+          if (
+            (truncated && !validAttentionCursor(data.next_after)) ||
+            (!truncated && data.next_after !== undefined) ||
+            (sizeTrimmed && !truncated)
+          ) {
+            throw new Error("the server returned an invalid attention cursor");
+          }
+          // Replace, do not append: browser memory remains one page regardless
+          // of database size. Next page continues the bounded live sweep.
+          state.attentionRows = data.pending;
+          state.attentionNextAfter = truncated ? data.next_after : null;
+          state.attentionSizeTrimmed = sizeTrimmed;
+          state.attentionPage = reset ? 1 : state.attentionPage + 1;
+          state.attentionLoaded = true;
+          state.attentionScrollToTop = true;
+        } catch (error) {
+          if (generation !== state.attentionGeneration || controller.signal.aborted) return;
+          state.attentionError =
+            "Could not load directed attention. Existing rows may be stale. " +
+            String((error && error.message) || error);
+        } finally {
+          if (generation === state.attentionGeneration) {
+            if (state.attentionController === controller) {
+              state.attentionController = null;
+            }
+            state.attentionLoading = false;
+            if (state.sidebarMode === "attention") renderAttention();
+          }
+        }
+      }
+
+      async function openAttentionRow(row) {
+        const generation = ++state.attentionNavigationGeneration;
+        try {
+          const data = await fetchJson(`/api/room?id=${row.room_id}`);
+          if (
+            generation !== state.attentionNavigationGeneration ||
+            state.sidebarMode !== "attention"
+          ) return;
+          if (data.error) throw new Error(data.error);
+          if (!data.room) {
+            state.attentionError =
+              "That room no longer exists. Refresh the attention view.";
+            renderAttention();
+            return;
+          }
+          setSidebarMode("rooms");
+          openRoom(data.room);
+          void jumpToSeq(row.oldest_seq);
+        } catch (error) {
+          if (
+            generation !== state.attentionNavigationGeneration ||
+            state.sidebarMode !== "attention"
+          ) return;
+          state.attentionError =
+            "Could not open the selected room. " +
+            String((error && error.message) || error);
+          renderAttention();
+        }
+      }
+
+      function setSidebarMode(mode) {
+        if (mode !== "rooms" && mode !== "attention") return;
+        if (mode === "rooms") {
+          state.attentionGeneration += 1;
+          state.attentionNavigationGeneration += 1;
+          state.attentionController?.abort();
+          state.attentionController = null;
+          state.attentionLoading = false;
+        }
+        state.sidebarMode = mode;
+        el.roomFilterWrap.hidden = mode !== "rooms";
+        el.roomsMode.setAttribute("aria-pressed", String(mode === "rooms"));
+        el.attentionMode.setAttribute("aria-pressed", String(mode === "attention"));
+        if (mode === "attention") {
+          renderAttention();
+          if (!state.attentionLoaded && !state.attentionLoading) {
+            void loadAttentionPage(true);
+          }
+        } else {
+          renderRooms();
         }
       }
 
@@ -3868,6 +4187,8 @@
         } catch {}
       });
       el.filter.addEventListener("input", filterRooms);
+      el.roomsMode.addEventListener("click", () => setSidebarMode("rooms"));
+      el.attentionMode.addEventListener("click", () => setSidebarMode("attention"));
       el.roomsToggle.addEventListener("click", () =>
         document.body.classList.toggle("show-rooms"),
       );
