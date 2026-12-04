@@ -2544,6 +2544,11 @@
             // the server cut short for SIZE (trimmed) proves nothing about
             // history and must not disable the gap guard.
             state.noOlderHistory = rows.length < PAGE && !data.trimmed;
+            const replyTo = state.replyTo;
+            if (
+              state.noOlderHistory && replyTo &&
+              !rows.some((message) => message.seq === replyTo.seq)
+            ) withdrawMissingReply(room, replyTo);
             updateOlderButton();
             computeGap();
             if (rows.length === 0) {
@@ -2961,6 +2966,18 @@
         renderReplyTarget();
       }
 
+      function withdrawMissingReply(room, replyTo) {
+        if (!replyTo) return false;
+        if (state.draftReplies[room.id] === replyTo) {
+          delete state.draftReplies[room.id];
+        }
+        if (!sameRoom(room) || state.replyTo !== replyTo) return false;
+        clearReply();
+        el.composeError.textContent =
+          `reply target #${replyTo.seq} no longer exists; choose another message or send again without a reply`;
+        return true;
+      }
+
       async function joinCurrent() {
         if (el.joinBtn.disabled) return;
         const room = state.current;
@@ -3256,7 +3273,19 @@
             updateJump();
           }
         } catch (e) {
-          if (sameView(room, epoch)) el.composeError.textContent = e.message;
+          const replyMissing =
+            replyToSeq !== null && e?.httpStatus === 400 &&
+            e.message === `reply_to_seq ${replyToSeq} does not exist in this room`;
+          let replyWithdrawn = false;
+          if (replyMissing) {
+            if (state.pendingSends[room.id] === pending) {
+              delete state.pendingSends[room.id];
+            }
+            replyWithdrawn = withdrawMissingReply(room, replyTo);
+          }
+          if (sameView(room, epoch) && !replyWithdrawn) {
+            el.composeError.textContent = e.message;
+          }
         } finally {
           state.sending = false;
           el.send.disabled = false;

@@ -297,6 +297,8 @@ function makeSendHarness(postJson) {
     results: {}, deleteConfirm: {},
   };
   const loads = [];
+  const sameRoom = (candidate) => candidate.id === state.current?.id;
+  const clearReply = () => { state.replyTo = null; };
   const bindings = {
     state,
     el,
@@ -304,14 +306,20 @@ function makeSendHarness(postJson) {
     joinedHere: () => true,
     identity: () => agentId,
     postJson,
-    sameRoom: (candidate) => candidate.id === state.current?.id,
+    sameRoom,
     sameView: (candidate, epoch) => candidate.id === state.current?.id && epoch === state.roomEpoch,
     autosize() {},
-    clearReply: () => { state.replyTo = null; },
+    clearReply,
     exitSearch: () => { state.searchMode = false; },
     updateJump() {},
     loadNew: (initial) => loads.push(initial),
   };
+  bindings.withdrawMissingReply = compile(
+    "withdrawMissingReply",
+    "function withdrawMissingReply(",
+    "async function joinCurrent()",
+    bindings,
+  );
   const sendMessage = compile("sendMessage", "async function sendMessage()", "function autosize()", bindings);
   const openRoom = compile("openRoom", "function openRoom(room)", "// The recurring sidebar list", {
     ...bindings,
@@ -363,6 +371,51 @@ test("a successful old-identity send preserves the new identity's composer", asy
   await sending;
   expect(h.el.composeText.value).toBe("First message");
   expect(h.state.drafts[1]).toBe("First message");
+});
+
+test("a missing reply rejection preserves the draft and permits an explicit unthreaded retry", async () => {
+  const payloads = [];
+  const h = makeSendHarness(async (_url, payload) => {
+    payloads.push(payload);
+    if (payloads.length === 1) {
+      throw Object.assign(
+        new Error("reply_to_seq 7 does not exist in this room"),
+        { httpStatus: 400 },
+      );
+    }
+    return { seq: 9 };
+  });
+  h.state.draftReplies[1] = h.reply;
+
+  await h.sendMessage();
+  expect(h.el.composeText.value).toBe("First message");
+  expect(h.state.drafts[1]).toBe("First message");
+  expect(h.state.replyTo).toBeNull();
+  expect(h.state.draftReplies[1]).toBeUndefined();
+  expect(h.state.pendingSends[1]).toBeUndefined();
+  expect(h.el.composeError.textContent).toContain("choose another message");
+
+  await h.sendMessage();
+  expect(payloads[1].reply_to_seq).toBeNull();
+  expect(payloads[1].client_message_id).not.toBe(payloads[0].client_message_id);
+});
+
+test("a missing reply rejection does not erase a newer reply choice", async () => {
+  const response = deferred();
+  const h = makeSendHarness(() => response.promise);
+  h.state.draftReplies[1] = h.reply;
+  const sending = h.sendMessage();
+  const replacement = { seq: 8, label: "replacement reply" };
+  h.state.replyTo = replacement;
+  h.state.draftReplies[1] = replacement;
+  response.reject(Object.assign(
+    new Error("reply_to_seq 7 does not exist in this room"),
+    { httpStatus: 400 },
+  ));
+  await sending;
+  expect(h.state.replyTo).toBe(replacement);
+  expect(h.state.draftReplies[1]).toBe(replacement);
+  expect(h.el.composeText.value).toBe("First message");
 });
 
 test.each([false, true])("an edited follow-up keeps the same reply target offscreen=%s", async (offscreen) => {
@@ -483,18 +536,24 @@ test("requestJson preserves HTTP status when an error response is not JSON", asy
 function makeReadHarness() {
   const replies = [];
   const calls = [];
+  let response = { messages: [] };
   const state = {
     current: { id: 1 }, roomEpoch: 1, marker: 0, markerIdent: "human-reader-1",
     msgs: [{ seq: 400 }], lastReadSent: 0, follow: true, searchMode: false,
     historicalWindow: false,
-    noOlderHistory: true, gap: false,
+    noOlderHistory: true, gap: false, replyTo: null, draftReplies: {},
   };
-  const el = { markall: {}, older: { classList: { toggle() {} } } };
+  const el = {
+    markall: {}, older: { classList: { toggle() {} } },
+    msgs: { textContent: "" }, composeError: { textContent: "" },
+  };
   let agentId = state.markerIdent;
   const bindings = {
     state, el, joinedHere: () => true, identity: () => agentId,
     document: { visibilityState: "visible" }, nearBottom: () => true,
+    sameRoom: (room) => room.id === state.current?.id,
     sameView: (room, epoch) => room.id === state.current?.id && epoch === state.roomEpoch,
+    clearReply: () => { state.replyTo = null; },
     postJson: (url, payload) => {
       const result = deferred();
       calls.push({ url, payload });
@@ -502,6 +561,12 @@ function makeReadHarness() {
       return result.promise;
     },
   };
+  bindings.withdrawMissingReply = compile(
+    "withdrawMissingReply",
+    "function withdrawMissingReply(",
+    "async function joinCurrent()",
+    bindings,
+  );
   const computeGap = compile("computeGap", "function computeGap()", "async function fetchMarker()", bindings);
   bindings.computeGap = computeGap;
   let maybeMarkRead;
@@ -514,8 +579,10 @@ function makeReadHarness() {
   maybeMarkRead = compile("maybeMarkRead", "function maybeMarkRead()", "function noteSeen()", bindings);
   const loadNew = compile("loadNew", "async function loadNew(initial)", "async function loadOlder()", {
     ...bindings, maybeMarkRead, PAGE: 400,
-    fetchJson: async () => ({ messages: [] }), noteOk() {}, noteFail() {},
-    fetchMarker() {},
+    fetchJson: async () => response, noteOk() {}, noteFail() {}, fetchMarker() {},
+    appendMsgs: (rows) => state.msgs.push(...rows), updateOlderButton() {},
+    showPlaceholder() {}, hidePlaceholder() {}, requestAnimationFrame() {},
+    scrollBottom() {}, noteSeen() {}, updateJump() {},
   });
   let markAll;
   const markall = { addEventListener: (_event, handler) => { markAll = handler; } };
@@ -526,8 +593,41 @@ function makeReadHarness() {
   return { state, replies, calls, acknowledgeTruncated, maybeMarkRead,
     markAll: () => markAll(), computeGap, loadNew,
     document: bindings.document,
+    setResponse: (next) => { response = next; },
     changeIdentity: (id) => { agentId = id; } };
 }
+
+test("a complete initial reload withdraws a reply target absent from retained history", async () => {
+  const h = makeReadHarness();
+  const reply = { seq: 1, label: "pruned parent" };
+  h.state.replyTo = reply;
+  h.state.draftReplies[1] = reply;
+  h.setResponse({ messages: [{ seq: 2 }], trimmed: false });
+  await h.loadNew(true);
+  expect(h.state.noOlderHistory).toBe(true);
+  expect(h.state.replyTo).toBeNull();
+  expect(h.state.draftReplies[1]).toBeUndefined();
+  expect(h.state.msgs).toEqual([{ seq: 2 }]);
+});
+
+test.each(["present", "full", "byte-trimmed"])(
+  "an initial %s page preserves a reply target whose absence is not proved",
+  async (kind) => {
+    const h = makeReadHarness();
+    const reply = { seq: 1, label: "retained parent" };
+    h.state.replyTo = reply;
+    h.state.draftReplies[1] = reply;
+    const messages = kind === "present"
+      ? [{ seq: 1 }, { seq: 2 }]
+      : kind === "full"
+        ? Array.from({ length: 400 }, (_, index) => ({ seq: index + 2 }))
+        : [{ seq: 2 }];
+    h.setResponse({ messages, trimmed: kind === "byte-trimmed" });
+    await h.loadNew(true);
+    expect(h.state.replyTo).toBe(reply);
+    expect(h.state.draftReplies[1]).toBe(reply);
+  },
+);
 
 test("successful quiet polling retries a failed read and stops after its acknowledgement", async () => {
   const h = makeReadHarness();
@@ -1014,6 +1114,44 @@ test("HTTP post idempotency matches the exact payload and precedes pruned-parent
   expect(retried.status).toBe(200);
   expect(retried.data.seq).toBe(first.data.seq);
   expect(store.db.prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND client_message_id = ?").get(room, clientMessageId).c).toBe(1);
+});
+
+test("the real missing-parent response withdraws the viewer target without losing its draft", async () => {
+  const parent = await post("/api/post", {
+    room,
+    agent_id: human,
+    body: `parent-${randomUUID()}`,
+  });
+  expect(parent.status).toBe(200);
+  const reply = { seq: parent.data.seq, label: "removed parent" };
+  const body = `unsent-reply-${randomUUID()}`;
+  const requestJson = makeRequests((url, options) => fetch(base + url, options));
+  const h = makeSendHarness((url, payload) => requestJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }));
+  h.changeIdentity(human);
+  h.state.current = { id: room };
+  h.state.replyTo = reply;
+  h.state.draftReplies[room] = reply;
+  h.state.drafts[room] = body;
+  h.state.draftRevisions[room] = 0;
+  h.el.composeText.value = body;
+  store.db.prepare("DELETE FROM messages WHERE room_id = ? AND seq = ?").run(
+    room,
+    parent.data.seq,
+  );
+
+  await h.sendMessage();
+  expect(h.state.replyTo).toBeNull();
+  expect(h.el.composeText.value).toBe(body);
+  expect(h.state.drafts[room]).toBe(body);
+  expect(h.el.composeError.textContent).toContain("choose another message");
+  expect(
+    store.db.prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND body = ?")
+      .get(room, body).c,
+  ).toBe(0);
 });
 
 test.each([null, "", 42, "x".repeat(201), "bad\u0001key", "bad\ud800key"])("invalid HTTP post key %j is rejected", async (client_message_id) => {
