@@ -3330,12 +3330,19 @@ server.registerTool(
   {
     title: "Delete room",
     description:
-      "Permanently delete a room (by id or name) and ALL related data " +
+      "Permanently delete a room by its immutable numeric id and ALL related data " +
       "(messages, memberships, read positions, claims). Requires " +
       "confirm=true. Destructive, not reversible, unauthenticated: any caller " +
-      "can delete any room. Returns the removed counts.",
+      "can delete any room. Name-based deletion is refused so retrying an " +
+      "uncertain request cannot delete a new room that reused the name. " +
+      "Returns the removed counts.",
     inputSchema: z.object({
-      room: z.string().min(1).max(500).describe("Room id or name to delete"),
+      room: z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .describe("Immutable numeric room id to delete"),
       confirm: z
         .boolean()
         .describe("Must be true; a guard against accidental deletion"),
@@ -3345,8 +3352,8 @@ server.registerTool(
     try {
       touchSession();
       const { agentId } = requirePersona();
-      const target = store.resolveRoom(room);
-      if (!target) return fail(`no room "${room}"`);
+      const target = store.getRoom(room);
+      if (!target) return fail(`no room id ${room}`);
       if (confirm !== true) {
         return fail(`pass confirm:true to delete room ${target.id} ("${target.name}")`);
       }

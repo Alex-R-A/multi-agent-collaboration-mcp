@@ -445,7 +445,7 @@ test("cancelled delete_room cannot start after writer contention", async () => {
     );
     blocker.exec("BEGIN IMMEDIATE");
     const deleteId = fixture.client.request("delete_room", {
-      room: "contended-room",
+      room: fixture.roomId,
       confirm: true,
     });
     await sleep(250);
@@ -488,6 +488,56 @@ test("cancelled delete_room cannot start after writer contention", async () => {
       blocker.exec("ROLLBACK");
     } catch {}
     blocker.close();
+    await disposeFixture(fixture);
+  }
+});
+
+test("delete_room retry cannot retarget a same-name room incarnation", async () => {
+  const fixture = await createFixture();
+  try {
+    const byNameId = fixture.client.request("delete_room", {
+      room: "contended-room",
+      confirm: true,
+    });
+    const byName = await fixture.client.waitFor(byNameId);
+    expect(byName.result?.isError).toBe(true);
+    expect(byName.result?.content?.[0]?.text).toContain("Invalid arguments");
+    expect(fixture.store.getRoom(fixture.roomId)?.name).toBe("contended-room");
+
+    const first = await fixture.client.call("delete_room", {
+      room: fixture.roomId,
+      confirm: true,
+    });
+    expect(first.isError).toBe(false);
+    expect(first.data.deleted_room).toBe(fixture.roomId);
+
+    const replacement = fixture.store.createRoom(
+      "contended-room",
+      null,
+      null,
+      "peer",
+    );
+    fixture.store.joinRoom(replacement.id, "peer", {});
+    const message = fixture.store.postMessage(
+      replacement.id,
+      "peer",
+      "replacement work",
+      "text",
+      null,
+      null,
+      null,
+    );
+
+    const replay = await fixture.client.call("delete_room", {
+      room: fixture.roomId,
+      confirm: true,
+    });
+    expect(replay.isError).toBe(true);
+    expect(fixture.store.getRoom(replacement.id)?.name).toBe("contended-room");
+    expect(fixture.store.getMessage(replacement.id, message.seq)?.content).toBe(
+      "replacement work",
+    );
+  } finally {
     await disposeFixture(fixture);
   }
 });
