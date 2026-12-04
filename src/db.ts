@@ -54,6 +54,9 @@ const MAX_CATCH_UP_REQUEST_KEY_CHARS = 4_000;
 export const MAX_PRUNE_OPERATION_ID_CHARS = 128;
 const MAX_PRUNE_REQUEST_KEY_CHARS = 1_000;
 const MAX_PRUNE_RESULT_CHARS = 1_000;
+export const MAX_MARK_READ_OPERATION_ID_CHARS = 128;
+const MAX_MARK_READ_REQUEST_KEY_CHARS = 1_000;
+const MAX_MARK_READ_RESULT_CHARS = 1_000;
 
 function requireIntegerInRange(
   value: number,
@@ -680,6 +683,18 @@ export type PruneDelivery = {
   requestKey: string;
 };
 
+export type MarkReadResult = {
+  previous: number;
+  new: number;
+  latest: number;
+};
+
+export type MarkReadDelivery = {
+  operationId: string;
+  acknowledgeOperationId?: string;
+  requestKey: string;
+};
+
 /** An inbox entry: a message plus the room it lives in. */
 export type MentionRow = MessageRow & { room_id: number; room_name: string };
 
@@ -1238,6 +1253,23 @@ export class ChatStore {
         CHECK (length(request_key) BETWEEN 1 AND ${MAX_PRUNE_REQUEST_KEY_CHARS}
                AND instr(request_key, char(0)) = 0),
         CHECK (length(result_json) BETWEEN 1 AND ${MAX_PRUNE_RESULT_CHARS}
+               AND json_valid(result_json))
+      );
+
+      -- One unacknowledged mark_read result per persona. The row and cursor
+      -- update commit together. It survives room deletion so an exact retry
+      -- cannot be mistaken for a new command against a different active room.
+      CREATE TABLE IF NOT EXISTS mark_read_replays (
+        agent_id      TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        room_id       INTEGER NOT NULL,
+        operation_id  TEXT NOT NULL,
+        request_key   TEXT NOT NULL,
+        result_json   TEXT NOT NULL,
+        CHECK (length(operation_id) BETWEEN 1 AND ${MAX_MARK_READ_OPERATION_ID_CHARS}
+               AND instr(operation_id, char(0)) = 0),
+        CHECK (length(request_key) BETWEEN 1 AND ${MAX_MARK_READ_REQUEST_KEY_CHARS}
+               AND instr(request_key, char(0)) = 0),
+        CHECK (length(result_json) BETWEEN 1 AND ${MAX_MARK_READ_RESULT_CHARS}
                AND json_valid(result_json))
       );
 
@@ -2051,6 +2083,9 @@ export class ChatStore {
       .prepare("DELETE FROM catch_up_replays WHERE agent_id = ?")
       .run(agentId);
     this.db.prepare("DELETE FROM prune_replays WHERE agent_id = ?").run(agentId);
+    this.db
+      .prepare("DELETE FROM mark_read_replays WHERE agent_id = ?")
+      .run(agentId);
   }
 
   /**
@@ -4562,17 +4597,52 @@ export class ChatStore {
     };
   }
 
+  /** Read a pending mark_read result before resolving the active room. */
+  markReadReplay(
+    agentId: string,
+    operationId: string,
+  ): { room_id: number; request_key: string; result: MarkReadResult } | null {
+    assertStorable(operationId, "mark_read operation_id");
+    assertMaxLen(
+      operationId,
+      "mark_read operation_id",
+      MAX_MARK_READ_OPERATION_ID_CHARS,
+    );
+    if (operationId.length === 0) {
+      throw new Error("mark_read operation_id must not be empty");
+    }
+    this.requireLive(agentId);
+    const row = this.db
+      .prepare(
+        `SELECT room_id, request_key, result_json
+           FROM mark_read_replays
+          WHERE agent_id = ? AND operation_id = ?`,
+      )
+      .get(agentId, operationId) as
+      | { room_id: number; request_key: string; result_json: string }
+      | undefined;
+    return row === undefined
+      ? null
+      : {
+          room_id: row.room_id,
+          request_key: row.request_key,
+          result: JSON.parse(row.result_json) as MarkReadResult,
+        };
+  }
+
   /**
    * Set the read marker without returning messages. `seq` omitted jumps to the
    * latest message (skip backlog); a value sets the marker to that point,
    * clamped to [0, latest]. A lower value re-exposes those messages to catch_up.
-   * Returns the previous and new marker plus the room's latest seq.
+   * Transport callers supply delivery metadata so the result and cursor update
+   * commit atomically; synchronous in-process callers may pass null.
    */
   markRead(
     roomId: number,
     agentId: string,
     seq?: number,
-  ): { previous: number; new: number; latest: number } {
+    delivery: MarkReadDelivery | null = null,
+  ): MarkReadResult {
     if (seq !== undefined) {
       requireIntegerInRange(
         seq,
@@ -4581,10 +4651,85 @@ export class ChatStore {
         Number.MAX_SAFE_INTEGER,
       );
     }
+    if (delivery !== null) {
+      for (const [field, value, max] of [
+        [
+          "mark_read operation_id",
+          delivery.operationId,
+          MAX_MARK_READ_OPERATION_ID_CHARS,
+        ],
+        [
+          "mark_read request key",
+          delivery.requestKey,
+          MAX_MARK_READ_REQUEST_KEY_CHARS,
+        ],
+        ...(delivery.acknowledgeOperationId === undefined
+          ? []
+          : ([
+              [
+                "mark_read ack_operation_id",
+                delivery.acknowledgeOperationId,
+                MAX_MARK_READ_OPERATION_ID_CHARS,
+              ],
+            ] as const)),
+      ] as const) {
+        assertStorable(value, field);
+        assertMaxLen(value, field, max);
+        if (value.length === 0) throw new Error(`${field} must not be empty`);
+      }
+      if (delivery.acknowledgeOperationId === delivery.operationId) {
+        throw new Error(
+          "mark_read operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
+    }
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       // Advancing a marker requires presence and reports the prior cursor.
       const previous = this.requirePresent(roomId, agentId).last_read_seq;
+      const pending = this.db
+        .prepare(
+          `SELECT room_id, operation_id, request_key, result_json
+             FROM mark_read_replays WHERE agent_id = ?`,
+        )
+        .get(agentId) as
+        | {
+            room_id: number;
+            operation_id: string;
+            request_key: string;
+            result_json: string;
+          }
+        | undefined;
+      if (pending) {
+        if (delivery === null) {
+          throw new Error(
+            `mark_read operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it through the MCP tool or acknowledge it before another mark_read",
+          );
+        }
+        if (pending.operation_id === delivery.operationId) {
+          if (
+            pending.room_id !== roomId ||
+            pending.request_key !== delivery.requestKey
+          ) {
+            throw new Error(
+              "mark_read operation_id was already used with different arguments",
+            );
+          }
+          return JSON.parse(pending.result_json) as MarkReadResult;
+        }
+        if (delivery.acknowledgeOperationId !== pending.operation_id) {
+          throw new Error(
+            `mark_read operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+          );
+        }
+        this.db
+          .prepare(
+            "DELETE FROM mark_read_replays WHERE agent_id = ? AND operation_id = ?",
+          )
+          .run(agentId, pending.operation_id);
+      }
       const { latest } = this.db
         .prepare(
           "SELECT COALESCE(MAX(seq), 0) AS latest FROM messages WHERE room_id = ?",
@@ -4593,7 +4738,29 @@ export class ChatStore {
       const target =
         seq === undefined ? latest : Math.max(0, Math.min(seq, latest));
       this.setCursor(roomId, agentId, target);
-      return { previous, new: target, latest };
+      const result = { previous, new: target, latest };
+      if (delivery !== null) {
+        const resultJson = JSON.stringify(result);
+        if (resultJson.length > MAX_MARK_READ_RESULT_CHARS) {
+          throw new Error(
+            "mark_read replay result exceeded the bounded result limit",
+          );
+        }
+        this.db
+          .prepare(
+            `INSERT INTO mark_read_replays
+               (agent_id, room_id, operation_id, request_key, result_json)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            agentId,
+            roomId,
+            delivery.operationId,
+            delivery.requestKey,
+            resultJson,
+          );
+      }
+      return result;
     });
     return tx.immediate();
   }

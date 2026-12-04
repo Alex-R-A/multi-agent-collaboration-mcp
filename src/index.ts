@@ -38,6 +38,7 @@ import {
   MAX_CLIENT_MESSAGE_ID_CHARS,
   MAX_CROSSED_PREVIEW_CHARS,
   MAX_LIST_ROOMS,
+  MAX_MARK_READ_OPERATION_ID_CHARS,
   MAX_MESSAGE_BODY_BYTES,
   MAX_PRUNE_OPERATION_ID_CHARS,
   MAX_RECIPIENT_IDS,
@@ -251,7 +252,7 @@ const MANUAL = `OPERATING MANUAL
 ROUTING
 - catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Because own posts are never returned, the marker may normalize across an own-only suffix before the next peer row (so an empty page can still say advanced:true). room:<id|name> reads another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
 - my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id; by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
-- read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up).
+- read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
 
 IN-CALL WAIT
 - catch_up wait_seconds (0..${WAIT_CAP_SECONDS} effective max) blocks that one call until a message from another agent lands in the target room, then returns it and advances. The safe default max is 25s; an operator may set AGENT_CHAT_MAX_WAIT_SECONDS up to 120 only after measuring end-to-end behavior on that host. wait_seconds bounds the monotonic polling and advancing-lock deadline, not complete transport delivery: final read-only reporting, cleanup, and serialization can add time. On timeout: timed_out:true, call_again:true, rooms_with_unread. Normal hit/timeout responses carry waited_ms; cancellation/deletion errors may not.
@@ -1123,6 +1124,7 @@ const LIMITS = {
   crossed_preview_chars_max: MAX_CROSSED_PREVIEW_CHARS,
   client_message_id_max_chars: MAX_CLIENT_MESSAGE_ID_CHARS,
   catch_up_operation_id_max_chars: MAX_CATCH_UP_OPERATION_ID_CHARS,
+  mark_read_operation_id_max_chars: MAX_MARK_READ_OPERATION_ID_CHARS,
   prune_operation_id_max_chars: MAX_PRUNE_OPERATION_ID_CHARS,
   default_page_limits: {
     catch_up: 50,
@@ -3006,8 +3008,27 @@ server.registerTool(
       "Advance (or rewind) your read marker WITHOUT returning messages. Omit " +
       "`seq` to jump to the latest (skip the backlog); a lower `seq` " +
       "re-exposes messages to catch_up. Nothing is deleted; read_history " +
-      "still sees everything. Returns previous/new marker and the latest seq.",
+      "still sees everything. Generate a unique operation_id for a new mark; " +
+      "retry an uncertain response with the same id, then acknowledge an " +
+      "ack_required result on the next new mark.",
     inputSchema: z.object({
+      operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_MARK_READ_OPERATION_ID_CHARS)
+        .describe(
+          "Caller-generated opaque id for this logical marker change. Reuse " +
+            "it only to retry the exact same request after an uncertain response.",
+        ),
+      ack_operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_MARK_READ_OPERATION_ID_CHARS)
+        .optional()
+        .describe(
+          "The operation_id from the last mark_read response carrying " +
+            "ack_required:true. Supply it only with a new operation_id.",
+        ),
       seq: z
         .number()
         .int()
@@ -3016,11 +3037,43 @@ server.registerTool(
         .describe("Marker target; omit to jump to the latest message"),
     }).strict(),
   },
-  async ({ seq }) => {
+  async ({ operation_id, ack_operation_id, seq }) => {
     try {
       touchSession();
+      if (ack_operation_id === operation_id) {
+        return fail(
+          "mark_read operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
+      const requestKey = JSON.stringify({ seq: seq ?? null });
+      const { agentId: boundAgentId } = requirePersona();
+      const replay = store.markReadReplay(boundAgentId, operation_id);
+      if (replay !== null) {
+        if (replay.request_key !== requestKey) {
+          return fail(
+            "mark_read operation_id was already used with different arguments",
+          );
+        }
+        return ok({
+          room_id: replay.room_id,
+          operation_id,
+          ack_required: true,
+          ...replay.result,
+        });
+      }
       const { agentId, roomId } = requireActive();
-      return ok(store.markRead(roomId, agentId, seq));
+      return ok({
+        room_id: roomId,
+        operation_id,
+        ack_required: true,
+        ...store.markRead(roomId, agentId, seq, {
+          operationId: operation_id,
+          ...(ack_operation_id === undefined
+            ? {}
+            : { acknowledgeOperationId: ack_operation_id }),
+          requestKey,
+        }),
+      });
     } catch (e) {
       return failFrom(e);
     }

@@ -205,6 +205,93 @@ describe("ChatStore edge behavior", () => {
     });
   });
 
+  it("replays uncertain mark_read targets without consuming later arrivals", () => {
+    withStore((store) => {
+      const connectionId = randomUUID();
+      const identity = identifyPersona(store, "mark-replay-reader", connectionId);
+      const reader = identity.persona.id;
+      const writer = identifyPersona(store, "mark-replay-writer").persona.id;
+      const room = store.createRoom("mark-replay", null, null, reader);
+      store.joinRoom(room.id, reader);
+      store.joinRoom(room.id, writer);
+      const deliver = (operationId, seq, acknowledgeOperationId) =>
+        store.markRead(room.id, reader, seq, {
+          operationId,
+          requestKey: JSON.stringify({ seq: seq ?? null }),
+          ...(acknowledgeOperationId === undefined
+            ? {}
+            : { acknowledgeOperationId }),
+        });
+
+      store.postMessage(room.id, writer, "first", "text", null, null, null);
+      const first = deliver("mark-1", undefined);
+      expect(first).toEqual({ previous: 0, new: 1, latest: 1 });
+      store.postMessage(room.id, writer, "second", "text", null, null, null);
+      expect(() => store.markRead(room.id, reader)).toThrow(
+        /still unacknowledged/,
+      );
+      expect(deliver("mark-1", undefined)).toEqual(first);
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(1);
+      expect(() => deliver("mark-1", 0)).toThrow(/different arguments/);
+      expect(() => deliver("mark-2", 100)).toThrow(/still unacknowledged/);
+
+      const second = deliver("mark-2", 100, "mark-1");
+      expect(second).toEqual({ previous: 1, new: 2, latest: 2 });
+      store.postMessage(room.id, writer, "third", "text", null, null, null);
+      expect(deliver("mark-2", 100)).toEqual(second);
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(2);
+      expect(store.unreadProbe(room.id, reader)).toBe(1);
+      expect(
+        store.db
+          .prepare(
+            "SELECT operation_id FROM mark_read_replays WHERE agent_id = ?",
+          )
+          .get(reader),
+      ).toEqual({ operation_id: "mark-2" });
+
+      store.deleteRoom(room.id, reader);
+      expect(store.markReadReplay(reader, "mark-2")).toMatchObject({
+        room_id: room.id,
+        request_key: JSON.stringify({ seq: 100 }),
+        result: second,
+      });
+      expect(
+        store.retireConnection({ agentId: reader, connectionId }),
+      ).toBe(true);
+      expect(
+        store.db.prepare("SELECT count(*) AS n FROM mark_read_replays").get(),
+      ).toEqual({ n: 0 });
+    });
+  });
+
+  it("rolls back mark_read when persisting its replay fails", () => {
+    withStore((store) => {
+      const reader = identifyPersona(store, "mark-rollback-reader").persona.id;
+      const writer = identifyPersona(store, "mark-rollback-writer").persona.id;
+      const room = store.createRoom("mark-rollback", null, null, reader);
+      store.joinRoom(room.id, reader);
+      store.joinRoom(room.id, writer);
+      store.postMessage(room.id, writer, "unread", "text", null, null, null);
+      store.db.exec(`
+        CREATE TRIGGER reject_mark_read_replay
+        BEFORE INSERT ON mark_read_replays BEGIN
+          SELECT RAISE(ABORT, 'injected mark_read replay failure');
+        END;
+      `);
+
+      expect(() =>
+        store.markRead(room.id, reader, undefined, {
+          operationId: "rollback-mark",
+          requestKey: JSON.stringify({ seq: null }),
+        }),
+      ).toThrow(/injected mark_read replay failure/);
+      expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(0);
+      expect(
+        store.db.prepare("SELECT count(*) AS n FROM mark_read_replays").get(),
+      ).toEqual({ n: 0 });
+    });
+  });
+
   it("enforces direct recipient and room page limits before fetching or inserting rows", () => {
     withStore((store) => {
       const id = identifyPersona(store, "store-caps").persona.id;

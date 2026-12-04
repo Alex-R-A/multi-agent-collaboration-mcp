@@ -117,9 +117,11 @@ function mcpClient(env) {
 {
   const dir = mkdtempSync(join(tmpdir(), "aichat-strict-"));
   const DB = join(dir, "t.db");
+  let strictRoomId;
   {
     const s = new ChatStore(DB);
     const r = mkRoom(s, "strict", null, null).id;
+    strictRoomId = r;
     mkAgent(s, "other");
     s.joinRoom(r, "other", {});
     for (let i = 1; i <= 3; i++) {
@@ -129,7 +131,7 @@ function mcpClient(env) {
   }
   const c = mcpClient({ AGENT_CHAT_DB: DB });
   await c.init();
-  await c.call("identify_persona", {
+  const strictIdentity = await c.call("identify_persona", {
     brand: "strict",
     model: "schema-client",
     version: "1.0",
@@ -157,16 +159,66 @@ function mcpClient(env) {
     c.rejectedKeys(bogusEmpty, "room"),
     bogusEmpty,
   );
-  const legit = await c.call("mark_read", { seq: 2 });
+  const legit = await c.call("mark_read", {
+    operation_id: "v07-mark-1",
+    seq: 2,
+  });
   check("valid mark_read still works under strict schemas", legit.new === 2, legit);
   // `previous` must report the actual marker moved from.
-  const rewound = await c.call("mark_read", { seq: 1 });
+  const rewound = await c.call("mark_read", {
+    operation_id: "v07-mark-2",
+    ack_operation_id: "v07-mark-1",
+    seq: 1,
+  });
   check(
     "mark_read reports the marker it MOVED FROM, not a constant",
     legit.previous === 0 && legit.latest === 3 &&
       rewound.previous === 2 && rewound.new === 1,
     { first: legit, rewound },
   );
+
+  const writer = new ChatStore(DB);
+  writer.postMessage(strictRoomId, "other", "m4", "text", null, null, null);
+  const markLatest = await c.call("mark_read", {
+    operation_id: "v07-mark-3",
+    ack_operation_id: "v07-mark-2",
+  });
+  writer.postMessage(strictRoomId, "other", "m5", "text", null, null, null);
+  await c.call("create_room", { name: "mark-replay-other" });
+  await c.call("join_room", { room: "mark-replay-other" });
+  const markLatestRetry = await c.call("mark_read", {
+    operation_id: "v07-mark-3",
+  });
+  check(
+    "an uncertain no-seq mark_read replay stays on its first room and target",
+    markLatest.new === 4 && markLatest.latest === 4 &&
+      JSON.stringify(markLatestRetry) === JSON.stringify(markLatest) &&
+      markLatestRetry.room_id === strictRoomId &&
+      writer.getMembership(strictRoomId, strictIdentity.agent_id).last_read_seq === 4 &&
+      writer.unreadProbe(strictRoomId, strictIdentity.agent_id) === 1,
+    { markLatest, markLatestRetry },
+  );
+
+  await c.call("join_room", { room: "strict" });
+  const futureTarget = await c.call("mark_read", {
+    operation_id: "v07-mark-4",
+    ack_operation_id: "v07-mark-3",
+    seq: 100,
+  });
+  writer.postMessage(strictRoomId, "other", "m6", "text", null, null, null);
+  const futureTargetRetry = await c.call("mark_read", {
+    operation_id: "v07-mark-4",
+    seq: 100,
+  });
+  check(
+    "an uncertain future-seq mark_read replay does not consume a later arrival",
+    futureTarget.new === 5 && futureTarget.latest === 5 &&
+      JSON.stringify(futureTargetRetry) === JSON.stringify(futureTarget) &&
+      writer.getMembership(strictRoomId, strictIdentity.agent_id).last_read_seq === 5 &&
+      writer.unreadProbe(strictRoomId, strictIdentity.agent_id) === 1,
+    { futureTarget, futureTargetRetry },
+  );
+  writer.close();
 
   // --- the runtime's persona binding is sticky across joins --------------------
   // The old failure this replaces was a silent identity FORK on a later join.
