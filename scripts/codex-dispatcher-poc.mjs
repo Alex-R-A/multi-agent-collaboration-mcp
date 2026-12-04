@@ -2,9 +2,9 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, win32 } from "node:path";
 
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
@@ -74,6 +74,30 @@ function parseArgs(argv) {
   return args;
 }
 
+function windowsCodexTarget(env, args, nodePath = process.execPath, fileExists = existsSync) {
+  const pathValue = Object.entries(env ?? {})
+    .find(([key, value]) => key.toLowerCase() === "path" && typeof value === "string")?.[1];
+  if (typeof pathValue !== "string") return { file: "codex", args };
+  for (const rawEntry of pathValue.split(win32.delimiter)) {
+    let directory = rawEntry.trim();
+    if (directory.startsWith('"') && directory.endsWith('"')) {
+      directory = directory.slice(1, -1);
+    }
+    if (!win32.isAbsolute(directory)) continue;
+    const executable = win32.join(directory, "codex.exe");
+    if (fileExists(executable)) return { file: executable, args };
+    if (!fileExists(win32.join(directory, "codex.cmd"))) continue;
+    const packageDirectory = win32.basename(directory).toLowerCase() === ".bin"
+      ? win32.join(directory, "..", "@openai", "codex")
+      : win32.join(directory, "node_modules", "@openai", "codex");
+    const entry = win32.join(packageDirectory, "bin", "codex.js");
+    if (fileExists(entry)) return { file: nodePath, args: [entry, ...args] };
+  }
+  // Preserve CreateProcessW's existing executable search for installations
+  // outside PATH or layouts this npm-specific fallback does not recognize.
+  return { file: "codex", args };
+}
+
 class AppServerClient {
   constructor({ cwd, env, mcpDbPath, maxFrameBytes = 4 * 1024 * 1024 }) {
     this.nextId = 1;
@@ -95,7 +119,12 @@ class AppServerClient {
       args.push("-c", `mcp_servers.agent-chat.env.AGENT_CHAT_DB=${JSON.stringify(mcpDbPath)}`);
     }
     args.push("--listen", "stdio://");
-    const launch = this.grouped ? { file: "codex", args } : windowsJobLaunch("codex", args);
+    const target = this.grouped
+      ? { file: "codex", args }
+      : windowsCodexTarget(env, args);
+    const launch = this.grouped
+      ? target
+      : windowsJobLaunch(target.file, target.args);
     this.child = spawn(launch.file, launch.args, {
       cwd,
       env,

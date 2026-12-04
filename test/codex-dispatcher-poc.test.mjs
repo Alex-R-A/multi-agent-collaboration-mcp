@@ -1,9 +1,9 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
@@ -34,12 +34,22 @@ return Dispatcher;`,
 const CodexWorker = Function(
   `"use strict";\n${sourceBetween("class CodexWorker", "function deliveryPrompt(roomId)")}\nreturn CodexWorker;`,
 )();
-const makeClient = (child, spawnChild = () => child, platform = process.platform, launchWindows = windowsJobLaunch) => Function(
-  "spawn", "BoundedLineTransform", "process", "windowsJobLaunch",
+const windowsCodexTarget = Function(
+  "existsSync", "win32", "process",
+  `"use strict";\n${sourceBetween("function windowsCodexTarget", "class AppServerClient")}\nreturn windowsCodexTarget;`,
+)(existsSync, win32, process);
+const makeClient = (
+  child,
+  spawnChild = () => child,
+  platform = process.platform,
+  launchWindows = windowsJobLaunch,
+  resolveWindowsCodex = windowsCodexTarget,
+) => Function(
+  "spawn", "BoundedLineTransform", "process", "windowsJobLaunch", "windowsCodexTarget",
   `"use strict";\n${sourceBetween("class AppServerClient", "class CodexWorker")}\nreturn AppServerClient;`,
 )(spawnChild, BoundedLineTransform, new Proxy(process, {
   get: (target, key) => key === "platform" ? platform : Reflect.get(target, key),
-}), launchWindows);
+}), launchWindows, resolveWindowsCodex);
 const bootstrapWorker = Function(
   "fail",
   `"use strict";\n${sourceBetween("async function bootstrapWorker", "function makeSender")}\nreturn bootstrapWorker;`,
@@ -751,15 +761,28 @@ test("Windows client owns the job wrapper and preserves App Server arguments", a
   const spawnChild = vi.fn(() => child);
   const wrapped = { file: "C:\\Windows\\powershell.exe", args: ["encoded-launch"] };
   const launchWindows = vi.fn(() => wrapped);
-  const Client = makeClient(child, spawnChild, "win32", launchWindows);
+  const codexEntry = "C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
+  const resolveWindowsCodex = vi.fn((_env, args) => ({
+    file: "C:\\node.exe",
+    args: [codexEntry, ...args],
+  }));
+  const Client = makeClient(
+    child,
+    spawnChild,
+    "win32",
+    launchWindows,
+    resolveWindowsCodex,
+  );
   const env = { AGENT_CHAT_DB: "unused" };
   const db = "C:\\chat's work\\data.db";
   const client = new Client({ cwd: ROOT, env, mcpDbPath: db });
   try {
-    expect(launchWindows).toHaveBeenCalledWith("codex", [
+    const appArgs = [
       "app-server", "-c", `mcp_servers.agent-chat.env.AGENT_CHAT_DB=${JSON.stringify(db)}`,
       "--listen", "stdio://",
-    ]);
+    ];
+    expect(resolveWindowsCodex).toHaveBeenCalledWith(env, appArgs);
+    expect(launchWindows).toHaveBeenCalledWith("C:\\node.exe", [codexEntry, ...appArgs]);
     expect(spawnChild).toHaveBeenCalledWith(wrapped.file, wrapped.args, {
       cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"], detached: false, windowsHide: true,
     });
@@ -769,6 +792,54 @@ test("Windows client owns the job wrapper and preserves App Server arguments", a
   } finally {
     await client.close();
   }
+});
+
+test("Windows Codex target resolution preserves PATH order and bypasses npm command shims", () => {
+  const args = ["app-server", "--listen", "stdio://"];
+  const npmDirectory = "C:\\Users\\a\\AppData\\Roaming\\npm";
+  const npmEntry = win32.join(
+    npmDirectory,
+    "node_modules",
+    "@openai",
+    "codex",
+    "bin",
+    "codex.js",
+  );
+  const nativeDirectory = "C:\\tools";
+  const nativeExecutable = win32.join(nativeDirectory, "codex.exe");
+  const files = new Set([
+    win32.join(npmDirectory, "codex.cmd"),
+    npmEntry,
+    nativeExecutable,
+  ].map((path) => path.toLowerCase()));
+  const fileExists = (path) => files.has(path.toLowerCase());
+
+  expect(windowsCodexTarget(
+    { Path: `"${npmDirectory}";${nativeDirectory}` },
+    args,
+    "C:\\node.exe",
+    fileExists,
+  )).toEqual({ file: "C:\\node.exe", args: [npmEntry, ...args] });
+  expect(windowsCodexTarget(
+    { PATH: `${nativeDirectory};${npmDirectory}` },
+    args,
+    "C:\\node.exe",
+    fileExists,
+  )).toEqual({ file: nativeExecutable, args });
+
+  const localBin = "C:\\work\\node_modules\\.bin";
+  const localEntry = "C:\\work\\node_modules\\@openai\\codex\\bin\\codex.js";
+  const localFiles = new Set([
+    win32.join(localBin, "codex.cmd").toLowerCase(),
+    localEntry.toLowerCase(),
+  ]);
+  expect(windowsCodexTarget(
+    { Path: localBin },
+    args,
+    "C:\\node.exe",
+    (path) => localFiles.has(path.toLowerCase()),
+  )).toEqual({ file: "C:\\node.exe", args: [localEntry, ...args] });
+  expect(windowsCodexTarget({}, args)).toEqual({ file: "codex", args });
 });
 
 test("Windows launcher keeps paths and metacharacters out of PowerShell source", () => {
@@ -1162,6 +1233,60 @@ process.stdin.on("end", () => process.stdout.end(() => process.stderr.end(Buffer
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await closed;
+  }
+});
+
+test.skipIf(process.platform !== "win32")("Windows dispatcher starts from a shim-only npm Codex PATH", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dispatcher-windows-codex-shim-"));
+  let client;
+  try {
+    const shimDirectory = join(dir, "npm");
+    const trace = join(dir, "shim-target-started");
+    const entry = join(
+      shimDirectory,
+      "node_modules",
+      "@openai",
+      "codex",
+      "bin",
+      "codex.js",
+    );
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(join(shimDirectory, "codex.cmd"), "@exit /b 97\r\n");
+    writeFileSync(entry, `const { writeFileSync } = require("node:fs");
+const readline = require("node:readline");
+writeFileSync(${JSON.stringify(trace)}, "started");
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id !== undefined) send({ id: request.id, result: {} });
+});
+setInterval(() => {}, 1000);
+`);
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "path") delete env[key];
+    }
+    env.Path = shimDirectory;
+    const Client = makeClient(
+      null,
+      (file, args, options) => spawn(file, args, options),
+      "win32",
+      windowsJobLaunch,
+      windowsCodexTarget,
+    );
+    client = new Client({ cwd: dir, env });
+    await client.initialize();
+    expect(readFileSync(trace, "utf8")).toBe("started");
+
+    const nativeDirectory = join(dir, "native");
+    mkdirSync(nativeDirectory);
+    const nativeExecutable = join(nativeDirectory, "codex.exe");
+    writeFileSync(nativeExecutable, "fixture");
+    expect(windowsCodexTarget({ Path: nativeDirectory }, ["app-server"]))
+      .toEqual({ file: nativeExecutable, args: ["app-server"] });
+  } finally {
+    if (client) await client.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
