@@ -407,9 +407,11 @@ test("requestJson preserves HTTP status when an error response is not JSON", asy
 
 function makeReadHarness() {
   const replies = [];
+  const calls = [];
   const state = {
     current: { id: 1 }, roomEpoch: 1, marker: 0, markerIdent: "human-reader-1",
     msgs: [{ seq: 400 }], lastReadSent: 0, follow: true, searchMode: false,
+    historicalWindow: false,
     noOlderHistory: true, gap: false,
   };
   const el = { markall: {}, older: { classList: { toggle() {} } } };
@@ -418,11 +420,23 @@ function makeReadHarness() {
     state, el, joinedHere: () => true, identity: () => agentId,
     document: { visibilityState: "visible" }, nearBottom: () => true,
     sameView: (room, epoch) => room.id === state.current?.id && epoch === state.roomEpoch,
-    postJson: () => { const result = deferred(); replies.push(result); return result.promise; },
+    postJson: (url, payload) => {
+      const result = deferred();
+      calls.push({ url, payload });
+      replies.push(result);
+      return result.promise;
+    },
   };
   const computeGap = compile("computeGap", "function computeGap()", "async function fetchMarker()", bindings);
   bindings.computeGap = computeGap;
-  const maybeMarkRead = compile("maybeMarkRead", "function maybeMarkRead()", "function noteSeen()", bindings);
+  let maybeMarkRead;
+  const acknowledgeTruncated = compile(
+    "acknowledgeTruncated",
+    "async function acknowledgeTruncated(",
+    "function maybeMarkRead()",
+    { ...bindings, maybeMarkRead: () => maybeMarkRead() },
+  );
+  maybeMarkRead = compile("maybeMarkRead", "function maybeMarkRead()", "function noteSeen()", bindings);
   const loadNew = compile("loadNew", "async function loadNew(initial)", "async function loadOlder()", {
     ...bindings, maybeMarkRead, PAGE: 400,
     fetchJson: async () => ({ messages: [] }), noteOk() {}, noteFail() {},
@@ -434,7 +448,8 @@ function makeReadHarness() {
   Function(...Object.keys(markBindings), section('el.markall.addEventListener("click"', 'el.filter.addEventListener("input"'))(
     ...Object.values(markBindings),
   );
-  return { state, replies, maybeMarkRead, markAll: () => markAll(), computeGap, loadNew,
+  return { state, replies, calls, acknowledgeTruncated, maybeMarkRead,
+    markAll: () => markAll(), computeGap, loadNew,
     document: bindings.document,
     changeIdentity: (id) => { agentId = id; } };
 }
@@ -452,6 +467,54 @@ test("successful quiet polling retries a failed read and stops after its acknowl
   await h.loadNew(false);
   expect(h.state.marker).toBe(400);
   expect(h.replies).toHaveLength(2);
+});
+
+test("automatic reads stop at a truncated body until its preview is acknowledged", async () => {
+  const h = makeReadHarness();
+  h.state.msgs = [
+    { seq: 399 },
+    { seq: 400, body_truncated: true },
+    { seq: 401 },
+  ];
+  h.maybeMarkRead();
+  expect(h.calls[0]).toMatchObject({
+    url: "/api/read",
+    payload: { room: 1, agent_id: "human-reader-1", seq: 399 },
+  });
+  h.replies[0].resolve({ last_read_seq: 399 });
+  await Promise.resolve();
+  h.maybeMarkRead();
+  expect(h.calls).toHaveLength(1);
+
+  const acknowledgement = h.acknowledgeTruncated(1, 1, "human-reader-1", 400);
+  expect(h.calls[1].payload.seq).toBe(400);
+  h.replies[1].resolve({ last_read_seq: 400 });
+  await acknowledgement;
+  expect(h.state.marker).toBe(400);
+  expect(h.calls[2].payload.seq).toBe(401);
+  h.replies[2].resolve({ last_read_seq: 401 });
+  await Promise.resolve();
+  expect(h.state.marker).toBe(401);
+});
+
+test("a stale truncated-preview control cannot mark a different room", async () => {
+  const h = makeReadHarness();
+  h.state.current = { id: 2 };
+  h.state.roomEpoch = 2;
+  await expect(
+    h.acknowledgeTruncated(1, 1, "human-reader-1", 400),
+  ).resolves.toBe(false);
+  expect(h.calls).toEqual([]);
+});
+
+test("a stale truncated-preview control cannot mark a replacement identity", async () => {
+  const h = makeReadHarness();
+  h.changeIdentity("human-replacement-1");
+  h.state.markerIdent = "human-replacement-1";
+  await expect(
+    h.acknowledgeTruncated(1, 1, "human-reader-1", 400),
+  ).resolves.toBe(false);
+  expect(h.calls).toEqual([]);
 });
 
 test.each(["hidden", "search", "identity", "not-following", "gap"])("quiet poll retry preserves the %s guard", async (guard) => {
@@ -907,8 +970,9 @@ test("HTTP mentions retain distinct tokens in order and cap recipients at 100", 
   expect(JSON.parse(row.mentions)).toEqual(ids.slice(0, 100));
 });
 
-function makeRenderHarness(rejectFormat = false) {
+function makeRenderHarness(rejectFormat = false, acknowledgeResult = true) {
   const expanded = [];
+  const acknowledgements = [];
   let parsed = 0;
   const createElement = (tag) => {
     const classes = new Set();
@@ -943,8 +1007,21 @@ function makeRenderHarness(rejectFormat = false) {
   const linkify = compile("linkify", "function linkify(", "/** True when the message", { document });
   const renderBody = compile("renderBody", "function prettyJsonLength(", "// Fetch one anchored page", {
     document, JSON: json, linkify,
+    state: { current: { id: 1 }, roomEpoch: 7 },
+    identity: () => "human-reader-1",
+    joinedHere: () => true,
+    acknowledgeTruncated: async (...args) => {
+      acknowledgements.push(args);
+      return acknowledgeResult;
+    },
   });
-  return { renderBody, expanded, parsed: () => parsed, container: createElement("article") };
+  return {
+    renderBody,
+    expanded,
+    acknowledgements,
+    parsed: () => parsed,
+    container: createElement("article"),
+  };
 }
 
 test("collapsed deep JSON is parsed on demand and cannot multiply the displayed text", () => {
@@ -1004,6 +1081,30 @@ test("URL-dense messages keep a bounded preview and link count while preserving 
   expect(text.children).toHaveLength(0);
   expect(text.textContent.length).toBeLessThan(2000);
 });
+
+test.each([true, false])(
+  "truncated body acknowledgement reports its result and captured context when success=%s",
+  async (success) => {
+    const h = makeRenderHarness(false, success);
+    h.renderBody(h.container, {
+      seq: 19,
+      format: "text",
+      body: "visible prefix",
+      body_truncated: true,
+      body_length: 100_014,
+    });
+    const [wrap] = h.container.children;
+    const note = wrap.children.at(-1);
+    const [button] = note.children;
+    expect(button.textContent).toBe("Acknowledge preview as read");
+    await button.listeners.click();
+    expect(h.acknowledgements).toEqual([[1, 7, "human-reader-1", 19]]);
+    expect(button.textContent).toBe(
+      success ? "Preview acknowledged" : "Retry acknowledgement",
+    );
+    expect(button.disabled).toBe(success);
+  },
+);
 
 test("viewer distinguishes astral length from its SQL preview cutoff", async () => {
   const target = mkRoom(store, "astral-preview");
