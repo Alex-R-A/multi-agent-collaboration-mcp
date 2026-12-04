@@ -18,6 +18,10 @@ if [[ -z "$MCP_NAME" ]]; then
   echo "refresh-mcp: AGENT_CHAT_MCP_NAME cannot be empty" >&2
   exit 2
 fi
+if [[ ! "$MCP_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$ ]]; then
+  echo "refresh-mcp: AGENT_CHAT_MCP_NAME must use 1-200 ASCII letters, digits, underscores, dots, or hyphens and cannot start with a hyphen or dot" >&2
+  exit 2
+fi
 if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
   echo "refresh-mcp: Node.js was not found; install Node 22+ or set AGENT_CHAT_NODE_BIN" >&2
   exit 2
@@ -86,20 +90,48 @@ registration_targets_checkout() {
   [[ "$registered_command" == "$NODE_BIN" && "$registered_args" == "$SERVER_PATH" ]]
 }
 
-if command -v codex >/dev/null 2>&1; then
-  if [[ "$FORCE_REREGISTER" == "0" ]] &&
-     codex_registration="$(codex mcp get "$MCP_NAME" 2>/dev/null)"; then
-    if registration_targets_checkout "$codex_registration"; then
-      echo "[Codex] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
-      refreshed=$((refreshed + 1))
-    else
-      echo "[Codex] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
-      failed=$((failed + 1))
-    fi
+# A failed lookup is not proof that a registration is absent. Only the exact
+# missing-name result shared by the installed clients permits a non-destructive
+# add; every other failure leaves existing user configuration untouched.
+lookup_registration() {
+  local label=$1
+  shift
+  registration_output="$("$@" 2>&1)"
+  registration_status=$?
+  if [[ "$registration_status" -eq 0 ]]; then
+    registration_state="present"
+  elif [[ "$label" == "Codex" && "$registration_status" -eq 1 &&
+          "$registration_output" == *"No MCP server named '$MCP_NAME' found."* ]]; then
+    registration_state="absent"
+  elif [[ "$label" == "Claude" && "$registration_status" -eq 1 &&
+          "$registration_output" == *"No MCP server named \"$MCP_NAME\"."* ]]; then
+    registration_state="absent"
   else
+    registration_state="error"
+  fi
+}
+
+if command -v codex >/dev/null 2>&1; then
+  if [[ "$FORCE_REREGISTER" == "1" ]]; then
     remove_registration "Codex" codex mcp remove "$MCP_NAME"
     add_registration "Codex" \
       codex mcp add "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
+  else
+    lookup_registration "Codex" codex mcp get "$MCP_NAME"
+    if [[ "$registration_state" == "present" ]] &&
+       registration_targets_checkout "$registration_output"; then
+      echo "[Codex] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
+      refreshed=$((refreshed + 1))
+    elif [[ "$registration_state" == "present" ]]; then
+      echo "[Codex] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
+      failed=$((failed + 1))
+    elif [[ "$registration_state" == "absent" ]]; then
+      add_registration "Codex" \
+        codex mcp add "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
+    else
+      echo "[Codex] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
+      failed=$((failed + 1))
+    fi
   fi
 else
   echo "[Codex] skipped: 'codex' is not installed" >&2
@@ -126,62 +158,8 @@ if command -v agy >/dev/null 2>&1; then
     failed=$((failed + 1))
   else
     echo "[Antigravity/agy] refreshing '$MCP_NAME' in $AGY_CONFIG"
-    if "$NODE_BIN" - "$AGY_CONFIG" "$MCP_NAME" "$NODE_BIN" "$SERVER_PATH" <<'NODE'
-const fs = require("node:fs");
-const pathModule = require("node:path");
-
-const [requestedPath, name, command, serverPath] = process.argv.slice(2);
-const exists = fs.existsSync(requestedPath);
-const configPath =
-  exists && fs.lstatSync(requestedPath).isSymbolicLink()
-    ? fs.realpathSync(requestedPath)
-    : requestedPath;
-
-let config = {};
-if (exists) {
-  const source = fs.readFileSync(configPath, "utf8");
-  config = source.trim().length === 0 ? {} : JSON.parse(source);
-}
-if (config === null || typeof config !== "object" || Array.isArray(config)) {
-  throw new Error(`${configPath} must contain a JSON object`);
-}
-if (config.mcpServers === undefined) config.mcpServers = {};
-if (
-  config.mcpServers === null ||
-  typeof config.mcpServers !== "object" ||
-  Array.isArray(config.mcpServers)
-) {
-  throw new Error(`${configPath}: mcpServers must be a JSON object`);
-}
-
-// Preserve target-specific environment, timeout, and tool-filter fields. A
-// refresh changes only the executable pair; deleting/recreating this object
-// silently discarded user configuration.
-const prior = config.mcpServers[name];
-const retained =
-  prior !== null && typeof prior === "object" && !Array.isArray(prior)
-    ? prior
-    : {};
-config.mcpServers[name] = { ...retained, command, args: [serverPath] };
-
-const dir = pathModule.dirname(configPath);
-fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-const mode = exists ? fs.statSync(configPath).mode & 0o777 : 0o600;
-const tempPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
-try {
-  fs.writeFileSync(tempPath, `${JSON.stringify(config, null, 2)}\n`, {
-    encoding: "utf8",
-    mode,
-  });
-  fs.chmodSync(tempPath, mode);
-  fs.renameSync(tempPath, configPath);
-} catch (error) {
-  try {
-    fs.unlinkSync(tempPath);
-  } catch {}
-  throw error;
-}
-NODE
+    if "$NODE_BIN" "$ROOT_DIR/scripts/update-antigravity-config.mjs" \
+      "$AGY_CONFIG" "$MCP_NAME" "$NODE_BIN" "$SERVER_PATH"
     then
       refreshed=$((refreshed + 1))
     else
@@ -195,21 +173,29 @@ else
 fi
 
 if command -v claude >/dev/null 2>&1; then
-  if [[ "$FORCE_REREGISTER" == "0" ]] &&
-     claude_registration="$(claude mcp get "$MCP_NAME" 2>/dev/null)"; then
-    if registration_targets_checkout "$claude_registration"; then
-      echo "[Claude] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
-      refreshed=$((refreshed + 1))
-    else
-      echo "[Claude] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
-      failed=$((failed + 1))
-    fi
-  else
+  if [[ "$FORCE_REREGISTER" == "1" ]]; then
     remove_registration "Claude" \
       claude mcp remove --scope user "$MCP_NAME"
     add_registration "Claude" \
       claude mcp add --scope user --transport stdio \
         "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
+  else
+    lookup_registration "Claude" claude mcp get "$MCP_NAME"
+    if [[ "$registration_state" == "present" ]] &&
+       registration_targets_checkout "$registration_output"; then
+      echo "[Claude] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
+      refreshed=$((refreshed + 1))
+    elif [[ "$registration_state" == "present" ]]; then
+      echo "[Claude] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
+      failed=$((failed + 1))
+    elif [[ "$registration_state" == "absent" ]]; then
+      add_registration "Claude" \
+        claude mcp add --scope user --transport stdio \
+          "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
+    else
+      echo "[Claude] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
+      failed=$((failed + 1))
+    fi
   fi
 else
   echo "[Claude] skipped: 'claude' is not installed" >&2
