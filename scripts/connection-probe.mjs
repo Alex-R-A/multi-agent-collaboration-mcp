@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 
@@ -21,6 +21,63 @@ const MAX_DEPTH = 6;
 // The probe only reports small diagnostics. Bound the complete JSON frame
 // before parsing or enumerating an arbitrarily wide metadata object.
 const MAX_PROBE_FRAME_BYTES = 256 * 1024;
+const RAW_REQUEST_META = Symbol("raw request metadata");
+
+// The SDK validates incoming messages with Zod before invoking a tool. Zod
+// omits __proto__ keys, which makes a wire-diagnostic probe incomplete. Keep
+// SDK validation for the message itself and attach the bounded raw metadata through a
+// non-enumerable symbol that cannot affect protocol fields.
+class ProbeStdioServerTransport {
+  constructor(input, output) {
+    this.input = input;
+    this.output = output;
+    this.started = false;
+    this.onData = (chunk) => {
+      try {
+        const line = chunk.toString("utf8").replace(/\r?\n$/, "");
+        const raw = JSON.parse(line);
+        const message = JSONRPCMessageSchema.parse(raw);
+        const rawMeta = raw?.params?._meta;
+        const validatedMeta = message?.params?._meta;
+        if (
+          rawMeta !== null &&
+          typeof rawMeta === "object" &&
+          validatedMeta !== null &&
+          typeof validatedMeta === "object"
+        ) {
+          Object.defineProperty(validatedMeta, RAW_REQUEST_META, {
+            value: rawMeta,
+          });
+        }
+        this.onmessage?.(message);
+      } catch (error) {
+        this.onerror?.(error);
+      }
+    };
+    this.onError = (error) => this.onerror?.(error);
+  }
+
+  async start() {
+    if (this.started) throw new Error("connection probe transport already started");
+    this.started = true;
+    this.input.on("data", this.onData);
+    this.input.on("error", this.onError);
+  }
+
+  async close() {
+    this.input.off("data", this.onData);
+    this.input.off("error", this.onError);
+    if (this.input.listenerCount("data") === 0) this.input.pause();
+    this.onclose?.();
+  }
+
+  send(message) {
+    return new Promise((resolve) => {
+      if (this.output.write(`${JSON.stringify(message)}\n`)) resolve();
+      else this.output.once("drain", resolve);
+    });
+  }
+}
 
 function fingerprint(value) {
   return createHash("sha256").update(String(value)).digest("hex");
@@ -172,7 +229,9 @@ server.registerTool(
                   jsonrpc_request_id: extra.requestId,
                   task_id: extra.taskId ?? null,
                   task_requested_ttl: extra.taskRequestedTtl ?? null,
-                  metadata: sanitize(extra._meta),
+                  metadata: sanitize(
+                    extra._meta?.[RAW_REQUEST_META] ?? extra._meta,
+                  ),
                   http:
                     extra.requestInfo === undefined
                       ? null
@@ -227,7 +286,7 @@ process.once("SIGINT", () => void shutdown(130));
 process.once("SIGTERM", () => void shutdown(143));
 
 try {
-  await server.connect(new StdioServerTransport(input, process.stdout));
+  await server.connect(new ProbeStdioServerTransport(input, process.stdout));
   process.stdin.pipe(input);
   process.stderr.write(
     `connection probe ready (connection_id: ${connectionId}, pid: ${process.pid})\n`,

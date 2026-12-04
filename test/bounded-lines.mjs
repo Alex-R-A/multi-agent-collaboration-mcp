@@ -144,6 +144,11 @@ it("the connection probe caps metadata and keeps its marker separate from client
       ["constructor", "a literal key"],
       ["prototype", "another literal key"],
       ["_truncated_keys", "client value"],
+      ["__proto__", { nested: "top-level sentinel" }],
+      [
+        "nested",
+        Object.fromEntries([["__proto__", "nested sentinel"]]),
+      ],
       ...Array.from({ length: 120 }, (_, i) => [`key_${i}`, i]),
     ]);
     probe.send({ id: 2, method: "tools/call", params: { name: "connection_login", arguments: {}, _meta: meta } });
@@ -158,6 +163,10 @@ it("the connection probe caps metadata and keeps its marker separate from client
     const observed = result.mcp.request.metadata;
     expect(observed.constructor).toBe("a literal key");
     expect(observed.prototype).toBe("another literal key");
+    expect(Object.hasOwn(observed, "__proto__")).toBe(true);
+    expect(observed.__proto__).toEqual({ nested: "top-level sentinel" });
+    expect(Object.hasOwn(observed.nested, "__proto__")).toBe(true);
+    expect(observed.nested.__proto__).toBe("nested sentinel");
     expect(observed._truncated_keys).toBe("client value");
     expect(observed._truncated_keys_).toBe(true);
     expect(Object.keys(observed)).toHaveLength(101);

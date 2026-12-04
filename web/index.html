@@ -1509,9 +1509,10 @@
                 // Generated fields cannot become valid through retry. A 400
                 // means the room or human no longer exists, or stored state is
                 // malformed, so finish local cleanup instead of keeping an
-                // immortal request. Transport and server failures remain
-                // retryable.
-                if (error?.httpStatus !== 400) continue;
+                // immortal request. A transport or server failure remains
+                // retryable, but stop this sweep so one outage consumes at
+                // most one request timeout while holding the membership lock.
+                if (error?.httpStatus !== 400) break;
               }
               if (g.explicit_leave) {
                 const joined = loadJoined();
@@ -2837,19 +2838,9 @@
           );
         }
 
-        // Only the durable ghost ledger and switched identity make it safe to
-        // leave old memberships. A failed leave stays in the ledger.
-        for (const old of oldMemberships) {
-          try {
-            await postJson("/api/leave", {
-              room: old.room,
-              agent_id: old.agent_id,
-            });
-          } catch {
-            continue;
-          }
-          removeGhost(old.room, old.agent_id);
-        }
+        // Every old membership is now durable in the ghost ledger. The caller
+        // starts retryGhosts after releasing this lock, so cleanup network
+        // timeouts cannot extend the atomic identity transition.
         return j;
       }
 

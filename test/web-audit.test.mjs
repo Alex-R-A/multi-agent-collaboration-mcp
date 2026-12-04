@@ -36,6 +36,100 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test("ghost retry releases the membership lock after one transient failure", async () => {
+  const ghosts = [1, 2, 3].map((room) => ({
+    room,
+    agent_id: `old-${room}`,
+    explicit_leave: false,
+  }));
+  let lockHeld = false;
+  const attempts = [];
+  const retryGhosts = compile(
+    "retryGhosts",
+    "let ghostRetryActive = false;",
+    "function loadJoined()",
+    {
+      browserIdentity: { pending_allocation: null },
+      async withMembershipLock(callback) {
+        expect(lockHeld).toBe(false);
+        lockHeld = true;
+        try {
+          return await callback();
+        } finally {
+          lockHeld = false;
+        }
+      },
+      reloadIdentityState() {},
+      loadGhosts: () => ghosts,
+      loadJoined: () => ({}),
+      removeGhost: () => true,
+      async postJson(_url, body) {
+        expect(lockHeld).toBe(true);
+        attempts.push(body.room);
+        throw new Error("transient failure");
+      },
+      saveJoined: () => true,
+      state: { current: null },
+      identity: () => "",
+      clearReply() {},
+      renderComposer() {},
+      computeGap() {},
+    },
+  );
+
+  await retryGhosts();
+  expect(attempts).toEqual([1]);
+  expect(lockHeld).toBe(false);
+});
+
+test("identity replacement defers old-membership leaves until after its lock", async () => {
+  const pending = {
+    room: 9,
+    base_name: "replacement",
+    operation_id: randomUUID(),
+    previous_memberships: [1, 2, 3].map((room) => ({
+      room,
+      agent_id: `old-${room}`,
+    })),
+  };
+  let leaveAttempts = 0;
+  let savedGhosts = [];
+  const complete = compile(
+    "completePendingAllocationLocked",
+    "async function completePendingAllocationLocked(pending)",
+    "async function recoverPendingAllocationLocked()",
+    {
+      async postJson(url) {
+        if (url === "/api/join") {
+          return {
+            agent_id: "replacement-1",
+            base_name: pending.base_name,
+            room_id: pending.room,
+            joined: true,
+          };
+        }
+        leaveAttempts += 1;
+        throw new Error("transient leave failure");
+      },
+      loadGhosts: () => [],
+      saveGhosts(ghosts) {
+        savedGhosts = structuredClone(ghosts);
+        return true;
+      },
+      loadJoined: () => ({}),
+      saveJoined: () => true,
+      saveIdentityState: () => true,
+      removeGhost: () => true,
+      IDENTITY_VERSION: 2,
+    },
+  );
+
+  const result = await complete(pending);
+  expect(result.agent_id).toBe("replacement-1");
+  expect(savedGhosts).toHaveLength(3);
+  expect(leaveAttempts).toBe(0);
+});
+
 function makeSendHarness(postJson) {
   let agentId = "human-auditor-1";
   const room = { id: 1 };
