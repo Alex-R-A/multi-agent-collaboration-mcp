@@ -13,6 +13,11 @@ import { afterEach, expect, test, vi } from "vitest";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const source = readFileSync(join(ROOT, "scripts", "codex-dispatcher-poc.mjs"), "utf8");
+const DEFAULT_DISPATCHER_PERSONA = {
+  brand: "openai",
+  model: "gpt-5.6-luna",
+  version: "5.6",
+};
 
 function sourceBetween(start, end) {
   const from = source.indexOf(start);
@@ -35,6 +40,21 @@ const makeClient = (child, spawnChild = () => child, platform = process.platform
 )(spawnChild, BoundedLineTransform, new Proxy(process, {
   get: (target, key) => key === "platform" ? platform : Reflect.get(target, key),
 }), launchWindows);
+const bootstrapWorker = Function(
+  "fail",
+  `"use strict";\n${sourceBetween("async function bootstrapWorker", "function makeSender")}\nreturn bootstrapWorker;`,
+)((message) => { throw new Error(message); });
+const findAcknowledgement = Function(
+  `"use strict";\n${sourceBetween("function findAcknowledgement", "async function runSelfTest")}\nreturn findAcknowledgement;`,
+)();
+
+function bootstrapReply(text) {
+  return {
+    async startTurn() { return "bootstrap"; },
+    async waitForTurn() { return { status: "completed" }; },
+    bootstrapTextForTurn() { return text; },
+  };
+}
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -482,6 +502,119 @@ test("normal dispatcher releases completed turn data over repeated deliveries", 
   worker.close();
 });
 
+test("bootstrap identity uses the final answer and a last-message legacy fallback", () => {
+  const client = { onNotification: () => () => {} };
+  const worker = new CodexWorker(client, { cwd: ROOT, model: "test", ephemeral: false });
+  worker.onNotification({
+    method: "item/completed",
+    params: {
+      turnId: "phased",
+      item: { type: "agentMessage", phase: "commentary", text: "AGENT_CHAT_PERSONA=wrong" },
+    },
+  });
+  worker.onNotification({
+    method: "item/completed",
+    params: {
+      turnId: "phased",
+      item: { type: "agentMessage", phase: "final_answer", text: "AGENT_CHAT_PERSONA=right" },
+    },
+  });
+  worker.onNotification({
+    method: "item/completed",
+    params: { turnId: "legacy", item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=old" } },
+  });
+  worker.onNotification({
+    method: "item/completed",
+    params: { turnId: "legacy", item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=current" } },
+  });
+
+  expect(worker.bootstrapTextForTurn("phased")).toBe("AGENT_CHAT_PERSONA=right");
+  expect(worker.bootstrapTextForTurn("legacy")).toBe("AGENT_CHAT_PERSONA=current");
+  worker.close();
+});
+
+test("bootstrap requires one active exact membership", async () => {
+  const store = new ChatStore(":memory:");
+  try {
+    const room = mkRoom(store, "bootstrap-membership");
+    const activeId = "exact-worker";
+    for (let i = 0; i < 10; i++) {
+      const distractor = mkAgent(store, `distractor-${i}`, { description: activeId });
+      store.joinRoom(room.id, distractor, {});
+    }
+    mkAgent(store, activeId, { brand: "openai", model: "test", version: "1.0" });
+    store.joinRoom(room.id, activeId, {});
+
+    await expect(bootstrapWorker(
+      bootstrapReply(`AGENT_CHAT_PERSONA=${activeId}`),
+      store,
+      { room: room.name, model: "test", modelVersion: "1.0" },
+    )).resolves.toMatchObject({ agentId: activeId, roomRow: { id: room.id } });
+
+    store.leaveRoom(room.id, activeId);
+    await expect(bootstrapWorker(
+      bootstrapReply(`AGENT_CHAT_PERSONA=${activeId}`),
+      store,
+      { room: room.name, model: "test", modelVersion: "1.0" },
+    )).rejects.toThrow("not the active dispatcher worker");
+
+    const retiredId = mkAgent(store, "retired-worker", {
+      brand: "openai",
+      model: "test",
+      version: "1.0",
+    });
+    store.joinRoom(room.id, retiredId, {});
+    const retired = store.getPersona(retiredId);
+    expect(store.retireConnection({ agentId: retiredId, connectionId: retired.connection_id })).toBe(true);
+    await expect(bootstrapWorker(
+      bootstrapReply(`AGENT_CHAT_PERSONA=${retiredId}`),
+      store,
+      { room: room.name, model: "test", modelVersion: "1.0" },
+    )).rejects.toThrow("not the active dispatcher worker");
+
+    const wrongModelId = mkAgent(store, "wrong-model-worker", {
+      brand: "openai",
+      model: "other",
+      version: "1.0",
+    });
+    store.joinRoom(room.id, wrongModelId, {});
+    await expect(bootstrapWorker(
+      bootstrapReply(`AGENT_CHAT_PERSONA=${wrongModelId}`),
+      store,
+      { room: room.name, model: "test", modelVersion: "1.0" },
+    )).rejects.toThrow("not the active dispatcher worker");
+
+    await expect(bootstrapWorker(
+      bootstrapReply(`AGENT_CHAT_PERSONA=${activeId} AGENT_CHAT_PERSONA=${retiredId}`),
+      store,
+      { room: room.name, model: "test", modelVersion: "1.0" },
+    )).rejects.toThrow("one unambiguous");
+  } finally {
+    store.close();
+  }
+});
+
+test("self-test acknowledgements require the exact trimmed token and author", () => {
+  const store = new ChatStore(":memory:");
+  try {
+    const room = mkRoom(store, "dispatcher-ack");
+    const workerId = mkAgent(store, "ack-worker");
+    const otherId = mkAgent(store, "ack-other");
+    store.joinRoom(room.id, workerId, {});
+    store.joinRoom(room.id, otherId, {});
+    const token = "POC_TOKEN";
+
+    store.postMessage(room.id, workerId, `I could not acknowledge ${token} as requested.`, "text", [], null, null);
+    store.postMessage(room.id, otherId, token, "text", [], null, null);
+    expect(findAcknowledgement(store, room.id, workerId, token)).toBeUndefined();
+
+    store.postMessage(room.id, workerId, ` \n${token}\t`, "text", [], null, null);
+    expect(findAcknowledgement(store, room.id, workerId, token)?.from).toBe(workerId);
+  } finally {
+    store.close();
+  }
+});
+
 test("self-test diagnostics and referenced completed turns remain available", () => {
   const client = { onNotification: () => () => {} };
   const worker = new CodexWorker(client, { cwd: ROOT, model: "test", ephemeral: true });
@@ -699,7 +832,7 @@ test("post-bootstrap child exit terminates the real main path", async () => {
     const dbPath = join(dir, "chat.db");
     const store = new ChatStore(dbPath);
     const room = mkRoom(store, "lifecycle");
-    const workerId = mkAgent(store, "z-worker");
+    const workerId = mkAgent(store, "z-worker", DEFAULT_DISPATCHER_PERSONA);
     store.joinRoom(room.id, workerId);
     store.close();
     const fakeCodex = join(dir, "codex");
@@ -716,7 +849,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const id = "turn-" + turns;
     if (turns === 1) {
       send({ method: "turn/started", params: { threadId: "thread", turn: { id } } });
-      send({ method: "item/completed", params: { threadId: "thread", turnId: id, item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=z-worker" } } });
+      send({ method: "item/completed", params: { threadId: "thread", turnId: id, item: { type: "agentMessage", phase: "final_answer", text: "AGENT_CHAT_PERSONA=z-worker" } } });
       send({ method: "turn/completed", params: { threadId: "thread", turn: { id, status: "completed" } } });
       send({ id: request.id, result: { turn: { id } } });
     } else {
@@ -801,7 +934,7 @@ test.each([false, true])("real main holds foreground startup before dispatching 
     const store = new ChatStore(path);
     try {
       const room = mkRoom(store, "lifecycle");
-      const workerId = mkAgent(store, "z-worker");
+      const workerId = mkAgent(store, "z-worker", DEFAULT_DISPATCHER_PERSONA);
       const sender = mkAgent(store, "sender");
       store.joinRoom(room.id, workerId);
       store.joinRoom(room.id, sender);
@@ -824,7 +957,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (request.method === "thread/start") send({ id: request.id, result: { thread: { id: "thread" } } });
   if (request.method === "turn/start" && !bootstrapped) {
     bootstrapped = true;
-    send({ method: "item/completed", params: { threadId: "thread", turnId: "bootstrap", item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=z-worker" } } });
+    send({ method: "item/completed", params: { threadId: "thread", turnId: "bootstrap", item: { type: "agentMessage", phase: "final_answer", text: "AGENT_CHAT_PERSONA=z-worker" } } });
     send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "bootstrap", status: "completed" } } });
     send({ id: request.id, result: { turn: { id: "bootstrap" } } });
   } else if (request.method === "turn/start" && request.params.input[0].text === "test") {
@@ -892,7 +1025,7 @@ test.skipIf(process.platform === "win32").each(["SIGHUP", "repeated signals", "c
       const store = new ChatStore(path);
       try {
         const room = mkRoom(store, "lifecycle");
-        const workerId = mkAgent(store, "z-worker");
+        const workerId = mkAgent(store, "z-worker", DEFAULT_DISPATCHER_PERSONA);
         store.joinRoom(room.id, workerId);
       } finally {
         store.close();
@@ -912,7 +1045,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (request.method !== "turn/start") return;
   if (!bootstrapped) {
     bootstrapped = true;
-    send({ method: "item/completed", params: { threadId: "thread", turnId: "bootstrap", item: { type: "agentMessage", text: "AGENT_CHAT_PERSONA=z-worker" } } });
+    send({ method: "item/completed", params: { threadId: "thread", turnId: "bootstrap", item: { type: "agentMessage", phase: "final_answer", text: "AGENT_CHAT_PERSONA=z-worker" } } });
     send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "bootstrap", status: "completed" } } });
     send({ id: request.id, result: { turn: { id: "bootstrap" } } });
     return;

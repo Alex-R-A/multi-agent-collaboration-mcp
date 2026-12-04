@@ -369,7 +369,10 @@ class CodexWorker {
     ) {
       const turnId = params.turnId;
       const prior = this.agentMessages.get(turnId) ?? [];
-      prior.push(params.item.text ?? "");
+      prior.push({
+        text: params.item.text ?? "",
+        phase: params.item.phase ?? null,
+      });
       this.agentMessages.set(turnId, prior);
     }
     if (
@@ -447,7 +450,16 @@ class CodexWorker {
   }
 
   textForTurn(turnId) {
-    return (this.agentMessages.get(turnId) ?? []).join("\n");
+    return (this.agentMessages.get(turnId) ?? [])
+      .map((message) => message.text)
+      .join("\n");
+  }
+
+  bootstrapTextForTurn(turnId) {
+    const messages = this.agentMessages.get(turnId) ?? [];
+    const final = messages.findLast((message) => message.phase === "final_answer");
+    if (final) return final.text;
+    return messages.findLast((message) => message.phase === null)?.text ?? "";
   }
 
   commandForTurn(turnId) {
@@ -693,13 +705,30 @@ async function bootstrapWorker(worker, store, { room, model, modelVersion }) {
   const turnId = await worker.startTurn(prompt);
   const turn = await worker.waitForTurn(turnId);
   if (turn.status !== "completed") fail(`bootstrap turn ended with status ${turn.status}`);
-  const text = worker.textForTurn(turnId);
-  const agentId = text.match(/AGENT_CHAT_PERSONA=([A-Za-z0-9_-]+)/)?.[1];
-  if (!agentId) fail(`bootstrap did not return an Agent Chat persona; final response was: ${text}`);
+  const text = worker.bootstrapTextForTurn(turnId);
+  const agentIds = new Set(
+    [...text.matchAll(/AGENT_CHAT_PERSONA=([A-Za-z0-9_-]+)/g)].map((match) => match[1]),
+  );
+  if (agentIds.size !== 1) {
+    fail(`bootstrap did not return one unambiguous Agent Chat persona; final response was: ${text}`);
+  }
+  const [agentId] = agentIds;
   const roomRow = store.getRoomByName(room);
   if (!roomRow) fail(`worker did not create or join room ${room}; final response was: ${text}`);
-  const member = store.listAgents(roomRow.id, 60, agentId, 10).agents.find((entry) => entry.id === agentId);
-  if (!member) fail(`persona ${agentId} is not a member of room ${room}`);
+  const persona = store.getPersona(agentId);
+  const membership = store.getMembership(roomRow.id, agentId);
+  if (
+    !persona ||
+    persona.is_human !== 0 ||
+    persona.brand !== "openai" ||
+    persona.model !== model ||
+    persona.version !== modelVersion ||
+    persona.retired_at !== null ||
+    !membership ||
+    membership.left_at !== null
+  ) {
+    fail(`persona ${agentId} is not the active dispatcher worker in room ${room}`);
+  }
   return { agentId, roomRow };
 }
 
@@ -736,7 +765,12 @@ function postToken(store, roomId, senderId, agentId, token) {
 function findAcknowledgement(store, roomId, agentId, token) {
   return store
     .readHistory(roomId, 100)
-    .messages.find((message) => message.from === agentId && String(message.content).includes(token));
+    .messages.find(
+      (message) =>
+        message.from === agentId &&
+        typeof message.content === "string" &&
+        message.content.trim() === token,
+    );
 }
 
 async function runSelfTest({ store, worker, dispatcher, roomRow, agentId, senderId, signal }) {
