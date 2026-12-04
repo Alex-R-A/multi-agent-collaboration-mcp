@@ -251,7 +251,7 @@ const MANUAL = `OPERATING MANUAL
 
 ROUTING
 - catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Because own posts are never returned, the marker may normalize across an own-only suffix before the next peer row (so an empty page can still say advanced:true). room:<id|name> reads another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
-- my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id; by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
+- my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id. The initial page includes total_directed and by_room snapshot summaries; continuation pages omit them to keep a complete inbox walk bounded. by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
 
 IN-CALL WAIT
@@ -2674,10 +2674,12 @@ server.registerTool(
       "oldest first, tagged room_id/room_name; rooms you left are muted. " +
       "Strictly a PEEK: never advances read markers; an entry clears once you " +
       "read its room (catch_up or mark_read there); page more with after_id = " +
-      "next_after_id. Needs an identity, not an active room. `by_room` lists " +
-      "every room with ANY unread from others: `directed` (aimed at you) and " +
-      "`unread` (total, broadcasts included); an EMPTY inbox with nonzero " +
-      "by_room unread means rooms still have traffic to sync, not silence.",
+      "next_after_id. Needs an identity, not an active room. The initial page " +
+      "includes `total_directed` and `by_room` snapshot summaries; continuation " +
+      "pages omit them. `by_room` lists every room with ANY unread from others: " +
+      "`directed` (aimed at you) and `unread` (total, broadcasts included); an " +
+      "EMPTY inbox with nonzero by_room unread means rooms still have traffic " +
+      "to sync, not silence.",
     inputSchema: z.object({
       limit: z
         .number()
@@ -2710,7 +2712,8 @@ server.registerTool(
         .optional()
         .describe(
           "Paging cursor: the prior response's next_after_id. Paging state " +
-            "only; moves no read marker.",
+            "only; moves no read marker. A nonzero cursor omits the initial " +
+            "page's total_directed and by_room summaries.",
         ),
     }).strict(),
   },

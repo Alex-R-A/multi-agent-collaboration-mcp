@@ -1386,6 +1386,12 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS idx_messages_directed_candidates
         ON messages(room_id, seq)
         WHERE mentions IS NOT NULL OR reply_to_agent IS NOT NULL;
+      -- my_mentions pages across rooms by the global message id. The room-first
+      -- candidate index above cannot satisfy that order, so SQLite otherwise
+      -- sorts the whole remaining directed inbox for every page.
+      CREATE INDEX IF NOT EXISTS idx_messages_directed_global
+        ON messages(id)
+        WHERE mentions IS NOT NULL OR reply_to_agent IS NOT NULL;
 
       -- The memberships PK starts with room_id, while all-rooms poller probes
       -- start with one agent. Without this reverse index every quiet interval
@@ -4368,15 +4374,16 @@ export class ChatStore {
    * Paging: rows come back oldest-first by messages.id (a global total order
    * across rooms); pass next_after_id back as afterId to page past `limit` or
    * a byte cut without waiting for rooms to be read. afterId is paging state
-   * only; by_room counts stay marker-relative.
+   * only. total_directed and by_room are marker-relative snapshot summaries on
+   * the initial page only; continuation pages omit them.
    *
-   * by_room lists EVERY present room with any unread from others (most
-   * directed first), reporting both `directed` and total `unread` (broadcasts
-   * included): an empty inbox with nonzero unread means rooms have traffic to
-   * sync, not silence. by_room shares the byte budget (capped to a third,
-   * worst rooms dropped with by_room_truncated:true) so many chatty rooms
-   * cannot bury the entries themselves. Rows and counts read one DEFERRED
-   * snapshot.
+   * The initial by_room lists EVERY present room with any unread from others
+   * (most directed first), reporting both `directed` and total `unread`
+   * (broadcasts included): an empty inbox with nonzero unread means rooms have
+   * traffic to sync, not silence. by_room shares the byte budget (capped to a
+   * third, worst rooms dropped with by_room_truncated:true) so many chatty
+   * rooms cannot bury the entries themselves. Initial rows and counts read one
+   * DEFERRED snapshot.
    */
   myMentions(
     agentId: string,
@@ -4386,9 +4393,9 @@ export class ChatStore {
     afterId = 0,
   ): {
     messages: MentionRow[];
-    total_directed: number;
+    total_directed?: number;
     next_after_id: number;
-    by_room: { room_id: number; name: string; unread: number; directed: number }[];
+    by_room?: { room_id: number; name: string; unread: number; directed: number }[];
     by_room_truncated?: boolean;
     byte_limited?: boolean;
   } {
@@ -4416,69 +4423,88 @@ export class ChatStore {
       // bulk reader with no "more remain" signal when exactly `limit` directed
       // messages fit inside the byte budget: an agent paging on byte_limited
       // (the documented signal) then silently under-read its own inbox.
-      // Keep the candidate predicates in both queries below in sync with
-      // directedAt and idx_messages_directed_candidates. It is redundant for
-      // results but required for SQLite to prove the partial index is eligible.
+      // Keep the candidate predicate in sync with directedAt and the two
+      // partial directed indexes. It is redundant for results but required for
+      // SQLite to prove the global paging index is eligible.
       const { rows: fetched, exhausted } = this.fetchBounded<
         RawMessage & { gid: number; room_id: number; room_name: string }
       >(
         this.db.prepare(
           `SELECT ${messageCols(maxBytes)}, g.id AS gid, g.room_id AS room_id, r.name AS room_name
-           FROM ${MESSAGE_FROM}
-           JOIN memberships mb ON mb.room_id = g.room_id
-                AND mb.agent_id = ? AND mb.left_at IS NULL
+           FROM messages g INDEXED BY idx_messages_directed_global
+           LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
            JOIN rooms r ON r.id = g.room_id
-           WHERE g.seq > mb.last_read_seq
-             AND g.id > ? AND g.agent_id != ?
+           WHERE g.id > ? AND g.agent_id != ?
              AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
              AND ${directedAt("g")}
+             AND EXISTS (
+               SELECT 1 FROM memberships mb
+               WHERE mb.room_id = g.room_id AND mb.agent_id = ?
+                 AND mb.left_at IS NULL AND g.seq > mb.last_read_seq
+             )
            ORDER BY g.id ASC LIMIT ?`,
         ),
-        [agentId, afterId, agentId, agentId, agentId, limit + 1],
+        [afterId, agentId, agentId, agentId, agentId, limit + 1],
         maxBytes,
       );
       const hasExtra = fetched.length > limit;
       const rows = hasExtra ? fetched.slice(0, limit) : fetched;
 
-      // total_directed: a SCALAR aggregate over every present room -- NOT a
-      // materialized per-room array reduced in JS (a persona in 100k unread
-      // rooms otherwise cloned and sorted the whole set). Placeholders: the
-      // membership join, the author exclusion, then the directedAt pair.
-      const { td } = this.db
-        .prepare(
-          `SELECT COUNT(*) AS td FROM messages g
-           JOIN memberships mb ON mb.room_id = g.room_id
-                AND mb.agent_id = ? AND mb.left_at IS NULL
-           WHERE g.seq > mb.last_read_seq
-             AND g.agent_id != ?
-             AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
-             AND ${directedAt("g")}`,
-        )
-        .get(agentId, agentId, agentId, agentId) as {
-        td: number;
-      };
-      const total_directed = td;
+      let summary:
+        | {
+            total_directed: number;
+            by_room: {
+              room_id: number;
+              name: string;
+              unread: number;
+              directed: number;
+            }[];
+            by_room_truncated?: true;
+          }
+        | undefined;
+      if (afterId === 0) {
+        // The initial page carries one inbox snapshot. Recomputing these full
+        // aggregates on every continuation page makes a complete walk
+        // quadratic in the unread backlog.
+        const { td } = this.db
+          .prepare(
+            `SELECT COUNT(*) AS td FROM messages g
+             JOIN memberships mb ON mb.room_id = g.room_id
+                  AND mb.agent_id = ? AND mb.left_at IS NULL
+             WHERE g.seq > mb.last_read_seq
+               AND g.agent_id != ?
+               AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+               AND ${directedAt("g")}`,
+          )
+          .get(agentId, agentId, agentId, agentId) as {
+          td: number;
+        };
 
-      // by_room: fetch only the TOP rooms by directed count in SQL (bounded
-      // memory), most-directed first, then trim to the byte budget. The query
-      // lives in unreadByRoom, shared with catch_up's rooms_with_unread.
-      const BY_ROOM_MAX = 4000;
-      const byRoomFetch = this.unreadByRoom(agentId, BY_ROOM_MAX);
-      // Rooms past BY_ROOM_MAX (the least-directed) were dropped -- flag it.
-      const roomLimitHit = byRoomFetch.truncated;
-      const roomBudget = Math.floor(maxBytes / 3);
-      // Rows arrive most-directed first, so fitting drops the least-directed.
-      const trimmed = fitRoomSummary(byRoomFetch.rooms, roomBudget);
-      const byRoom = trimmed.rooms;
-      const by_room_truncated = trimmed.sizeTrimmed || roomLimitHit;
+        // Fetch only the TOP rooms by directed count in SQL (bounded memory),
+        // most-directed first, then trim to the byte budget. The query lives in
+        // unreadByRoom, shared with catch_up's rooms_with_unread.
+        const BY_ROOM_MAX = 4000;
+        const byRoomFetch = this.unreadByRoom(agentId, BY_ROOM_MAX);
+        const roomBudget = Math.floor(maxBytes / 3);
+        const trimmed = fitRoomSummary(byRoomFetch.rooms, roomBudget);
+        const byRoomTruncated = trimmed.sizeTrimmed || byRoomFetch.truncated;
+        summary = {
+          total_directed: td,
+          by_room: trimmed.rooms,
+          ...(byRoomTruncated ? { by_room_truncated: true } : {}),
+        };
+      }
 
-      // Joint budget with an exact envelope: messages get what by_room and
-      // the fixed response fields leave, floored at the stub allowance
-      // (which boundByBytes can always honor; at the schema's 1000-char
-      // minimum the floor still cannot push the total past maxBytes).
+      // The initial page uses the exact summary envelope. Continuation pages
+      // conservatively reserve the absent summary fields too. Messages get the
+      // remainder, floored at the stub allowance (which boundByBytes can always
+      // honor; at the schema's 1000-char minimum the floor still cannot push
+      // the total past maxBytes).
       const msgBudget = Math.max(
         STUB_ALLOWANCE,
-        maxBytes - JSON.stringify(byRoom).length - MENTIONS_ENVELOPE,
+        maxBytes -
+          (summary ? JSON.stringify(summary.by_room).length : 0) -
+          MENTIONS_ENVELOPE,
       );
       const { messages, byteLimited } = this.boundByBytes(
         rows,
@@ -4504,10 +4530,8 @@ export class ChatStore {
         messages.length > 0 ? rows[messages.length - 1].gid : afterId;
       return {
         messages,
-        total_directed,
+        ...summary,
         next_after_id,
-        by_room: byRoom,
-        ...(by_room_truncated ? { by_room_truncated: true } : {}),
         ...(more ? { byte_limited: true } : {}),
       };
     });

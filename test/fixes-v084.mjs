@@ -7,7 +7,7 @@
 //     schema caps
 //  - thread focal/parent/replies share one deferred snapshot
 //  - successful CAS posts reuse their zero-crossing proof
-//  - my_mentions entry/count scans use the directed-candidate partial index
+//  - my_mentions pages use a global directed index without repeated summaries
 //  - room activity follows the highest message seq, not timestamp ordering
 //  - catch_up computes its advisory cross-room summary outside IMMEDIATE
 //  - thread preorder remains numeric across the 10-to-11-digit seq boundary
@@ -295,7 +295,7 @@ await (async () => {
   s.close();
 }
 
-// --- DB review: my_mentions uses its directed-candidate partial index ----------
+// --- DB review: my_mentions pages one pass over globally ordered candidates ---
 {
   const s = new ChatStore(":memory:");
   const room = mkRoom(s, "mentions-index", null, null).id;
@@ -323,51 +323,121 @@ await (async () => {
     root.seq,
     null,
   );
+  const secondMention = s.postMessage(
+    room,
+    "peer",
+    "second mention",
+    "text",
+    ["me"],
+    null,
+    null,
+  );
   const prepare = s.db.prepare;
+  const unreadByRoom = s.unreadByRoom;
   let entrySql = "";
   let countSql = "";
+  let countPrepares = 0;
+  let roomSummaryCalls = 0;
+  let candidateVisits = 0;
+  s.db.function("observe_directed_candidate", (_id) => {
+    candidateVisits++;
+    return 1;
+  });
   s.db.prepare = function (sql) {
     const text = String(sql);
-    if (text.includes("g.id AS gid") && text.includes("JOIN memberships mb")) {
+    if (
+      text.includes("g.id AS gid") &&
+      text.includes("idx_messages_directed_global")
+    ) {
       entrySql = text;
+      return prepare.call(
+        this,
+        text.replace(
+          "WHERE g.id > ?",
+          "WHERE observe_directed_candidate(g.id) AND g.id > ?",
+        ),
+      );
     } else if (
       text.includes("SELECT COUNT(*) AS td") &&
       text.includes("JOIN memberships mb")
     ) {
       countSql = text;
+      countPrepares++;
     }
     return prepare.call(this, sql);
   };
-  let inbox;
+  s.unreadByRoom = function (...args) {
+    roomSummaryCalls++;
+    return unreadByRoom.apply(this, args);
+  };
+  let first;
+  let continuationOne;
+  let continuationTwo;
   try {
-    inbox = s.myMentions("me", 50, undefined, 100_000, 0);
+    first = s.myMentions("me", 1, undefined, 100_000, 0);
+    continuationOne = s.myMentions(
+      "me",
+      1,
+      undefined,
+      100_000,
+      first.next_after_id,
+    );
+    continuationTwo = s.myMentions(
+      "me",
+      1,
+      undefined,
+      100_000,
+      continuationOne.next_after_id,
+    );
   } finally {
     s.db.prepare = prepare;
+    s.unreadByRoom = unreadByRoom;
   }
   const entryPlan = entrySql
     ? prepare
         .call(s.db, `EXPLAIN QUERY PLAN ${entrySql}`)
-        .all("me", 0, "me", "me", "me", 51)
+        .all(0, "me", "me", "me", "me", 2)
     : [];
   const countPlan = countSql
     ? prepare
         .call(s.db, `EXPLAIN QUERY PLAN ${countSql}`)
         .all("me", "me", "me", "me")
     : [];
-  const usesCandidateIndex = (plan) =>
+  const usesIndex = (plan, index) =>
+    plan.some((row) => String(row.detail).includes(`USING INDEX ${index}`));
+  const sortsForOrder = (plan) =>
     plan.some((row) =>
-      String(row.detail).includes(
-        "SEARCH g USING INDEX idx_messages_directed_candidates",
-      ),
+      String(row.detail).includes("USE TEMP B-TREE FOR ORDER BY"),
     );
   check(
-    "my_mentions entry and count queries use the directed-candidate index",
-    inbox.messages.map((m) => m.seq).join(",") ===
-      `${mention.seq},${reply.seq}` &&
-      inbox.total_directed === 2 &&
-      usesCandidateIndex(entryPlan) &&
-      usesCandidateIndex(countPlan),
-    { inbox, entryPlan, countPlan },
+    "my_mentions streams three global-id pages and computes summaries only once",
+    first.messages.map((m) => m.seq).join(",") === `${mention.seq}` &&
+      continuationOne.messages.map((m) => m.seq).join(",") ===
+        `${reply.seq}` &&
+      continuationTwo.messages.map((m) => m.seq).join(",") ===
+        `${secondMention.seq}` &&
+      first.total_directed === 3 &&
+      Array.isArray(first.by_room) &&
+      continuationOne.total_directed === undefined &&
+      continuationOne.by_room === undefined &&
+      continuationTwo.total_directed === undefined &&
+      continuationTwo.by_room === undefined &&
+      countPrepares === 1 &&
+      roomSummaryCalls === 1 &&
+      candidateVisits === 5 &&
+      usesIndex(entryPlan, "idx_messages_directed_global") &&
+      !sortsForOrder(entryPlan) &&
+      usesIndex(countPlan, "idx_messages_directed_candidates"),
+    {
+      first,
+      continuationOne,
+      continuationTwo,
+      countPrepares,
+      roomSummaryCalls,
+      candidateVisits,
+      entryPlan,
+      countPlan,
+    },
   );
   s.close();
 }
