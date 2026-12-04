@@ -19,12 +19,24 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PREPARE = join(ROOT, "scripts", "prepare.mjs");
+const RUN_SUITE = join(ROOT, "test", "run-suite.mjs");
 const STAMP = join(ROOT, "scripts", "stamp-build.mjs");
 const TSCONFIG = join(ROOT, "tsconfig.json");
+const VITEST_FIXTURE = join(ROOT, "node_modules", "vitest", "vitest.mjs");
+const runSuiteSource = readFileSync(RUN_SUITE, "utf8");
+
+function runSuiteSourceBetween(start, end) {
+  const from = runSuiteSource.indexOf(start);
+  const to = runSuiteSource.indexOf(end, from);
+  if (from < 0 || to <= from) {
+    throw new Error(`test supervisor source markers not found: ${start}`);
+  }
+  return runSuiteSource.slice(from, to);
+}
 
 function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
@@ -65,6 +77,37 @@ function runNode(script, options = {}) {
 function readBuildInfo(root) {
   return JSON.parse(readFileSync(join(root, "dist", "build-info.json"), "utf8"));
 }
+
+test("test supervisor owns Windows Vitest trees with the Job wrapper", () => {
+  const child = { pid: 123 };
+  const spawnChild = vi.fn(() => child);
+  const wrapped = { file: "C:\\Windows\\powershell.exe", args: ["encoded-launch"] };
+  const launchWindows = vi.fn(() => wrapped);
+  const spawnTestProcess = Function(
+    "spawn", "process", "VITEST", "ROOT", "windowsJobLaunch", "grouped",
+    `"use strict";\n${runSuiteSourceBetween("function spawnTestProcess", "function displayPath")}\nreturn spawnTestProcess;`,
+  )(spawnChild, process, VITEST_FIXTURE, ROOT, launchWindows, true);
+  const file = "C:\\repo\\test\\fixture.test.mjs";
+
+  expect(spawnTestProcess(file, false)).toBe(child);
+  expect(launchWindows).toHaveBeenCalledWith(process.execPath, [VITEST_FIXTURE, "run", file]);
+  expect(spawnChild).toHaveBeenLastCalledWith(wrapped.file, wrapped.args, {
+    cwd: ROOT,
+    stdio: "inherit",
+    detached: false,
+    env: { ...process.env, AGENT_CHAT_MAX_WAIT_SECONDS: "25" },
+  });
+
+  expect(spawnTestProcess(file, true)).toBe(child);
+  expect(launchWindows).toHaveBeenCalledOnce();
+  expect(spawnChild).toHaveBeenLastCalledWith(process.execPath, [VITEST_FIXTURE, "run", file], {
+    cwd: ROOT,
+    stdio: "inherit",
+    detached: true,
+    env: { ...process.env, AGENT_CHAT_MAX_WAIT_SECONDS: "25" },
+  });
+  expect(runSuiteSource).toContain("const child = spawnTestProcess(file);");
+});
 
 test("prepare resolves a compiler hoisted to a workspace ancestor", () => {
   const workspace = mkdtempSync(join(tmpdir(), "aichat-hoisted-compiler-"));

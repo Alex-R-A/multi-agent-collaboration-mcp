@@ -1,9 +1,10 @@
-// Bounded sequential Vitest supervisor. Every file gets its own process group
-// so a timeout or failed cleanup cannot orphan nested MCP/web children.
+// Bounded sequential Vitest supervisor. Every file gets a POSIX process group
+// or Windows Job so a timeout cannot orphan nested MCP/web children.
 import { spawn } from "node:child_process";
 import { relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVitest } from "vitest/node";
+import { windowsJobLaunch } from "../scripts/windows-job.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const VITEST = fileURLToPath(import.meta.resolve("vitest/vitest.mjs"));
@@ -17,6 +18,22 @@ const TIMEOUT_OVERRIDES_MS = {
 
 let active = null;
 const grouped = process.platform !== "win32";
+
+function spawnTestProcess(file, groupProcesses = grouped) {
+  const args = [VITEST, "run", file];
+  const launch = groupProcesses
+    ? { file: process.execPath, args }
+    : windowsJobLaunch(process.execPath, args);
+  return spawn(launch.file, launch.args, {
+    cwd: ROOT,
+    stdio: "inherit",
+    detached: groupProcesses,
+    // Keep suite behavior deterministic even when an operator has opted a
+    // deployed MCP into longer waits. Tests covering the opt-in override this
+    // explicitly in their child environment.
+    env: { ...process.env, AGENT_CHAT_MAX_WAIT_SECONDS: "25" },
+  });
+}
 
 function displayPath(path) {
   return relative(ROOT, path).split(sep).join("/");
@@ -50,15 +67,7 @@ function run(file) {
   const name = displayPath(file);
   const timeoutMs = TIMEOUT_OVERRIDES_MS[name] ?? TEST_TIMEOUT_MS;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [VITEST, "run", file], {
-      cwd: ROOT,
-      stdio: "inherit",
-      detached: grouped,
-      // Keep suite behavior deterministic even when an operator has opted a
-      // deployed MCP into longer waits. Tests covering the opt-in override this
-      // explicitly in their child environment.
-      env: { ...process.env, AGENT_CHAT_MAX_WAIT_SECONDS: "25" },
-    });
+    const child = spawnTestProcess(file);
     active = child;
     let timedOut = false;
     let spawnError = null;
@@ -72,8 +81,8 @@ function run(file) {
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      // The direct Vitest process is gone. Kill any descendants it failed to
-      // reap that still occupy its process group before starting the next file.
+      // Repeat cleanup before starting the next file. On POSIX this reaps any
+      // surviving group members; on Windows the wrapper's exit closed its Job.
       killActive();
       active = null;
       resolve({ file: name, code, signal, timedOut, spawnError, timeoutMs });
