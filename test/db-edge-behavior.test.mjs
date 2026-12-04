@@ -46,6 +46,165 @@ describe("ChatStore edge behavior", () => {
     });
   });
 
+  it("replays an uncertain prune without deleting its retained messages", () => {
+    withStore((store) => {
+      const connectionId = randomUUID();
+      const identity = identifyPersona(store, "prune-replay", connectionId);
+      const id = identity.persona.id;
+      const room = store.createRoom("prune-replay", null, null, id);
+      store.joinRoom(room.id, id);
+      for (let seq = 1; seq <= 5; seq++) {
+        store.postMessage(room.id, id, `message ${seq}`, "text", null, null, null);
+      }
+      const deliver = (
+        operationId,
+        requestKey,
+        acknowledgeOperationId,
+      ) =>
+        store.pruneMessages(room.id, id, 3, true, {
+          operationId,
+          requestKey,
+          ...(acknowledgeOperationId === undefined
+            ? {}
+            : { acknowledgeOperationId }),
+        });
+
+      const first = deliver("prune-1", "keep-three-force");
+      expect(first).toEqual({ deleted: 2, kept: 3 });
+      for (let seq = 6; seq <= 7; seq++) {
+        store.postMessage(room.id, id, `message ${seq}`, "text", null, null, null);
+      }
+      expect(() => store.pruneMessages(room.id, id, 3, true)).toThrow(
+        /still unacknowledged/,
+      );
+      expect(deliver("prune-1", "keep-three-force")).toEqual(first);
+      expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([
+        3, 4, 5, 6, 7,
+      ]);
+      expect(() => deliver("prune-1", "changed-request")).toThrow(
+        /different arguments/,
+      );
+      expect(() => deliver("prune-2", "keep-three-force")).toThrow(
+        /still unacknowledged/,
+      );
+
+      const second = deliver("prune-2", "keep-three-force", "prune-1");
+      expect(second).toEqual({ deleted: 2, kept: 3 });
+      expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([
+        5, 6, 7,
+      ]);
+      expect(
+        store.db
+          .prepare("SELECT operation_id FROM prune_replays WHERE agent_id = ?")
+          .get(id),
+      ).toEqual({ operation_id: "prune-2" });
+
+      store.deleteRoom(room.id, id);
+      expect(store.pruneReplay(id, "prune-2")).toMatchObject({
+        room_id: room.id,
+        request_key: "keep-three-force",
+        result: second,
+      });
+      expect(store.retireConnection({ agentId: id, connectionId })).toBe(true);
+      expect(
+        store.db.prepare("SELECT count(*) AS n FROM prune_replays").get(),
+      ).toEqual({ n: 0 });
+    });
+  });
+
+  it("replays a refused prune after the unread blocker advances", () => {
+    withStore((store) => {
+      const author = identifyPersona(store, "prune-refusal-author").persona.id;
+      const reader = identifyPersona(store, "prune-refusal-reader").persona.id;
+      const room = store.createRoom("prune-refusal", null, null, author);
+      store.joinRoom(room.id, author);
+      store.joinRoom(room.id, reader);
+      for (let seq = 1; seq <= 3; seq++) {
+        store.postMessage(
+          room.id,
+          author,
+          `blocked ${seq}`,
+          "text",
+          null,
+          null,
+          null,
+        );
+      }
+      const delivery = (operationId, acknowledgeOperationId) => ({
+        operationId,
+        requestKey: "keep-one-safe",
+        ...(acknowledgeOperationId === undefined
+          ? {}
+          : { acknowledgeOperationId }),
+      });
+
+      const refused = store.pruneMessages(
+        room.id,
+        author,
+        1,
+        false,
+        delivery("refused-1"),
+      );
+      expect(refused).toMatchObject({
+        deleted: 0,
+        kept: 3,
+        refused: true,
+        would_delete_unread: 2,
+      });
+      store.markRead(room.id, reader);
+      expect(
+        store.pruneMessages(
+          room.id,
+          author,
+          1,
+          false,
+          delivery("refused-1"),
+        ),
+      ).toEqual(refused);
+      expect(store.readHistory(room.id, 10).messages).toHaveLength(3);
+
+      expect(
+        store.pruneMessages(
+          room.id,
+          author,
+          1,
+          false,
+          delivery("refused-2", "refused-1"),
+        ),
+      ).toEqual({ deleted: 2, kept: 1 });
+    });
+  });
+
+  it("rolls back a prune when persisting its replay fails", () => {
+    withStore((store) => {
+      const id = identifyPersona(store, "prune-rollback").persona.id;
+      const room = store.createRoom("prune-rollback", null, null, id);
+      store.joinRoom(room.id, id);
+      for (let seq = 1; seq <= 3; seq++) {
+        store.postMessage(room.id, id, `message ${seq}`, "text", null, null, null);
+      }
+      store.db.exec(`
+        CREATE TRIGGER reject_prune_replay
+        BEFORE INSERT ON prune_replays BEGIN
+          SELECT RAISE(ABORT, 'injected prune replay failure');
+        END;
+      `);
+
+      expect(() =>
+        store.pruneMessages(room.id, id, 1, true, {
+          operationId: "rollback-prune",
+          requestKey: "rollback-request",
+        }),
+      ).toThrow(/injected prune replay failure/);
+      expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([
+        1, 2, 3,
+      ]);
+      expect(
+        store.db.prepare("SELECT count(*) AS n FROM prune_replays").get(),
+      ).toEqual({ n: 0 });
+    });
+  });
+
   it("enforces direct recipient and room page limits before fetching or inserting rows", () => {
     withStore((store) => {
       const id = identifyPersona(store, "store-caps").persona.id;

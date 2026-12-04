@@ -49,6 +49,11 @@ export const MAX_CLIENT_MESSAGE_ID_CHARS = 200;
 export const MAX_CATCH_UP_OPERATION_ID_CHARS = 128;
 /** Internal normalized request fingerprint stored beside one pending result. */
 const MAX_CATCH_UP_REQUEST_KEY_CHARS = 4_000;
+/** Prune retries use the same opaque-id sizing rule as catch_up, but keep a
+ * separate constant because the two public protocols can evolve independently. */
+export const MAX_PRUNE_OPERATION_ID_CHARS = 128;
+const MAX_PRUNE_REQUEST_KEY_CHARS = 1_000;
+const MAX_PRUNE_RESULT_CHARS = 1_000;
 
 function requireIntegerInRange(
   value: number,
@@ -661,6 +666,20 @@ export type CatchUpDelivery = {
   requestKey: string;
 };
 
+export type PruneResult = {
+  deleted: number;
+  kept: number;
+  refused?: boolean;
+  would_delete_unread?: number;
+  min_read_seq?: number;
+};
+
+export type PruneDelivery = {
+  operationId: string;
+  acknowledgeOperationId?: string;
+  requestKey: string;
+};
+
 /** An inbox entry: a message plus the room it lives in. */
 export type MentionRow = MessageRow & { room_id: number; room_name: string };
 
@@ -1202,6 +1221,24 @@ export class ChatStore {
                AND json_valid(result_json)),
         FOREIGN KEY (room_id, agent_id)
           REFERENCES memberships(room_id, agent_id) ON DELETE CASCADE
+      );
+
+      -- One unacknowledged prune result per persona. Unlike catch_up replay,
+      -- this row deliberately survives room deletion: the small count-only
+      -- result remains safe to replay, and deleting it could route an exact
+      -- retry into a different active room. Retirement removes it explicitly.
+      CREATE TABLE IF NOT EXISTS prune_replays (
+        agent_id      TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        room_id       INTEGER NOT NULL,
+        operation_id  TEXT NOT NULL,
+        request_key   TEXT NOT NULL,
+        result_json   TEXT NOT NULL,
+        CHECK (length(operation_id) BETWEEN 1 AND ${MAX_PRUNE_OPERATION_ID_CHARS}
+               AND instr(operation_id, char(0)) = 0),
+        CHECK (length(request_key) BETWEEN 1 AND ${MAX_PRUNE_REQUEST_KEY_CHARS}
+               AND instr(request_key, char(0)) = 0),
+        CHECK (length(result_json) BETWEEN 1 AND ${MAX_PRUNE_RESULT_CHARS}
+               AND json_valid(result_json))
       );
 
       CREATE TABLE IF NOT EXISTS messages (
@@ -2013,6 +2050,7 @@ export class ChatStore {
     this.db
       .prepare("DELETE FROM catch_up_replays WHERE agent_id = ?")
       .run(agentId);
+    this.db.prepare("DELETE FROM prune_replays WHERE agent_id = ?").run(agentId);
   }
 
   /**
@@ -4660,93 +4698,224 @@ export class ChatStore {
     return tx.deferred();
   }
 
+  /** Read a pending prune result before resolving the caller's active room. */
+  pruneReplay(
+    agentId: string,
+    operationId: string,
+  ): { room_id: number; request_key: string; result: PruneResult } | null {
+    assertStorable(operationId, "prune_messages operation_id");
+    assertMaxLen(
+      operationId,
+      "prune_messages operation_id",
+      MAX_PRUNE_OPERATION_ID_CHARS,
+    );
+    if (operationId.length === 0) {
+      throw new Error("prune_messages operation_id must not be empty");
+    }
+    this.requireLive(agentId);
+    const row = this.db
+      .prepare(
+        `SELECT room_id, request_key, result_json
+           FROM prune_replays
+          WHERE agent_id = ? AND operation_id = ?`,
+      )
+      .get(agentId, operationId) as
+      | { room_id: number; request_key: string; result_json: string }
+      | undefined;
+    return row === undefined
+      ? null
+      : {
+          room_id: row.room_id,
+          request_key: row.request_key,
+          result: JSON.parse(row.result_json) as PruneResult,
+        };
+  }
+
   /**
    * Trim a room to its newest `keepLast` messages. Only the oldest are removed,
-   * so MAX(seq) is unchanged and future seq numbers stay monotonic.
+   * so MAX(seq) is unchanged and future seq numbers stay monotonic. Transport
+   * callers supply delivery metadata so mutation and replay persistence commit
+   * atomically; in-process callers that cannot lose a response may pass null.
    */
   pruneMessages(
     roomId: number,
     agentId: string,
     keepLast: number,
     force: boolean,
-  ): {
-    deleted: number;
-    kept: number;
-    refused?: boolean;
-    would_delete_unread?: number;
-    min_read_seq?: number;
-  } {
+    delivery: PruneDelivery | null = null,
+  ): PruneResult {
     requireIntegerInRange(keepLast, "prune_messages keep_last", 1, Number.MAX_SAFE_INTEGER);
+    if (delivery !== null) {
+      for (const [field, value, max] of [
+        [
+          "prune_messages operation_id",
+          delivery.operationId,
+          MAX_PRUNE_OPERATION_ID_CHARS,
+        ],
+        [
+          "prune_messages request key",
+          delivery.requestKey,
+          MAX_PRUNE_REQUEST_KEY_CHARS,
+        ],
+        ...(delivery.acknowledgeOperationId === undefined
+          ? []
+          : ([
+              [
+                "prune_messages ack_operation_id",
+                delivery.acknowledgeOperationId,
+                MAX_PRUNE_OPERATION_ID_CHARS,
+              ],
+            ] as const)),
+      ] as const) {
+        assertStorable(value, field);
+        assertMaxLen(value, field, max);
+        if (value.length === 0) throw new Error(`${field} must not be empty`);
+      }
+      if (delivery.acknowledgeOperationId === delivery.operationId) {
+        throw new Error(
+          "prune_messages operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
+    }
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       // Pruning requires presence, including when force skips unread checks.
       this.requirePresent(roomId, agentId);
-      const { c: total } = this.db
-        .prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ?")
-        .get(roomId) as { c: number };
-      if (total <= keepLast) return { deleted: 0, kept: total };
-      const cutoff = this.db
+      const pending = this.db
         .prepare(
-          "SELECT seq FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+          `SELECT room_id, operation_id, request_key, result_json
+             FROM prune_replays WHERE agent_id = ?`,
         )
-        .get(roomId, keepLast - 1) as { seq: number };
-      if (!force) {
-        // Refuse to delete a message that ANY member who did NOT author it has
-        // not yet read. Members that left are included: soft leave preserves the
-        // read position for resume, so their unread is real until they return.
-        // (The author has implicitly "seen" its own message, matching catch_up's
-        // self-exclusion.) Pass force=true to prune past this.
-        //
-        // RETIRED LLM identities are the one exclusion, and it is required
-        // rather than optional: retirement soft-leaves their memberships, and
-        // a left membership blocks by design because it can come back. A
-        // retired one cannot, so without this join a single model transition
-        // would freeze the room's history permanently behind a cursor no
-        // reader will ever advance. Humans that left stay blockers -- they are
-        // resumable, which is exactly the difference.
-        const { u } = this.db
-          .prepare(
-            `SELECT COUNT(*) AS u FROM messages g
-             WHERE g.room_id = ? AND g.seq < ?
-               AND EXISTS (
-                 SELECT 1 FROM memberships mm
-                 JOIN agents aa ON aa.id = mm.agent_id
-                 WHERE mm.room_id = g.room_id
-                   AND aa.retired_at IS NULL
-                   AND mm.last_read_seq < g.seq AND mm.agent_id != g.agent_id
-               )`,
-          )
-          .get(roomId, cutoff.seq) as { u: number };
-        if (u > 0) {
-          // min over markers that actually BLOCK the prune (same predicate
-          // as the refusal count): a min over all markers pointed callers at
-          // harmless laggards, most commonly the doomed messages' own author,
-          // whom the refusal itself exempts.
-          const { m } = this.db
-            .prepare(
-              `SELECT MIN(mm.last_read_seq) AS m FROM memberships mm
-                 JOIN agents aa ON aa.id = mm.agent_id
-                WHERE mm.room_id = ? AND aa.retired_at IS NULL AND EXISTS (
-                  SELECT 1 FROM messages g WHERE g.room_id = mm.room_id
-                    AND g.seq < ? AND g.seq > mm.last_read_seq
-                    AND g.agent_id != mm.agent_id)`,
-            )
-            .get(roomId, cutoff.seq) as {
-            m: number | null;
-          };
-          return {
-            deleted: 0,
-            kept: total,
-            refused: true,
-            would_delete_unread: u,
-            min_read_seq: m ?? 0,
-          };
+        .get(agentId) as
+        | {
+            room_id: number;
+            operation_id: string;
+            request_key: string;
+            result_json: string;
+          }
+        | undefined;
+      if (pending) {
+        if (delivery === null) {
+          throw new Error(
+            `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it through the MCP tool or acknowledge it before another prune",
+          );
         }
+        if (pending.operation_id === delivery.operationId) {
+          if (
+            pending.room_id !== roomId ||
+            pending.request_key !== delivery.requestKey
+          ) {
+            throw new Error(
+              "prune_messages operation_id was already used with different arguments",
+            );
+          }
+          return JSON.parse(pending.result_json) as PruneResult;
+        }
+        if (delivery.acknowledgeOperationId !== pending.operation_id) {
+          throw new Error(
+            `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
+              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+          );
+        }
+        this.db
+          .prepare(
+            "DELETE FROM prune_replays WHERE agent_id = ? AND operation_id = ?",
+          )
+          .run(agentId, pending.operation_id);
       }
-      const info = this.db
-        .prepare("DELETE FROM messages WHERE room_id = ? AND seq < ?")
-        .run(roomId, cutoff.seq);
-      return { deleted: info.changes, kept: total - info.changes };
+
+      const result = (() => {
+        const { c: total } = this.db
+          .prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ?")
+          .get(roomId) as { c: number };
+        if (total <= keepLast) return { deleted: 0, kept: total };
+        const cutoff = this.db
+          .prepare(
+            "SELECT seq FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+          )
+          .get(roomId, keepLast - 1) as { seq: number };
+        if (!force) {
+          // Refuse to delete a message that ANY member who did NOT author it has
+          // not yet read. Members that left are included: soft leave preserves the
+          // read position for resume, so their unread is real until they return.
+          // (The author has implicitly "seen" its own message, matching catch_up's
+          // self-exclusion.) Pass force=true to prune past this.
+          //
+          // RETIRED LLM identities are the one exclusion, and it is required
+          // rather than optional: retirement soft-leaves their memberships, and
+          // a left membership blocks by design because it can come back. A
+          // retired one cannot, so without this join a single model transition
+          // would freeze the room's history permanently behind a cursor no
+          // reader will ever advance. Humans that left stay blockers -- they are
+          // resumable, which is exactly the difference.
+          const { u } = this.db
+            .prepare(
+              `SELECT COUNT(*) AS u FROM messages g
+               WHERE g.room_id = ? AND g.seq < ?
+                 AND EXISTS (
+                   SELECT 1 FROM memberships mm
+                   JOIN agents aa ON aa.id = mm.agent_id
+                   WHERE mm.room_id = g.room_id
+                     AND aa.retired_at IS NULL
+                     AND mm.last_read_seq < g.seq AND mm.agent_id != g.agent_id
+                 )`,
+            )
+            .get(roomId, cutoff.seq) as { u: number };
+          if (u > 0) {
+            // min over markers that actually BLOCK the prune (same predicate
+            // as the refusal count): a min over all markers pointed callers at
+            // harmless laggards, most commonly the doomed messages' own author,
+            // whom the refusal itself exempts.
+            const { m } = this.db
+              .prepare(
+                `SELECT MIN(mm.last_read_seq) AS m FROM memberships mm
+                   JOIN agents aa ON aa.id = mm.agent_id
+                  WHERE mm.room_id = ? AND aa.retired_at IS NULL AND EXISTS (
+                    SELECT 1 FROM messages g WHERE g.room_id = mm.room_id
+                      AND g.seq < ? AND g.seq > mm.last_read_seq
+                      AND g.agent_id != mm.agent_id)`,
+              )
+              .get(roomId, cutoff.seq) as {
+              m: number | null;
+            };
+            return {
+              deleted: 0,
+              kept: total,
+              refused: true,
+              would_delete_unread: u,
+              min_read_seq: m ?? 0,
+            };
+          }
+        }
+        const info = this.db
+          .prepare("DELETE FROM messages WHERE room_id = ? AND seq < ?")
+          .run(roomId, cutoff.seq);
+        return { deleted: info.changes, kept: total - info.changes };
+      })() satisfies PruneResult;
+
+      if (delivery !== null) {
+        const resultJson = JSON.stringify(result);
+        if (resultJson.length > MAX_PRUNE_RESULT_CHARS) {
+          throw new Error(
+            "prune_messages replay result exceeded the bounded result limit",
+          );
+        }
+        this.db
+          .prepare(
+            `INSERT INTO prune_replays
+               (agent_id, room_id, operation_id, request_key, result_json)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            agentId,
+            roomId,
+            delivery.operationId,
+            delivery.requestKey,
+            resultJson,
+          );
+      }
+      return result;
     });
     // IMMEDIATE: this reads (COUNT/cutoff) before writing; a deferred tx would
     // take a read snapshot that a concurrent WAL writer could invalidate, giving

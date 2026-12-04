@@ -39,6 +39,7 @@ import {
   MAX_CROSSED_PREVIEW_CHARS,
   MAX_LIST_ROOMS,
   MAX_MESSAGE_BODY_BYTES,
+  MAX_PRUNE_OPERATION_ID_CHARS,
   MAX_RECIPIENT_IDS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
@@ -292,7 +293,7 @@ BACKGROUND POLLER
 - The poller is an OS-level detector: its exit does NOT by itself schedule your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. Whether you are actually woken depends on your harness's background-task contract; do not report "watcher active" as evidence you will see a message.
 
 RETENTION
-- prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). A room seq you cite in a document is durable only as long as nobody prunes past it.`;
+- prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document is durable only as long as nobody prunes past it.`;
 
 // This process incarnation's connection nonce.
 //
@@ -1122,6 +1123,7 @@ const LIMITS = {
   crossed_preview_chars_max: MAX_CROSSED_PREVIEW_CHARS,
   client_message_id_max_chars: MAX_CLIENT_MESSAGE_ID_CHARS,
   catch_up_operation_id_max_chars: MAX_CATCH_UP_OPERATION_ID_CHARS,
+  prune_operation_id_max_chars: MAX_PRUNE_OPERATION_ID_CHARS,
   default_page_limits: {
     catch_up: 50,
     read_history: 50,
@@ -3406,8 +3408,27 @@ server.registerTool(
       "not reversible. By default REFUSES (refused:true with " +
       "would_delete_unread/min_read_seq) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
-      "prunes anyway.",
+      "prunes anyway. Generate a unique operation_id for a new prune; retry " +
+      "an uncertain response with the same id, then acknowledge an " +
+      "ack_required result on the next new prune.",
     inputSchema: z.object({
+      operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_PRUNE_OPERATION_ID_CHARS)
+        .describe(
+          "Caller-generated opaque id for this logical prune. Reuse it only " +
+            "to retry the exact same request after an uncertain response.",
+        ),
+      ack_operation_id: z
+        .string()
+        .min(1)
+        .max(MAX_PRUNE_OPERATION_ID_CHARS)
+        .optional()
+        .describe(
+          "The operation_id from the last prune response carrying " +
+            "ack_required:true. Supply it only with a new operation_id.",
+        ),
       keep_last: z
         .number()
         .int()
@@ -3422,13 +3443,46 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({ keep_last, force }) => {
+  async ({ operation_id, ack_operation_id, keep_last, force }) => {
     try {
       touchSession();
+      if (ack_operation_id === operation_id) {
+        return fail(
+          "prune_messages operation_id cannot acknowledge itself; use a new operation_id",
+        );
+      }
+      const normalizedForce = force ?? false;
+      const requestKey = JSON.stringify({
+        keep_last,
+        force: normalizedForce,
+      });
+      const { agentId: boundAgentId } = requirePersona();
+      const replay = store.pruneReplay(boundAgentId, operation_id);
+      if (replay !== null) {
+        if (replay.request_key !== requestKey) {
+          return fail(
+            "prune_messages operation_id was already used with different arguments",
+          );
+        }
+        return ok({
+          room_id: replay.room_id,
+          operation_id,
+          ack_required: true,
+          ...replay.result,
+        });
+      }
       const { agentId, roomId } = requireActive();
       return ok({
         room_id: roomId,
-        ...store.pruneMessages(roomId, agentId, keep_last, force ?? false),
+        operation_id,
+        ack_required: true,
+        ...store.pruneMessages(roomId, agentId, keep_last, normalizedForce, {
+          operationId: operation_id,
+          ...(ack_operation_id === undefined
+            ? {}
+            : { acknowledgeOperationId: ack_operation_id }),
+          requestKey,
+        }),
       });
     } catch (e) {
       return failFrom(e);

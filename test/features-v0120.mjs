@@ -704,6 +704,105 @@ const mcpFixtureRun = (async () => {
     { recovered: recovered.data, replayRow },
   );
 
+  const pruneRoom = mkRoom(store, "prune-replay-mcp", null, null).id;
+  await call("join_room", { room: "prune-replay-mcp" });
+  for (let seq = 1; seq <= 5; seq++) {
+    store.postMessage(
+      pruneRoom,
+      mcpAgentId,
+      `prune ${seq}`,
+      "text",
+      null,
+      null,
+      null,
+    );
+  }
+  const missingPruneId = await call("prune_messages", {
+    keep_last: 3,
+    force: true,
+  });
+  const firstPrune = await call("prune_messages", {
+    operation_id: "v0120-prune-1",
+    keep_last: 3,
+    force: true,
+  });
+  for (let seq = 6; seq <= 7; seq++) {
+    store.postMessage(
+      pruneRoom,
+      mcpAgentId,
+      `prune ${seq}`,
+      "text",
+      null,
+      null,
+      null,
+    );
+  }
+  await call("join_room", { room: "mcp-priority" });
+  const replayedPrune = await call("prune_messages", {
+    operation_id: "v0120-prune-1",
+    keep_last: 3,
+    force: true,
+  });
+  const changedPrune = await call("prune_messages", {
+    operation_id: "v0120-prune-1",
+    keep_last: 2,
+    force: true,
+  });
+  const unacknowledgedPrune = await call("prune_messages", {
+    operation_id: "v0120-prune-2",
+    keep_last: 3,
+    force: true,
+  });
+  check(
+    "P2b uncertain prune replay is required, room-stable, and non-destructive",
+    missingPruneId.isError === true &&
+      firstPrune.data.deleted === 2 && firstPrune.data.kept === 3 &&
+      firstPrune.data.ack_required === true &&
+      replayedPrune.isError !== true &&
+      JSON.stringify(replayedPrune.data) === JSON.stringify(firstPrune.data) &&
+      replayedPrune.data.room_id === pruneRoom &&
+      changedPrune.isError === true &&
+      /different arguments/.test(changedPrune.data.error) &&
+      unacknowledgedPrune.isError === true &&
+      /still unacknowledged/.test(unacknowledgedPrune.data.error) &&
+      store.readHistory(pruneRoom, 10).messages
+        .map((message) => message.seq)
+        .join(",") === "3,4,5,6,7",
+    {
+      missingPruneId: missingPruneId.data,
+      firstPrune: firstPrune.data,
+      replayedPrune: replayedPrune.data,
+      changedPrune: changedPrune.data,
+      unacknowledgedPrune: unacknowledgedPrune.data,
+    },
+  );
+
+  await call("join_room", { room: "prune-replay-mcp" });
+  const secondPrune = await call("prune_messages", {
+    operation_id: "v0120-prune-2",
+    ack_operation_id: "v0120-prune-1",
+    keep_last: 3,
+    force: true,
+  });
+  store.deleteRoom(pruneRoom, mcpAgentId);
+  const replayAfterDelete = await call("prune_messages", {
+    operation_id: "v0120-prune-2",
+    keep_last: 3,
+    force: true,
+  });
+  check(
+    "P2b an acknowledged new prune replaces one bounded replay that survives room deletion",
+    secondPrune.isError !== true && secondPrune.data.deleted === 2 &&
+      secondPrune.data.kept === 3 &&
+      replayAfterDelete.isError !== true &&
+      JSON.stringify(replayAfterDelete.data) === JSON.stringify(secondPrune.data) &&
+      store.db
+        .prepare("SELECT count(*) AS n FROM prune_replays WHERE agent_id = ?")
+        .get(mcpAgentId).n === 1,
+    { secondPrune: secondPrune.data, replayAfterDelete: replayAfterDelete.data },
+  );
+  await call("join_room", { room: "mcp-priority" });
+
   const otherRoom = mkRoom(store, "claims-other", null, null).id;
   const unjoinedRoom = mkRoom(store, "claims-unjoined", null, null).id;
   await call("join_room", { room: "claims-other" });
