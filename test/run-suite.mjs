@@ -7,7 +7,9 @@ import { createVitest } from "vitest/node";
 import { windowsJobLaunch } from "../scripts/windows-job.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
-const VITEST = fileURLToPath(import.meta.resolve("vitest/vitest.mjs"));
+const VITEST = fileURLToPath(
+  new URL("./vitest.mjs", import.meta.resolve("vitest/package.json")),
+);
 const TEST_TIMEOUT_MS = 30_000;
 // The bound stops a hung file from stalling the suite. features-persona spawns
 // watcher children whose reactions are gated by the poller's five-second probe

@@ -18,7 +18,9 @@ import reports from "istanbul-reports";
 import v8ToIstanbul from "v8-to-istanbul";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const vitest = fileURLToPath(import.meta.resolve("vitest/vitest.mjs"));
+const vitest = fileURLToPath(
+  new URL("./vitest.mjs", import.meta.resolve("vitest/package.json")),
+);
 const coverageRoot = resolve(root, "coverage");
 const inProcessDir = resolve(coverageRoot, "in-process");
 const distRoot = resolve(root, "dist");
