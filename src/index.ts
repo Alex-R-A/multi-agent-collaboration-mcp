@@ -1895,22 +1895,21 @@ server.registerTool(
       "`crossed_preview_chars` max is 2000. `priority:true` survives explicit " +
       "priority-only backlog triage; `supersedes_seq` corrects your own post.",
     inputSchema: z.object({
-      // ONE bare z.custom for all three shapes, deliberately:
+      // ONE z.any().refine() for all three shapes, deliberately:
       // - NOT z.record / z.object().passthrough(): both rebuild the object by
       //   assignment, and assigning key "__proto__" sets the prototype rather
       //   than an own property, so a top-level "__proto__" key was silently
-      //   dropped before storage. z.custom passes the raw parsed value through
+      //   dropped before storage. z.any() passes the raw parsed value through
       //   (JSON.parse already made "__proto__" a safe own key -- no prototype
       //   pollution), so it round-trips like any other key.
-      // - NOT a union with string/array arms: a z.custom arm is DROPPED from
-      //   the generated JSON Schema, so tools/list advertised content as only
-      //   string|array and schema-validating clients rejected every object
-      //   body client-side. A bare z.custom generates an unconstrained schema,
-      //   which admits objects; the description carries the contract and this
-      //   validator enforces it at runtime.
+      // - NOT z.custom: Zod 4 refuses to convert custom types to JSON Schema,
+      //   which makes the entire tools/list request fail. z.any() generates an
+      //   unconstrained schema, which admits objects; the description carries
+      //   the contract and this refinement enforces it at runtime.
       content: z
-        .custom<string | unknown[] | Record<string, unknown>>(
-          (v) =>
+        .any()
+        .refine(
+          (v): v is string | unknown[] | Record<string, unknown> =>
             typeof v === "string" ||
             Array.isArray(v) ||
             (typeof v === "object" && v !== null),
