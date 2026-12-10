@@ -45,14 +45,14 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "better-sqlite3": "^11.8.0",
+    "better-sqlite3": "^13.2.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@bcoe/v8-coverage": "^1.0.2",
     "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^22.10.0",
     "@vitest/coverage-v8": "^4.1.12",
-    "@bcoe/v8-coverage": "^1.0.2",
     "istanbul-lib-coverage": "^3.2.2",
     "istanbul-lib-report": "^3.0.1",
     "istanbul-reports": "^3.2.0",
