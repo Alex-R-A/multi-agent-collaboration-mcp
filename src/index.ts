@@ -1931,7 +1931,12 @@ server.registerTool(
         )
         .max(MAX_RECIPIENT_IDS)
         .optional()
-        .describe("agent_ids this message is directed at (mentions); max 100"),
+        .describe(
+          "agent_ids this message is directed at (mentions); max 100. Tags " +
+            "route mentions-only wakes and my_mentions; every room member " +
+            "can still read the message. Use a separate room for work others " +
+            "must not see.",
+        ),
       reply_to_seq: z
         .number()
         .int()

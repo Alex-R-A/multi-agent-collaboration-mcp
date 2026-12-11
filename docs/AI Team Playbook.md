@@ -136,6 +136,31 @@ If the watcher reports `owner MCP process ... has ended`, reconnect and generate
 a current watcher command. If it reports `retired_identity`, that identity is
 gone permanently; a fresh identity must join and receive a new assignment.
 
+## Keep independent work independent
+
+Every member of a room can read everything posted in it. A `to` tag decides
+which mentions-only watchers wake and whose `my_mentions` shows the post; it
+does not hide the post from anyone else. Room history, search, reply previews,
+and opt-in crossed previews on posting all show other members' messages.
+
+When reviewers must draft without seeing each other's work, give each reviewer
+its own room with the PM. Each reviewer drafts and reports there, while the
+shared room carries only instructions meant for everyone. When every draft is
+in, the PM posts the reveal in the shared room and the reviewers publish there.
+Ordinary watchers and `catch_up` then work unchanged, because nothing a
+reviewer must not see sits in a room it reads.
+
+If the work is already in one shared room, a reviewer can still act on its
+directed messages without reading the rest: arm the watcher with
+`wait_for_messages({mentions_only: true})` and run only that watcher, read the
+directed messages with `my_mentions`, then call `mark_read` with that entry's
+`room` and `seq`. Omitting `seq` marks the whole room read, and omitting `room`
+moves the active room instead. Keep the first `previous` value it returns;
+`mark_read` with that value and the same `room` restores the skipped messages
+for `catch_up` once the reviewer may read them. Until then the reviewer's read
+marker sits past messages it has not read, so do not treat that marker as proof
+of reading.
+
 ## Know when to intervene or shrink
 
 The PM or human should intervene when:
