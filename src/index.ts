@@ -2728,7 +2728,9 @@ server.registerTool(
     description:
       "Cross-room INBOX: unread messages directed at you (your @mentions, or " +
       "replies to messages you wrote) across EVERY room you are present in, " +
-      "oldest first, tagged room_id/room_name; rooms you left are muted. " +
+      "oldest first, tagged message_id/room_id/room_name; rooms you left " +
+      "are muted. mark_read({message_id}) clears through one entry " +
+      "without reading the rest of its room. " +
       "Strictly a PEEK: never advances read markers; an entry clears once you " +
       "read its room (catch_up or mark_read there); page more with after_id = " +
       "next_after_id. Needs an identity, not an active room. The initial page " +
@@ -2885,10 +2887,10 @@ server.registerTool(
               "wake clears only when the room's read marker passes that " +
               "message: catch_up does that but returns EVERY unread message " +
               "in the room. To handle only directed messages, read them with " +
-              "my_mentions, then mark_read with that entry's room AND seq " +
-              "(omitting seq marks everything read; omitting room moves the " +
-              "active room) and keep the first `previous` to restore the " +
-              "skipped backlog later. Run only this watcher while doing so.",
+              "my_mentions, then mark_read({message_id}) with the last " +
+              "entry you handled in that room, and keep the first `previous` " +
+              "to restore the skipped backlog later. Run only this watcher " +
+              "while doing so.",
           ),
         timeout: z
           .number()
@@ -3084,10 +3086,12 @@ server.registerTool(
       "Advance (or rewind) your read marker WITHOUT returning messages. Omit " +
       "`seq` to jump to the latest (skip the backlog); a lower `seq` " +
       "re-exposes messages to catch_up. Nothing is deleted; read_history " +
-      "still sees everything. seq values are per-room: pass `room` with " +
-      "any seq taken from my_mentions or another room, or the ACTIVE room's " +
-      "marker moves instead. Generate a unique operation_id for a new mark; " +
-      "retry an uncertain response with the same id, then acknowledge an " +
+      "still sees everything. seq values are per-room and `room` defaults " +
+      "to the active room. A move past an unread message directed at you " +
+      "must name its target with `message_id` (from my_mentions); otherwise " +
+      "it is refused and nothing moves. Generate a unique operation_id for " +
+      "a new mark; retry an uncertain response with the same id, then " +
+      "acknowledge an " +
       "ack_required result on the next new mark.",
     inputSchema: z.object({
       operation_id: z
@@ -3122,9 +3126,20 @@ server.registerTool(
           "Room whose marker moves (id or name) without changing the active " +
             "room. Omitted: the active room.",
         ),
+      message_id: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          "Move the marker to exactly this message, named by the " +
+            "database-wide message_id my_mentions returns; its room and seq " +
+            "come from the message itself, so omit room and seq. The room " +
+            "must be one you are in; the active room is unchanged.",
+        ),
     }).strict(),
   },
-  async ({ operation_id, ack_operation_id, seq, room }) => {
+  async ({ operation_id, ack_operation_id, seq, room, message_id }) => {
     try {
       touchSession();
       if (ack_operation_id === operation_id) {
@@ -3132,7 +3147,16 @@ server.registerTool(
           "mark_read operation_id cannot acknowledge itself; use a new operation_id",
         );
       }
-      const requestKey = JSON.stringify({ seq: seq ?? null, room: room ?? null });
+      if (message_id !== undefined && (seq !== undefined || room !== undefined)) {
+        return fail(
+          "message_id names the room and seq itself; omit room and seq",
+        );
+      }
+      const requestKey = JSON.stringify({
+        seq: seq ?? null,
+        room: room ?? null,
+        message_id: message_id ?? null,
+      });
       const { agentId: boundAgentId } = requirePersona();
       const replay = store.markReadReplay(boundAgentId, operation_id);
       if (replay !== null) {
@@ -3151,18 +3175,35 @@ server.registerTool(
       // Replay above runs BEFORE room resolution, as in catch_up: an exact
       // retry stays on its first room even if the active room changed since.
       // An explicit room leaves the active room unchanged.
-      const { agentId, roomId } = resolveTargetRoom(room);
+      let target: { agentId: string; roomId: number; seq: number | undefined };
+      if (message_id !== undefined) {
+        const location = store.messageLocation(message_id);
+        if (location === undefined) {
+          return fail(
+            `no message ${message_id}: it was never written or has been pruned`,
+          );
+        }
+        target = {
+          agentId: boundAgentId,
+          roomId: location.room_id,
+          seq: location.seq,
+        };
+      } else {
+        const resolved = resolveTargetRoom(room);
+        target = { agentId: resolved.agentId, roomId: resolved.roomId, seq };
+      }
+      const { agentId, roomId } = target;
       return ok({
         room_id: roomId,
         operation_id,
         ack_required: true,
-        ...store.markRead(roomId, agentId, seq, {
+        ...store.markRead(roomId, agentId, target.seq, {
           operationId: operation_id,
           ...(ack_operation_id === undefined
             ? {}
             : { acknowledgeOperationId: ack_operation_id }),
           requestKey,
-        }),
+        }, { guardDirected: message_id === undefined }),
       });
     } catch (e) {
       return failFrom(e);

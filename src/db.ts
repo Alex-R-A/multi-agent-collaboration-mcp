@@ -803,8 +803,14 @@ export type MarkReadDelivery = {
   requestKey: string;
 };
 
-/** An inbox entry: a message plus the room it lives in. */
-export type MentionRow = MessageRow & { room_id: number; room_name: string };
+/** An inbox entry: a message plus the room it lives in. message_id is the
+ *  database-wide id: one value naming the message, so mark_read can target it
+ *  without pairing a per-room seq with a room. */
+export type MentionRow = MessageRow & {
+  message_id: number;
+  room_id: number;
+  room_name: string;
+};
 
 /** A search hit carries its room because sequence numbers are room-local. */
 export type SearchMessageRow = MessageRow & {
@@ -4977,9 +4983,14 @@ export class ChatStore {
         previewChars,
         msgBudget,
         (r, pc) => {
-          const extra = r as RawMessage & { room_id: number; room_name: string };
+          const extra = r as RawMessage & {
+            gid: number;
+            room_id: number;
+            room_name: string;
+          };
           return {
             ...this.rowToMessage(r, pc),
+            message_id: extra.gid,
             room_id: extra.room_id,
             room_name: extra.room_name,
           };
@@ -5127,11 +5138,21 @@ export class ChatStore {
    * Transport callers supply delivery metadata so the result and cursor update
    * commit atomically; synchronous in-process callers may pass null.
    */
+  /** Room and seq of one message by its database-wide id, or undefined when
+   *  no such message exists (never written, or pruned). */
+  messageLocation(messageId: number): { room_id: number; seq: number } | undefined {
+    requireIntegerInRange(messageId, "message_id", 1, Number.MAX_SAFE_INTEGER);
+    return this.db
+      .prepare("SELECT room_id, seq FROM messages WHERE id = ?")
+      .get(messageId) as { room_id: number; seq: number } | undefined;
+  }
+
   markRead(
     roomId: number,
     agentId: string,
     seq?: number,
     delivery: MarkReadDelivery | null = null,
+    opts: { guardDirected?: boolean } = {},
   ): MarkReadResult {
     if (seq !== undefined) {
       requireIntegerInRange(
@@ -5227,6 +5248,43 @@ export class ChatStore {
         .get(roomId) as { latest: number };
       const target =
         seq === undefined ? latest : Math.max(0, Math.min(seq, latest));
+      if (opts.guardDirected === true && target > previous) {
+        // mark_read returns no messages, so an advance over unread messages
+        // directed at the caller would erase them from my_mentions and from
+        // every mentions-only watcher without the caller ever seeing them --
+        // the same erasure priority-only catch_up prevents by always
+        // returning directed rows. Only a caller that names the target
+        // message by its database-wide id has said which message it means; a
+        // room + seq pair can be mismatched (a seq copied from another room)
+        // and nothing here could tell. Any other advance over a directed row
+        // is refused, in the same transaction that would have moved it.
+        const crossed = this.db
+          .prepare(
+            `SELECT seq FROM messages g
+              WHERE g.room_id = ? AND g.seq > ? AND g.seq <= ?
+                AND g.agent_id != ?
+                AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+                AND ${directedAt("g")}
+              ORDER BY g.seq ASC LIMIT 6`,
+          )
+          .all(roomId, previous, target, agentId, agentId, agentId) as {
+          seq: number;
+        }[];
+        if (crossed.length > 0) {
+          const listed = crossed
+            .slice(0, 5)
+            .map((r) => r.seq)
+            .join(", ");
+          throw new Error(
+            `mark_read would mark unread messages directed at you as read ` +
+              `without returning them (room ${roomId}, seq ${listed}` +
+              `${crossed.length > 5 ? ", ..." : ""}). Read them with ` +
+              "my_mentions or catch_up, then call mark_read with the " +
+              "message_id of the last one you handled; naming it is also how " +
+              "to skip them deliberately",
+          );
+        }
+      }
       this.setCursor(roomId, agentId, target);
       const result = { previous, new: target, latest };
       if (delivery !== null) {

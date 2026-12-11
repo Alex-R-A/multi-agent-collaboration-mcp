@@ -834,10 +834,9 @@ try {
               (args.mentionsOnly
                 ? " catch_up returns EVERY unread message in that room, not " +
                   "only directed ones. To handle only directed messages, " +
-                  "read them with my_mentions, then mark_read with that " +
-                  "entry's room AND seq (omitting seq marks everything read; " +
-                  "omitting room moves the active room); keep the first " +
-                  "`previous` to restore the skipped backlog later."
+                  "read them with my_mentions, then mark_read({message_id}) " +
+                  "with the last entry you handled in that room; keep the " +
+                  "first `previous` to restore the skipped backlog later."
                 : ""),
           }) + "\n",
           (error) => (error ? rejectWrite(error) : resolveWrite()),
