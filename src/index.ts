@@ -2875,7 +2875,16 @@ server.registerTool(
         mentions_only: z
           .boolean()
           .optional()
-          .describe("Fire only when a message mentions you or replies to you"),
+          .describe(
+            "Fire only when a message mentions you or replies to you. The " +
+              "wake clears only when the room's read marker passes that " +
+              "message: catch_up does that but returns EVERY unread message " +
+              "in the room. To handle only directed messages, read them with " +
+              "my_mentions, then mark_read with that entry's room AND seq " +
+              "(omitting seq marks everything read; omitting room moves the " +
+              "active room) and keep the first `previous` to restore the " +
+              "skipped backlog later. Run only this watcher while doing so.",
+          ),
         timeout: z
           .number()
           .int()
@@ -2883,7 +2892,8 @@ server.registerTool(
           .max(86_400)
           .optional()
           .describe(
-            "Absolute finite deadline (default 1200). Generated commands " +
+            "Seconds from launch until the watcher stops (default 1200). " +
+              "Generated commands " +
               "report a quiet deadline as has_updates:false with exit 0; " +
               "direct CLI without --ok-on-timeout uses exit 124.",
           ),
@@ -3069,7 +3079,9 @@ server.registerTool(
       "Advance (or rewind) your read marker WITHOUT returning messages. Omit " +
       "`seq` to jump to the latest (skip the backlog); a lower `seq` " +
       "re-exposes messages to catch_up. Nothing is deleted; read_history " +
-      "still sees everything. Generate a unique operation_id for a new mark; " +
+      "still sees everything. seq values are per-room: pass `room` with " +
+      "any seq taken from my_mentions or another room, or the ACTIVE room's " +
+      "marker moves instead. Generate a unique operation_id for a new mark; " +
       "retry an uncertain response with the same id, then acknowledge an " +
       "ack_required result on the next new mark.",
     inputSchema: z.object({
@@ -3096,9 +3108,18 @@ server.registerTool(
         .nonnegative()
         .optional()
         .describe("Marker target; omit to jump to the latest message"),
+      room: z
+        .string()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe(
+          "Room whose marker moves (id or name) without changing the active " +
+            "room. Omitted: the active room.",
+        ),
     }).strict(),
   },
-  async ({ operation_id, ack_operation_id, seq }) => {
+  async ({ operation_id, ack_operation_id, seq, room }) => {
     try {
       touchSession();
       if (ack_operation_id === operation_id) {
@@ -3106,7 +3127,7 @@ server.registerTool(
           "mark_read operation_id cannot acknowledge itself; use a new operation_id",
         );
       }
-      const requestKey = JSON.stringify({ seq: seq ?? null });
+      const requestKey = JSON.stringify({ seq: seq ?? null, room: room ?? null });
       const { agentId: boundAgentId } = requirePersona();
       const replay = store.markReadReplay(boundAgentId, operation_id);
       if (replay !== null) {
@@ -3122,7 +3143,10 @@ server.registerTool(
           ...replay.result,
         });
       }
-      const { agentId, roomId } = requireActive();
+      // Replay above runs BEFORE room resolution, as in catch_up: an exact
+      // retry stays on its first room even if the active room changed since.
+      // An explicit room leaves the active room unchanged.
+      const { agentId, roomId } = resolveTargetRoom(room);
       return ok({
         room_id: roomId,
         operation_id,

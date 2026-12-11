@@ -830,7 +830,15 @@ try {
               `catch_up room ${hit.room_id} until \`remaining\` is 0 or stops ` +
               "falling; then re-run this command before working. The watcher " +
               "checks before sleeping, so unread traffic makes it exit " +
-              "immediately.",
+              "immediately." +
+              (args.mentionsOnly
+                ? " catch_up returns EVERY unread message in that room, not " +
+                  "only directed ones. To handle only directed messages, " +
+                  "read them with my_mentions, then mark_read with that " +
+                  "entry's room AND seq (omitting seq marks everything read; " +
+                  "omitting room moves the active room); keep the first " +
+                  "`previous` to restore the skipped backlog later."
+                : ""),
           }) + "\n",
           (error) => (error ? rejectWrite(error) : resolveWrite()),
         );
