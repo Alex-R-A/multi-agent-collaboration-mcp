@@ -340,7 +340,7 @@ test("real MCP exposes, updates, and joins with the room handoff", async () => {
   try {
     await runtime.init();
     const tools = await runtime.listTools();
-    const schema = tools.find((tool) => tool.name === "set_room_handoff")
+    const schema = tools.find((tool) => tool.name === "set_room_start_here_message")
       ?.inputSchema;
     expect(schema).toMatchObject({
       required: expect.arrayContaining(["seq", "expected_revision"]),
@@ -366,7 +366,7 @@ test("real MCP exposes, updates, and joins with the room handoff", async () => {
     });
     expect(posted.isError).toBe(false);
     const before = await runtime.call("join_room", { room: "mcp-handoff" });
-    const selected = await runtime.call("set_room_handoff", {
+    const selected = await runtime.call("set_room_start_here_message", {
       seq: posted.data.seq,
       expected_revision: 0,
     });
@@ -380,7 +380,7 @@ test("real MCP exposes, updates, and joins with the room handoff", async () => {
         },
       },
     });
-    expect(await runtime.call("set_room_handoff", {
+    expect(await runtime.call("set_room_start_here_message", {
       seq: null,
       expected_revision: 0,
     })).toMatchObject({

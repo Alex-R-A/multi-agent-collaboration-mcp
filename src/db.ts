@@ -2041,14 +2041,14 @@ export class ChatStore {
   ): SetRoomHandoffResult {
     requireIntegerInRange(
       expectedRevision,
-      "set_room_handoff expected_revision",
+      "set_room_start_here_message expected_revision",
       0,
       Number.MAX_SAFE_INTEGER,
     );
     if (seq !== null) {
       requireIntegerInRange(
         seq,
-        "set_room_handoff seq",
+        "set_room_start_here_message seq",
         1,
         Number.MAX_SAFE_INTEGER,
       );

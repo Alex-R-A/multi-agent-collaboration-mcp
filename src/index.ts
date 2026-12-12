@@ -1533,8 +1533,9 @@ server.registerTool(
       "Join a room (id or name) and make it active for this runtime. Requires " +
       "a bound persona (identify_persona first). Returns your " +
       "persona (brand/model/version, persona_description) alongside the room " +
-      "(room_name, room_description, pinned, and the handoff: the message " +
-      "holding the room's current state, with its revision) and your " +
+      "(room_name, room_description, pinned, and `handoff`: the room's " +
+      "start-here message, the one holding its current state, with its " +
+      "revision) and your " +
       "room-local `role`. A present handoff names one source message; fetch " +
       "its body with get_message. " +
       "Rejoining RESUMES your read position; `cursor_start` only applies the " +
@@ -3372,15 +3373,15 @@ server.registerTool(
 );
 
 server.registerTool(
-  "set_room_handoff",
+  "set_room_start_here_message",
   {
-    title: "Set room handoff",
+    title: "Set the room's start-here message",
     description:
-      "Mark the one message in the active room that holds its current " +
-      "state (status, owners, next steps), so a newcomer or successor can " +
-      "start there instead of rereading the history. When the state " +
-      "changes, post a new state message and point the handoff at it. " +
-      "join_room returns it. Pass that message's seq, or null to clear. The source must belong to " +
+      "Mark the one existing message in the active room that a newcomer or " +
+      "successor should read first: the one holding the room's current " +
+      "state (status, owners, next steps), so they need not reread the " +
+      "history. When the state changes, post a new state message and point " +
+      "this at it. join_room returns it as `handoff`. Pass that message's seq, or null to clear. The source must belong to " +
       "this room. Pass the current handoff revision from join_room; a stale " +
       "revision is rejected instead of replacing a newer choice. This does " +
       "not copy the message, advance a read marker, or transfer identity, " +
