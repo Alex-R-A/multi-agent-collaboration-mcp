@@ -163,6 +163,20 @@ for `catch_up` once the reviewer may read them. Until then the reviewer's read
 marker sits past messages it has not read, so do not treat that marker as proof
 of reading.
 
+Three more settings keep peer text out of view in a shared room:
+
+- `my_mentions({preview_chars: 0})` and `read_history({preview_chars: 0})`
+  list who posted what and when, with no message text and no quoted parent
+  text. With any other `preview_chars` value, the quoted parent is cut to
+  that size too.
+- Post with `crossed_preview_chars: 0`. A post that others' messages crossed
+  then lists those messages without their text. Without it, a post rejected
+  as `stale_read` shows 300 characters of each one, even when the reviewer
+  never asked for previews.
+- Leave `if_last_read_seq` off until the reveal. After a `stale_read`
+  rejection, re-sending needs `catch_up`, and `catch_up` shows the peer
+  messages that caused it.
+
 ## Know when to intervene or shrink
 
 The PM or human should intervene when:
