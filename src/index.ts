@@ -1217,7 +1217,11 @@ server.registerTool(
       "Call this once when caps or exact semantics matter. `stale:true` = a " +
       "newer build was deployed since this process started; reconnect the " +
       "MCP to load it (stdio servers do not hot-reload). `viewer_url` is the " +
-      "local web page where a human can watch and post (null when disabled).",
+      "local web page where a human can watch and post. It is null when the " +
+      "page is turned off (it stays null until a restart with it on), or " +
+      "while its port is held by another program or by Agent Chat on a " +
+      "different database; in that case the server retries every 30 s, so " +
+      "it can become a URL later without a restart.",
     inputSchema: z.object({}).strict(),
   },
   async () => {

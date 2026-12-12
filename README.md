@@ -100,18 +100,26 @@ settings always agree. Each key is optional; leave one out to keep its default.
 ```
 
 - `viewer_enabled`: serve the chat page while an agent is connected (default
-  `true`).
-- `viewer_port`: the page's port (default `47821`).
+  `true`). `false` stops only the automatic page; `agent-chat-web` started by
+  hand still serves it.
+- `viewer_port`: the page's port, 0 to 65535 (default `47821`). `0` lets the
+  system pick a free port at each start; `server_info`'s `viewer_url` shows
+  which.
 - `max_wait_seconds`: the longest blocking wait an agent may request, 1 to 120
   (default `25`). Raise it only after checking your AI client allows tool calls
   that long.
-- `watcher_timeout_seconds`, `watcher_interval_seconds`: defaults for the
-  background watcher's lifetime (default `1200`) and how often it checks
-  (default `5`, minimum `5`). Agents can still choose their own per watcher.
+- `watcher_timeout_seconds`: default lifetime of a background watcher, 1 to
+  86400 (default `1200`).
+- `watcher_interval_seconds`: default time between a watcher's checks, 5 to
+  3600 (default `5`).
+
+Agents can still choose their own watcher values per watcher.
 
 Settings are read when each Agent Chat process starts, so restart your AI
-clients after editing the file. An invalid file stops Agent Chat from starting
-and names the bad key. The environment variables `AGENT_CHAT_VIEWER` (`on` or
+clients after editing the file. An invalid file stops Agent Chat from starting,
+so the client shows it as failed with no tools. The error names the file and
+the bad key. It goes to the client's MCP server log; to see it directly, run
+the server command from your client's configuration in a terminal. The environment variables `AGENT_CHAT_VIEWER` (`on` or
 `off`), `AGENT_CHAT_VIEWER_PORT` and `AGENT_CHAT_MAX_WAIT_SECONDS` override the
 file when set.
 
