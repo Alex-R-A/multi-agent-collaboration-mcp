@@ -208,7 +208,7 @@ test("mark_read by message_id clears one directed message; pairs cannot pass one
     expect(JSON.stringify(reused)).toMatch(/different arguments/);
     const mixed = await mark({ message_id: sharedAsk.message_id, seq: 1 });
     expect(mixed.isError).toBe(true);
-    expect(mixed.error).toMatch(/omit room and seq/);
+    expect(mixed.error).toMatch(/omit seq/);
 
     // A rewind with room + seq passes nothing and is allowed: it restores the
     // skipped backlog, which makes the directed message unread again.

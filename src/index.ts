@@ -3054,6 +3054,15 @@ server.registerTool(
       "preview. For unread directed messages use my_mentions; to find a " +
       "topic use search_messages.",
     inputSchema: z.object({
+      room: z
+        .string()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe(
+          "Read a room you have joined (id or name) without changing the " +
+            "active room; omit to use the active room",
+        ),
       limit: z
         .number()
         .int()
@@ -3089,14 +3098,17 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({ limit, before_seq, preview_chars, max_bytes }) => {
+  async ({ room, limit, before_seq, preview_chars, max_bytes }) => {
     try {
       touchSession();
-      const { agentId, roomId } = requireActive();
+      const { agentId, roomId, roomName } = resolveJoinedRoom(room);
+      touchCapturedRoom(roomId, agentId);
       const lost = lossDisclosure(agentId);
       const requested = max_bytes ?? DEFAULT_MAX_BYTES;
       return ok({
         ...lost,
+        room_id: roomId,
+        room_name: roomName,
         ...store.readHistory(
           roomId,
           limit ?? 50,
@@ -3192,8 +3204,9 @@ server.registerTool(
         .describe(
           "Move your marker to exactly this message (the message_id " +
             "my_mentions returns); every earlier message in that room counts " +
-            "as read too. Its room and seq come from the message, so omit " +
-            "room and seq. The active room is unchanged.",
+            "as read too. Its room and seq come from the message: omit seq; " +
+            "room is optional and must be that message's room. The active " +
+            "room is unchanged.",
         ),
     }).strict(),
   },
@@ -3205,9 +3218,9 @@ server.registerTool(
           "mark_read operation_id cannot acknowledge itself; use a new operation_id",
         );
       }
-      if (message_id !== undefined && (seq !== undefined || room !== undefined)) {
+      if (message_id !== undefined && seq !== undefined) {
         return fail(
-          "message_id names the room and seq itself; omit room and seq",
+          "message_id names the seq itself; omit seq (room is optional and must be that message's room)",
         );
       }
       const requestKey = JSON.stringify({
@@ -3241,6 +3254,17 @@ server.registerTool(
           return fail(
             `no message ${message_id}: it was never written or has been pruned`,
           );
+        }
+        // Agents often pass the room they read the entry from. Accept it when
+        // it names the message's own room; a different room is a mistake.
+        if (room !== undefined) {
+          const named = store.resolveRoom(room);
+          if (!named || named.id !== location.room_id) {
+            const actual = store.getRoom(location.room_id)?.name ?? String(location.room_id);
+            return fail(
+              `message_id ${message_id} is in room "${actual}", not "${room}"; omit room or pass that room`,
+            );
+          }
         }
         target = {
           agentId: boundAgentId,
