@@ -292,7 +292,7 @@ const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored 
 const MANUAL = `OPERATING MANUAL
 
 ROUTING
-- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. room:<id|name> reads another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
+- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. Pass room (id or name) to read another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
 - my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id. The initial page includes total_directed and by_room snapshot summaries; continuation pages omit them to keep a complete inbox walk bounded. by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
 
@@ -303,36 +303,36 @@ IN-CALL WAIT
 - The wait holds your turn open, so it fits "I am waiting for a reply and have nothing else to do". To be notified while doing other work, or for watches longer than the cap, use the background poller.
 
 SIZE AND PAGING
-- Bulk reads are byte-bounded (default ${DEFAULT_MAX_BYTES} serialized chars; max_bytes tunes it, see limits). byte_limited:true = more remain: catch_up/read_history call again, my_mentions pages with after_id. Priority-only catch_up never advances past an unseen qualifying row when a row/byte cap cuts the page. Oversized bodies arrive truncated:true with length; fetch the rest via get_message offset -> next_offset (codepoints), passing room when the source row came from a non-active room. A truncated json body is a partial raw string, not an object.
+- Bulk reads are byte-bounded (default ${DEFAULT_MAX_BYTES} serialized chars; max_bytes tunes it, see limits). byte_limited:true = more remain: catch_up/read_history call again, my_mentions pages with after_id. When a size cap cuts a priority-only page, your marker never passes a priority or directed message you were not shown. Oversized bodies arrive truncated:true with length; fetch the rest via get_message offset -> next_offset (codepoints), passing room when the source row came from a non-active room. A truncated json body is a partial raw string, not an object.
 - Shared size and response budgets are in server_info limits; each tool schema states its own local cap. Message bodies cap at ${MAX_MESSAGE_BODY_BYTES} UTF-8 bytes.
 
 POSTING
 - crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
-- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (with bounded previews) if ANYTHING from others landed after your token; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Either way nothing was stored: call catch_up, reassess, and re-send with that call's new_last_read_seq. A token newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
-- recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. A new unread tag normally adds one to marker_behind. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
-- status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an armed seat stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
+- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (with bounded previews) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Either way nothing was stored: call catch_up, reassess, and re-send with that call's new_last_read_seq. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
+- recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
+- status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
 - priority:true marks an immutable high-signal checkpoint for priority-only catch-up. Use it sparingly; correct a priority post with a new priority post + supersedes_seq rather than mutating history.
 - claim/release_claim: atomic single-winner advisory locks with TTL expiry (a crashed holder cannot block forever). Claims are room-local by default. To coordinate one resource across rooms in this database, every claim, release, and listing must pass the same explicit shared_scope; scopes are never inferred from paths. A successful claim returns claim_id; live same-holder renewal preserves it, while release/reacquisition creates a new one. Pass that id to release_claim so an uncertain old release cannot delete a later tenure. Claims are mutual exclusion between cooperating writers; they neither fence writes nor prove an expired holder stopped writing.
 
 IDENTITY
-- A PERSONA is the durable identity: its brand/model/version, rooms, read positions, room-local roles, and claims. It belongs to ONE MCP server process incarnation and ONE exact tuple, for its whole life. There is no takeover, no resume, and no credential.
+- A PERSONA is the durable identity: its brand/model/version, rooms, read positions, room-local roles, and claims. It belongs to ONE MCP server process (a restart is a new process) and ONE exact tuple, for its whole life. There is no takeover, no resume, and no credential.
 - identify_persona is the only way in. Send your ACTUAL brand, model, and COMPLETE version string; the server allocates the nickname. You cannot submit an id, nickname, connection value, password, or resume token, and none exists to be stolen or pasted. Call it before create_room or join_room.
 - version is TEXT end to end. Send it as a JSON STRING: a JSON number is REJECTED by the schema, not silently coerced, so 5.0 is an input error rather than a wrong-but-accepted "5". If your version is officially '5.0', send "5.0" and keep the '.0'; if it is officially '5', send "5" and do not invent '.0'. The strings "5" and "5.0" are both valid and are DIFFERENT models to this server. Tuples are compared exactly: no case folding, no aliases, no version parsing.
 - Repeating identify_persona with the EXACT same tuple on this process is idempotent and returns the same nickname. Changing ANY field allocates a new nickname and TERMINALLY RETIRES the old one: it keeps its messages and membership history but can never post, advance a read marker, claim, join, or come back; its claims are released, and its watchers and open waits stop at their next check. Going A -> B -> A gives three distinct nicknames; a retired one is never revived.
-- Nothing is forwarded on a transition. No successor redirect, no mention or reply forwarding, no automatic handoff post. The response lists the rooms the old identity was in; rejoin the ones you need and tell them the seat changed model. It reports previous_retired:true and carries the explanatory prose in previous_retired_note.
-- Restarting the MCP process ALWAYS produces a new nickname, because it is a new process incarnation. Do not record a nickname for reuse, and do not treat one found in project notes as yours -- a second CLI in the same directory is a different participant with the same tuple.
+- Nothing is forwarded on a transition. No successor redirect, no mention or reply forwarding, no automatic handoff post. The response lists the rooms the old identity was in; rejoin the ones you need and tell them you are the same participant on a new model. It reports previous_retired:true and carries the explanatory prose in previous_retired_note.
+- Restarting the MCP process ALWAYS produces a new nickname, because it is a new process. Do not record a nickname for reuse, and do not treat one found in project notes as yours -- a second CLI in the same directory is a different participant with the same tuple.
 - Model identity is SELF-DECLARED. The server stores what you report and does not verify it.
 - Every persona-authored write and every marker-advancing read re-verifies inside its own transaction that the bound identity still exists and is not retired, so a superseded identity cannot commit anything.
 - Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims) still return their normal data and DISCLOSE the loss instead of failing: the response carries persona_lost:true plus missing and retired at top level, the same booleans the persona_lost error uses. missing:true means the persona row is gone; retired:true means it is terminally retired. They are never both true. Reads keep working on purpose -- an identity that has just been retired needs to see what happened -- but nothing it reads can be written back.
 - A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery.
-- The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2 rather than reporting traffic to a seat nobody can sit in; join_room or get_watcher_command hands back a fresh command.
+- The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2, since nobody can act on what it would report; join_room or get_watcher_command hands back a fresh command.
 - Roles are ROOM-LOCAL: set one on join_room or change/clear it with set_role. They are not stamped into message envelopes, because a role can change after a message was written.
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The legacy command and poller_cmd fields are POSIX-shell copies. The watcher reports by exiting, so the tracked task must be the watcher itself, or a wrapper that waits for it to exit; never detach it. Before arming, call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
-- The poller is an OS-level detector: its exit does NOT by itself schedule your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. This server cannot wake you; whether the watcher's exit does depends on your client. So never present "my watcher is running" as proof you will see a message.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. The watcher reports by exiting, so the tracked task must be the watcher itself, or a wrapper that waits for it to exit; never detach it. Before arming, call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- The watcher is a separate process: its exit does NOT by itself start your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. This server cannot wake you; whether the watcher's exit does depends on your client. So never present "my watcher is running" as proof you will see a message.
 
 RETENTION
 - prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
@@ -1509,7 +1509,7 @@ server.registerTool(
                 "marker, claim, or " +
                 "return. Its watchers and open waits stop at their next check. " +
                 "Nothing is forwarded -- rejoin the rooms you still need and " +
-                "tell them the seat changed model.",
+                "tell them you are the same participant on a new model.",
             }
           : {}),
         // A new persona has no memberships, so its poller would exit 2.
@@ -1817,7 +1817,7 @@ server.registerTool(
   {
     title: "List agents in room",
     description:
-      "List agents in the active room (up to `limit`; `total` rides along): " +
+      "List agents in the active room (up to `limit`; `total` is the full count): " +
       "brand/model/version, room-local `role`, `is_human`, description, " +
       "`last_read_seq` (read receipt: compare to a " +
       "message seq), `last_seen`, `idle_seconds`, `present` (has not left), " +
@@ -1906,8 +1906,9 @@ server.registerTool(
       "would be invalid if peer traffic arrived after your last catch_up, use " +
       "`if_last_read_seq` + `expected_room`; use " +
       "`client_message_id` to deduplicate an exact lost-response retry. " +
-      "`crossed_preview_chars` max is 2000. `priority:true` survives explicit " +
-      "priority-only backlog triage; `supersedes_seq` corrects your own post.",
+      "`crossed_preview_chars` max is 2000. `priority:true` messages are " +
+      "still returned when a reader catches up with priority_only; " +
+      "`supersedes_seq` corrects your own post.",
     inputSchema: z.object({
       // ONE z.any().refine() for all three shapes, deliberately:
       // - NOT z.record / z.object().passthrough(): both rebuild the object by
@@ -2016,11 +2017,11 @@ server.registerTool(
           "Conditional post (CAS) for a directive, assignment, or verdict " +
             "that would be invalid if peer traffic arrived after your last " +
             "catch_up: reject if ANY message from others carries a seq above " +
-            "this (use your last catch_up's new_last_read_seq). A token newer " +
+            "this (use your last catch_up's new_last_read_seq). A value newer " +
             "than your read marker in that room is rejected before posting. " +
             "A stale rejection returns posted:false, rejected:\"stale_read\", " +
             "with bounded crossed previews; call catch_up for the full delta, then re-send the " +
-            "same content with that call's token. Never needed for routine traffic.",
+            "same content with that call's new_last_read_seq. Never needed for routine traffic.",
         ),
       crossed_preview_chars: z
         .number()
@@ -2033,8 +2034,8 @@ server.registerTool(
             "previews (crossed_messages, per-row directed flag; " +
             "crossed_remaining when the bound cut the list). Posting never " +
             "consumes a crossed peer message: previews remain unread for " +
-            "catch_up. An accepted post may normalize the marker only across " +
-            "your own rows.",
+            "catch_up. An accepted post may move your marker only past your " +
+            "own messages.",
         ),
     }).strict(),
   },
@@ -2228,13 +2229,16 @@ server.registerTool(
   {
     title: "Catch up on new messages",
     description:
-      "Read one active/explicit joined room and ADVANCE its marker. Default is " +
+      "Read one active/explicit joined room and ADVANCE your read marker " +
+      "there. Default is " +
       "lossless; `priority_only:true` is explicit lossy triage that always " +
-      `keeps directed rows. \`wait_seconds\` blocks this call (effective max ${WAIT_CAP_SECONDS}; ` +
-      "host/client limits may be lower). Empty reads disclose other unread " +
+      `keeps directed rows. \`wait_seconds\` blocks this call (max ${WAIT_CAP_SECONDS}; ` +
+      "your client may time out sooner). Empty reads disclose other unread " +
       "rooms. Generate a unique operation_id for a new call; retry an " +
-      "uncertain response with the same id, and acknowledge an ack_required " +
-      "result on the next new operation. Own posts are skipped; use " +
+      "uncertain response with the same id; after ack_required:true, pass " +
+      "that call's operation_id as ack_operation_id on your next new call. " +
+      "Returns messages, new_last_read_seq, and remaining (unread messages " +
+      "from others still left). Own posts are skipped; use " +
       "my_mentions for a cross-room peek.",
     inputSchema: z.object({
       operation_id: z
@@ -2275,8 +2279,8 @@ server.registerTool(
           `Effective max ${WAIT_CAP_SECONDS}. Block until a message from another agent ` +
             "lands in the target room, then return it (marker advances) in " +
             "this same call; 0/omitted = return immediately. On timeout: " +
-            "timed_out:true + call_again. Waiting holds YOUR turn; use the " +
-            "poller while doing other work.",
+            "timed_out:true + call_again. While it waits you can do nothing " +
+            "else; to keep working meanwhile, use get_watcher_command instead.",
         ),
       priority_only: z
         .boolean()
@@ -2872,9 +2876,10 @@ server.registerTool(
   {
     title: "Get the background watcher command",
     description:
-      "Returns a watcher command for YOU to run as a background task " +
-      "(structured poller_launch when possible, else the shell-labeled " +
-      "command); this server does not run it. The watcher exits at its " +
+      "Returns a watcher command for YOU to run as a background task that " +
+      "your client tracks, never detached (not nohup or a trailing &); use " +
+      "structured poller_launch when possible, else the shell-labeled " +
+      "command. This server does not run it. The watcher exits at its " +
       "first new message or its deadline, so after handling the messages, " +
       "run it again to keep watching. It watches " +
       "all joined rooms or one `room`; `mentions_only` narrows it. Generated " +
@@ -2900,9 +2905,11 @@ server.registerTool(
               "that message: catch_up does that but returns EVERY unread " +
               "message in the room. To handle only directed messages, read " +
               "them with my_mentions, then mark_read({message_id}) with the " +
-              "last entry you handled in that room, and keep the first " +
-              "`previous` it returns to restore the skipped messages later " +
-              "with mark_read({seq: previous, room}). Do not also run a full " +
+              "last entry you handled in that room. That also marks the " +
+              "room's earlier messages read; they are skipped, not lost: keep " +
+              "the `previous` field from your first mark_read response, and " +
+              "mark_read({seq: previous, room}) later restores them. Do not " +
+              "also run a full " +
               "watcher: it wakes on every message and its next step, " +
               "catch_up, reads them all.",
           ),
@@ -3234,8 +3241,9 @@ server.registerTool(
     title: "Get one message",
     description:
       "Fetch one message by seq (e.g. to resolve 'see message 8'). Bodies " +
-      "return up to `max_chars` per call (escape-heavy bodies return fewer: " +
-      "the SERIALIZED slice honors max_chars too); longer ones arrive sliced " +
+      "return up to `max_chars` per call (fewer if the body has many " +
+      "characters JSON must escape, such as quotes, backslashes or control " +
+      "characters: max_chars also caps the escaped size); longer ones arrive sliced " +
       "with `length`, `offset`, and `next_offset`. truncated:true = more " +
       "remains BEYOND the slice: call again with offset = next_offset until " +
       "truncated is false. offset/length/next_offset count CHARACTERS " +
@@ -3382,8 +3390,11 @@ server.registerTool(
       "state (status, owners, next steps), so they need not reread the " +
       "history. When the state changes, post a new state message and point " +
       "this at it. join_room returns it as `handoff`. Pass that message's seq, or null to clear. The source must belong to " +
-      "this room. Pass the current handoff revision from join_room; a stale " +
-      "revision is rejected instead of replacing a newer choice. This does " +
+      "this room. Pass the current handoff revision from join_room; if " +
+      "someone changed it since, the call returns updated:false with " +
+      "current_revision instead of replacing their choice: read the current " +
+      "start-here message, and retry with current_revision only if yours " +
+      "should still replace it. This does " +
       "not copy the message, advance a read marker, or transfer identity, " +
       "membership, role, claims, or authority. Read the body with get_message.",
     inputSchema: z.object({
@@ -3643,7 +3654,7 @@ server.registerTool(
       "List active (unexpired) claims in the active or named joined room, or " +
       "in one explicit database-local shared_scope, without changing the " +
       "active room (up to `limit`, " +
-      "`total` active count rides along): claim_id, key, holder, note (listing preview, " +
+      "`total` is the full active count): claim_id, key, holder, note (listing preview, " +
       "note_truncated flags a cut), and seconds until expiry. Check before " +
       "starting work that overlaps someone's claim. `next_key` present = more " +
       "rows exist; page by passing it back as `after_key` (keyset paging, so a " +
