@@ -62,7 +62,9 @@ test("first MCP serves the page, a second stays quiet and takes over", async () 
     // A second process finds the port taken: it keeps working and reports the
     // same page, which the first process still serves.
     second = await startMcp(env);
-    expect((await second.info()).viewer_url).toBe(`http://127.0.0.1:${port}`);
+    // It reports the page once it has confirmed the holder serves this
+    // database.
+    expect(await until(async () => (await second.info()).viewer_url === `http://127.0.0.1:${port}`)).toBe(true);
     expect(await pageUp(port)).toBe(true);
     // The first exits; the second takes the port on its next retry.
     await first.client.close();
@@ -71,6 +73,28 @@ test("first MCP serves the page, a second stays quiet and takes over", async () 
   } finally {
     await first.client.close().catch(() => {});
     await second?.client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a port held by something serving a different database is not reported as the viewer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-auto-viewer-other-"));
+  const port = await freePort();
+  const { createServer: createHttp } = await import("node:http");
+  // It answers like a viewer, but for a different database: the case of an
+  // unrelated program or a viewer left running on another database.
+  const other = createHttp((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ database_id: "0".repeat(32) }));
+  }).listen(port, "127.0.0.1");
+  await new Promise((r) => other.once("listening", r));
+  const mcp = await startMcp({ AGENT_CHAT_DB: join(dir, "chat.db"), AGENT_CHAT_VIEWER: "on", AGENT_CHAT_VIEWER_PORT: String(port), AGENT_CHAT_VIEWER_RETRY_MS: "200" });
+  try {
+    await new Promise((r) => setTimeout(r, 800));
+    expect((await mcp.info()).viewer_url).toBeNull();
+  } finally {
+    await mcp.client.close().catch(() => {});
+    await new Promise((r) => other.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);

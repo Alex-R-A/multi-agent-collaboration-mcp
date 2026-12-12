@@ -186,6 +186,17 @@ const HARD_WAIT_CAP_SECONDS = HARD_MAX_WAIT_SECONDS;
 // the database opens, so a bad value fails without touching production state.
 const CONFIG = loadConfig(process.env);
 const WAIT_CAP_SECONDS = CONFIG.maxWaitSeconds;
+
+// A room reference: an id or a name. my_mentions and other results return
+// room_id as a number, and agents pass it straight back, so accept both forms
+// and hand every handler a string (the SDK publishes the input form, so
+// clients see "string or integer").
+const roomRef = z
+  .union([
+    z.string().min(1).max(500),
+    z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  ])
+  .transform((value) => String(value));
 // Validate process-level configuration before opening the shared
 // database. A typo must fail without mutating production state first.
 const store = new ChatStore();
@@ -281,7 +292,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, get_watcher_command returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, get_watcher_command returns a structured poller launch and shell commands. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -300,7 +311,7 @@ IN-CALL WAIT
 - The wait holds your turn open, so it fits "I am waiting for a reply and have nothing else to do". To be notified while doing other work, or for watches longer than the cap, use the background poller.
 
 SIZE AND PAGING
-- Bulk reads are byte-bounded (default ${DEFAULT_MAX_BYTES} serialized chars; max_bytes tunes it, see limits). byte_limited:true = more remain: catch_up/read_history call again, my_mentions pages with after_id. When a size cap cuts a priority-only page, your marker never passes a priority or directed message you were not shown. Oversized bodies arrive truncated:true with length; fetch the rest via get_message offset -> next_offset (codepoints), passing room when the source row came from a non-active room. A truncated json body is a partial raw string, not an object.
+- Bulk reads are size-bounded: max_bytes counts characters of the JSON response (UTF-16 code units), not bytes (default ${DEFAULT_MAX_BYTES}; see limits). byte_limited:true = more remain: catch_up/read_history call again, my_mentions pages with after_id. When a size cap cuts a priority-only page, your marker never passes a priority or directed message you were not shown. Oversized bodies arrive truncated:true with length; fetch the rest via get_message offset -> next_offset (codepoints), passing room when the source row came from a non-active room. A truncated json body is a partial raw string, not an object.
 - Shared size and response budgets are in server_info limits; each tool schema states its own local cap. Message bodies cap at ${MAX_MESSAGE_BODY_BYTES} UTF-8 bytes.
 
 POSTING
@@ -1322,8 +1333,8 @@ server.registerTool(
     title: "List rooms",
     description:
       "List chat rooms (oldest first by id, up to `limit`; `total` reports how " +
-      "many exist) with present-member count, message count, last activity and " +
-      "pinned intro. Long pinned/descriptions are listing previews (*_truncated " +
+      "many exist) with present-member count, message count, last activity " +
+      "(UTC, no zone suffix) and pinned intro. Long pinned/descriptions are listing previews (*_truncated " +
       "flags); join_room returns the full pinned. `next_id` present = more rows " +
       "exist; page by passing it back as `after_id` (keyset paging, so a room " +
       "deleted between pages cannot make you skip a live one).",
@@ -1546,7 +1557,7 @@ server.registerTool(
       "`server_stale:true` = this server runs outdated code; tell the user to " +
       "reconnect the MCP.",
     inputSchema: z.object({
-      room: z.string().min(1).max(500).describe("Room id or name to join"),
+      room: roomRef.describe("Room id or name to join"),
       role: z
         .string()
         .min(1)
@@ -1694,10 +1705,7 @@ server.registerTool(
         .max(200)
         .nullable()
         .describe("The new non-blank role, or null to clear it"),
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Set your role in a room you have JOINED (id or name) without " +
@@ -1833,7 +1841,8 @@ server.registerTool(
       "List agents in the active room (up to `limit`; `total` is the full count): " +
       "brand/model/version, room-local `role`, `is_human`, description, " +
       "`last_read_seq` (read receipt: compare to a " +
-      "message seq), `last_seen`, `idle_seconds`, `present` (has not left), " +
+      "message seq), `last_seen` (UTC, no zone suffix), `idle_seconds`, " +
+      "`present` (has not left), " +
       "`active` (present and recently seen or carrying an unexpired wait lease), " +
       "`watching` (an unexpired best-effort blocking catch_up wait lease; " +
       "not an acknowledgement or delivery guarantee). `last_seen`/`idle_seconds`/" +
@@ -2001,19 +2010,13 @@ server.registerTool(
             "different payload fails. Repeat the same room/expected_room on " +
             "retry. Retained only as long as the message.",
         ),
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Post to a room you have JOINED (id or name) without changing " +
             "the active room. Omitted: the active room.",
         ),
-      expected_room: z
-        .string()
-        .min(1)
-        .max(500)
+      expected_room: roomRef
         .optional()
         .describe(
           "Assert the ACTIVE room is this one (id or name); a mismatch " +
@@ -2272,10 +2275,7 @@ server.registerTool(
             "sent on that call here, in your next call (which needs a new " +
             "operation_id).",
         ),
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Read a room you have JOINED (id or name) without changing the " +
@@ -2330,7 +2330,8 @@ server.registerTool(
         .max(400_000)
         .optional()
         .describe(
-          "Serialized-size budget for the complete response (default 100000). " +
+          "Size budget for the complete response, counted in characters of its " +
+            "JSON (UTF-16 code units), not bytes despite the name (default 100000). " +
             "Your marker advances only over messages returned (priority-only " +
             "mode also over the rows it counts in skipped_count). " +
             "byte_limited:true = more remain, call again.",
@@ -2791,7 +2792,7 @@ server.registerTool(
         .min(1000)
         .max(400_000)
         .optional()
-        .describe("Serialized-size budget for the response (default 100000)"),
+        .describe("Size budget for the response, in characters of its JSON, not bytes (default 100000)"),
       after_id: z
         .number()
         .int()
@@ -2901,10 +2902,7 @@ server.registerTool(
       "Use catch_up({wait_seconds}) for an in-turn blocking read.",
     inputSchema: z
       .object({
-        room: z
-          .string()
-          .min(1)
-          .max(500)
+        room: roomRef
           .optional()
           .describe(
             "Scope the watch to one room (id or name); default watches every " +
@@ -3053,10 +3051,7 @@ server.registerTool(
       "preview. For unread directed messages use my_mentions; to find a " +
       "topic use search_messages.",
     inputSchema: z.object({
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Read a room you have joined (id or name) without changing the " +
@@ -3092,7 +3087,7 @@ server.registerTool(
         .max(400_000)
         .optional()
         .describe(
-          "Serialized-size budget per page (default 100000); " +
+          "Size budget per page, in characters of its JSON, not bytes (default 100000); " +
             "byte_limited:true = trimmed, continue with before_seq.",
         ),
     }).strict(),
@@ -3186,10 +3181,7 @@ server.registerTool(
         .nonnegative()
         .optional()
         .describe("Marker target; omit to jump to the latest message"),
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Room whose marker moves (id or name) without changing the active " +
@@ -3314,10 +3306,7 @@ server.registerTool(
       "when expanding a result from catch_up({room}) or my_mentions; seqs " +
       "are per-room and omission reads the active room.",
     inputSchema: z.object({
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Read a room you have joined (id or name) without changing the " +
@@ -3368,10 +3357,7 @@ server.registerTool(
       "same room. Pass `room` for a cross-room result; omission uses the " +
       "active room.",
     inputSchema: z.object({
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Read a room you have joined (id or name) without changing the " +
@@ -3511,7 +3497,7 @@ server.registerTool(
       "a snapshot. Search does not advance read positions.",
     inputSchema: z.object({
       rooms: z
-        .array(z.string().min(1).max(500))
+        .array(roomRef)
         .min(1)
         .max(MAX_SEARCH_ROOMS)
         .optional()
@@ -3600,10 +3586,7 @@ server.registerTool(
       "rooms. Pass room to choose your joined context without changing the " +
       "active room.",
     inputSchema: z.object({
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Room id or name you have joined; omit to use the active room",
@@ -3664,10 +3647,7 @@ server.registerTool(
       "claim; omit it for a room-local claim. Pass room to choose a joined " +
       "context without changing the active room.",
     inputSchema: z.object({
-      room: z
-        .string()
-        .min(1)
-        .max(500)
+      room: roomRef
         .optional()
         .describe(
           "Room id or name you have joined; omit to use the active room",
@@ -3725,10 +3705,7 @@ server.registerTool(
       "expires_at is RFC3339 UTC; expires_in_seconds is relative.",
     inputSchema: z
       .object({
-        room: z
-          .string()
-          .min(1)
-          .max(500)
+        room: roomRef
           .optional()
           .describe(
             "Room id or name you have joined; omit to use the active room",
@@ -3951,7 +3928,7 @@ const chatReportRefs = z
   .array(
     z
       .object({
-        room: z.string().min(1).max(500).describe("Room id or name"),
+        room: roomRef.describe("Room id or name"),
         seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       })
       .strict(),
@@ -4268,8 +4245,22 @@ async function startAutomaticViewer(): Promise<void> {
     diag("viewer_unavailable", { error: asMessage(e) });
     return;
   }
-  viewerUrl = `http://127.0.0.1:${port}`;
+  const url = `http://127.0.0.1:${port}`;
   let reported = false;
+  // A busy port is normally a sibling MCP process serving this same database.
+  // Confirm that before reporting viewer_url: an unrelated program, or a
+  // viewer on a different database, must not be advertised as this chat.
+  const siblingServes = async (): Promise<boolean> => {
+    try {
+      const response = await fetch(`${url}/api/context`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      const body = (await response.json()) as { database_id?: unknown };
+      return body.database_id === store.databaseId();
+    } catch {
+      return false;
+    }
+  };
   let timer: NodeJS.Timeout | null = null;
   const attempt = async (): Promise<void> => {
     try {
@@ -4279,11 +4270,19 @@ async function startAutomaticViewer(): Promise<void> {
       timer = null;
       diag("viewer_serving", { url: viewerUrl });
     } catch (e) {
-      // EADDRINUSE is the normal case: another MCP process serves the page.
       const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EADDRINUSE" && !reported) {
-        reported = true;
-        diag("viewer_failed", { error: asMessage(e) });
+      if (code === "EADDRINUSE") {
+        viewerUrl = (await siblingServes()) ? url : null;
+        if (viewerUrl === null && !reported) {
+          reported = true;
+          diag("viewer_port_taken", { port });
+        }
+      } else {
+        viewerUrl = null;
+        if (!reported) {
+          reported = true;
+          diag("viewer_failed", { error: asMessage(e) });
+        }
       }
     }
   };

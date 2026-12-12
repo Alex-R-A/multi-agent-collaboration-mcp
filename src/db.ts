@@ -5324,6 +5324,15 @@ export class ChatStore {
       .get(messageId) as { room_id: number; seq: number } | undefined;
   }
 
+  /** This database's permanent random id (database_identity). */
+  databaseId(): string {
+    return (
+      this.db
+        .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
+        .get() as { database_id: string }
+    ).database_id;
+  }
+
   markRead(
     roomId: number,
     agentId: string,

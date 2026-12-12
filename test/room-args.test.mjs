@@ -84,3 +84,51 @@ test("MCP: message_id with its own room, a wrong room, or seq; read_history room
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("MCP: a numeric room id, as my_mentions returns it, works wherever a room is taken", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-room-numeric-"));
+  const db = join(dir, "chat.db");
+  const client = new Client({ name: "room-numeric-test", version: "1" });
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...process.env, AGENT_CHAT_DB: db }, stderr: "ignore" }));
+    const call = async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      const text = result.content?.[0]?.text ?? "";
+      let body;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = { text };
+      }
+      return { ...body, isError: result.isError === true };
+    };
+    const me = (await call("identify_persona", { brand: "fixture", model: "numeric", version: "1" })).agent_id;
+    const store = new ChatStore(db);
+    const pm = mkMember(store, mkRoom(store, "scratch").id, "fixture-pm-000009");
+    const room = store.createRoom("numbers", null, null, pm).id;
+    const other = store.createRoom("other", null, null, pm).id;
+    store.joinRoom(room, pm);
+    store.joinRoom(other, pm);
+    const ask = store.postMessage(room, pm, "tagged for you", "text", [me], null, null);
+    store.close();
+    await call("join_room", { room: String(room) });
+    await call("join_room", { room: other });
+    const entry = (await call("my_mentions")).messages.find((m) => m.seq === ask.seq);
+    expect(typeof entry.room_id).toBe("number");
+    // The findings-document case: pass the inbox's numeric room_id straight back.
+    const msg = await call("get_message", { room: entry.room_id, seq: entry.seq });
+    expect(msg).toMatchObject({ isError: false, content: "tagged for you" });
+    expect((await call("read_history", { room: entry.room_id })).room_id).toBe(room);
+    expect((await call("get_thread", { room: entry.room_id, seq: entry.seq })).isError).toBe(false);
+    const hits = await call("search_messages", { query: "tagged", rooms: [entry.room_id] });
+    expect(hits.matches.map((m) => m.room_id)).toEqual([room]);
+    const read = await call("catch_up", { operation_id: randomUUID(), room: entry.room_id });
+    expect(read).toMatchObject({ isError: false, room_id: room });
+    // Out-of-range or non-integer numbers are still rejected by the schema.
+    expect((await call("get_message", { room: 0, seq: 1 })).isError).toBe(true);
+    expect((await call("get_message", { room: 1.5, seq: 1 })).isError).toBe(true);
+  } finally {
+    await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);

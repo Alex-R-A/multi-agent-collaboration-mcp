@@ -107,13 +107,13 @@ test("MCP: watcher defaults, wait cap, and viewer come from config.json", async 
     expect(explicit.poller_launch.args.join(" ")).toContain("--timeout 30 --interval 7");
     // The viewer comes up on the configured port, even under the override,
     // because the file beside that database turns it on.
-    expect((await call("server_info")).viewer_url).toBe(`http://127.0.0.1:${port}`);
     let up = false;
     for (let i = 0; i < 50 && !up; i++) {
       up = await fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false);
       if (!up) await new Promise((r) => setTimeout(r, 100));
     }
     expect(up).toBe(true);
+    expect((await call("server_info")).viewer_url).toBe(`http://127.0.0.1:${port}`);
   } finally {
     await client.close().catch(() => {});
     rmSync(c.dir, { recursive: true, force: true });

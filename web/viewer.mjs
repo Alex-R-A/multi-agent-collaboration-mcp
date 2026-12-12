@@ -596,25 +596,45 @@ function badChar(s) {
 // Cap in BYTES. Sized so a maximal legal post (MAX_BODY_CHARS UTF-16 units,
 // worst case 6 JSON wire bytes per unit for escaped controls, plus the JSON
 // envelope) still fits.
+// Past the cap, the rest of an oversized body is read and discarded so the
+// 413 is sent only after the client has finished sending: answering while it
+// was still writing made a busy client see EPIPE instead of the 413. Discarding
+// stops at DISCARD_CAP, past which the connection is dropped, so an endless
+// body cannot hold the server.
+const DISCARD_CAP = 16 * 1024 * 1024;
 function readBody(req, cap = 700_000) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
       if (size > cap) {
-        // Pause, never destroy here: destroying tears down the socket the
-        // RESPONSE shares, so the 413 the handler sends would never reach
-        // the client (it saw a bare connection reset instead).
-        req.pause();
+        tooLarge = true;
+        chunks.length = 0;
+        if (size > cap + DISCARD_CAP) req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    let ended = false;
+    // A dropped connection (DISCARD_CAP, or the client hanging up) never
+    // emits "end"; settle anyway so the handler cannot wait forever.
+    req.on("close", () => {
+      if (!ended) {
+        const err = new Error("request body too large or connection closed");
+        err.tooLarge = tooLarge;
+        reject(err);
+      }
+    });
+    req.on("end", () => {
+      ended = true;
+      if (tooLarge) {
         const err = new Error("request body too large");
         err.tooLarge = true;
         reject(err);
         return;
       }
-      chunks.push(c);
-    });
-    req.on("end", () => {
       try {
         // Keep Buffer.toString's BOM behavior. TextDecoder's default strips a
         // leading BOM, which would widen the JSON accepted by this endpoint.
@@ -1063,9 +1083,9 @@ async function handlePost(url, req, res) {
       "Cache-Control": "no-store",
       Connection: "close",
     });
+    // The whole request has been received (readBody drains an oversized body
+    // first), so the response cannot race the client's own writes.
     res.end(JSON.stringify({ error: String((e && e.message) || e) }));
-    // Drop the half-received request only after the response has flushed.
-    res.on("finish", () => req.destroy());
     return;
   }
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
