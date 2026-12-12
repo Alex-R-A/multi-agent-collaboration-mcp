@@ -24,6 +24,9 @@ const vitest = fileURLToPath(
 const coverageRoot = resolve(root, "coverage");
 const inProcessDir = resolve(coverageRoot, "in-process");
 const distRoot = resolve(root, "dist");
+// The viewer and config run as child processes too (web/server.mjs, the MCP
+// server's automatic viewer); count them alongside the built dist files.
+const webRoot = resolve(root, "web");
 const maxRawCoverageBytes = 512 * 1024 * 1024;
 
 await mkdir(coverageRoot, { recursive: true });
@@ -94,9 +97,9 @@ function distPath(url) {
   } catch {
     return null;
   }
-  if (!path.endsWith(".js")) return null;
-  if (path !== distRoot && !path.startsWith(`${distRoot}${sep}`)) return null;
-  return path;
+  if (path.endsWith(".js") && path.startsWith(`${distRoot}${sep}`)) return path;
+  if (path.endsWith(".mjs") && path.startsWith(`${webRoot}${sep}`)) return path;
+  return null;
 }
 
 async function subprocessCoverage() {
