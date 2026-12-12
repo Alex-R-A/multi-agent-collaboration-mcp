@@ -3102,6 +3102,10 @@ export class ChatStore {
     filter?: string,
     limit = 200,
     after?: number,
+    // Extra per-row fields computed by the caller (the MCP server's
+    // background_watcher). Added BEFORE the size trim, so they count against
+    // the listing budget like every other field.
+    annotate?: (row: AgentRow) => Record<string, unknown>,
   ): {
     agents: AgentRow[];
     total: number;
@@ -3213,7 +3217,10 @@ export class ChatStore {
         retired,
       };
     });
-    const { rows: agents, sizeTrimmed } = fitRows(mapped, LIST_ROW_BUDGET);
+    const annotated = annotate
+      ? mapped.map((row) => ({ ...row, ...annotate(row as AgentRow) }))
+      : mapped;
+    const { rows: agents, sizeTrimmed } = fitRows(annotated, LIST_ROW_BUDGET);
     // next_after is the last RETURNED agent's membership rowid (monotonic
     // keyset cursor); omitted once the listing is exhausted.
     const more = sizeTrimmed || (hasMore && agents.length === page.length);

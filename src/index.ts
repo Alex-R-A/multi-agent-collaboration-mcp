@@ -1847,7 +1847,7 @@ server.registerTool(
   {
     title: "List agents in room",
     description:
-      "List agents in the active room (up to `limit`; `total` is the full count): " +
+      "List agents in the active room, or a joined `room` (up to `limit`; `total` is the full count): " +
       "brand/model/version, room-local `role`, `is_human`, description, " +
       "`last_read_seq` (read receipt: compare to a " +
       "message seq), `last_seen` (UTC, no zone suffix), `idle_seconds`, " +
@@ -1904,28 +1904,36 @@ server.registerTool(
         .positive()
         .optional()
         .describe("Keyset paging cursor: the prior page's next_after."),
+      room: roomRef
+        .optional()
+        .describe(
+          "List a room you have joined (id or name) without changing the " +
+            "active room; omit to use the active room",
+        ),
     }).strict(),
   },
-  async ({ filter, active_within_minutes, limit, after }) => {
+  async ({ filter, active_within_minutes, limit, after, room }) => {
     try {
       touchSession();
-      const { agentId, roomId } = requireActive();
+      const { agentId, roomId } =
+        room === undefined ? requireActive() : resolveJoinedRoom(room);
+      const watchers = runningWatchers(store.path);
       const { agents, total, next_after, size_trimmed } = store.listAgents(
         roomId,
         active_within_minutes ?? 5,
         filter,
         limit ?? 200,
         after,
-      );
-      const watchers = runningWatchers(store.path);
-      return ok({
-        ...lossDisclosure(agentId),
-        agents: agents.map((a) => ({
-          ...a,
+        (a) => ({
           background_watcher: a.retired || !a.present
             ? null
             : backgroundWatcherFor(watchers, a.id, roomId),
-        })),
+        }),
+      );
+      return ok({
+        ...lossDisclosure(agentId),
+        ...(room !== undefined ? { room_id: roomId } : {}),
+        agents,
         total,
         ...(next_after !== undefined ? { next_after, truncated: true } : {}),
         ...(size_trimmed ? { size_trimmed: true } : {}),

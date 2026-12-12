@@ -71,6 +71,8 @@ Clients and scripts that use any of these need updating after the deploy.
   Attention view shows it per agent. It is read from the watcher lock files,
   so it changes the moment a watcher starts or exits, with no database write.
   Watchers started by an older build report `null` until restarted.
+  `list_agents` also takes `room`, to check a joined room without switching
+  the active one.
 - **Watcher reliability.** Fair room selection (the room with the oldest
   waiting message is reported first), a final probe at the deadline, a 6 s
   grace for a stale owner lease after a machine sleep, and a heartbeat that

@@ -3,8 +3,8 @@
 // room, read from the watcher lock files. Checked against real watcher
 // processes, including a SIGKILL that leaves a stale lock behind.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect, test } from "vitest";
 import { ChatStore } from "../dist/db.js";
-import { mkMember } from "./persona-helpers.mjs";
+import { mkAgent, mkMember } from "./persona-helpers.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = join(ROOT, "dist", "index.js");
@@ -96,6 +96,12 @@ test("background_watcher follows real watcher processes", async () => {
     // gone, so room one shows null at once.
     full.kill("SIGKILL");
     expect(await until(mine(), null)).toBe(null);
+    // list_agents({room}) reads another joined room without switching: room
+    // two shows the scoped mentions-only watcher while room one stays active.
+    const otherRoom = await call("list_agents", { room: "two" });
+    expect(otherRoom.room_id).toBe(two);
+    expect(shape(otherRoom.agents.find((a) => a.id === me).background_watcher)).toEqual({ mentions_only: true, all_rooms: false });
+    expect(await mine()()).toBe(null);
     // In room two the scoped mentions-only watcher is reported.
     await call("join_room", { room: "two" });
     expect(await until(mine(), { mentions_only: true, all_rooms: false })).toEqual({ mentions_only: true, all_rooms: false });
@@ -119,6 +125,17 @@ test("background_watcher follows real watcher processes", async () => {
     writeFileSync(join(lockDir, "other-db.lock"), JSON.stringify({ ...live, db: "0".repeat(64), agent: me, room_id: null, mentions_only: false, owned: true, started_unix: 1 }));
     writeFileSync(join(lockDir, "bad.lock"), "{not json");
     expect(await mine()()).toBe(null);
+    // A complete owned lock whose pid is alive (this test process) counts
+    // while it is fresh, and stops counting once it goes untouched for 60 s:
+    // that is what a killed watcher's lock looks like after its pid is reused.
+    const dbHash = createHash("sha256").update(realpathSync(db)).digest("hex");
+    const forged = join(lockDir, "forged.lock");
+    writeFileSync(forged, JSON.stringify({ ...live, db: dbHash, agent: me, room_id: null, mentions_only: false, owned: true, started_unix: Math.floor(Date.now() / 1000) }));
+    expect(await mine()()).toEqual({ mentions_only: false, all_rooms: true });
+    const old = (Date.now() - 60_000) / 1000;
+    utimesSync(forged, old, old);
+    expect(await mine()()).toBe(null);
+    rmSync(forged);
 
     // post_message recipients carry the same field: the peer gets an owned
     // watcher (owner lease held by this test process), a stranger never joined.
@@ -169,3 +186,58 @@ test("background_watcher follows real watcher processes", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 40_000);
+
+test("listAgents annotations count against the listing size budget", () => {
+  const store = new ChatStore(":memory:");
+  try {
+    const room = store.createRoom("big", null, null, mkAgent(store, "fixture-owner")).id;
+    for (let i = 0; i < 600; i++) mkMember(store, room, `fixture-m${String(i).padStart(4, "0")}`);
+    const plain = store.listAgents(room, 5, undefined, 1000);
+    const fat = store.listAgents(room, 5, undefined, 1000, undefined, () => ({ note: "x".repeat(200) }));
+    // With the extra 200 chars per row the page holds fewer rows and says so
+    // (size_trimmed, next_after) instead of overflowing the budget.
+    expect(JSON.stringify(fat.agents).length).toBeLessThanOrEqual(96_000);
+    expect(fat.size_trimmed).toBe(true);
+    expect(fat.agents.length).toBeLessThan(plain.agents.length);
+    expect(fat.next_after).toBeDefined();
+    expect(fat.agents.every((a) => a.note.length === 200)).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
+test("a long-running owned watcher keeps its lock fresh past the 30 s window", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-bgw-long-"));
+  const db = join(dir, "chat.db");
+  const store = new ChatStore(db);
+  const room = store.createRoom("long", null, null, mkAgent(store, "fixture-long-owner")).id;
+  const me = mkMember(store, room, "fixture-long");
+  store.markRead(room, me);
+  const lockDir = join(dirname(realpathSync(db)), ".agent-chat-pollers");
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const token = randomUUID();
+  const lease = join(lockDir, `owner-${process.pid}.lease`);
+  writeFileSync(lease, JSON.stringify({ pid: process.pid, token }), { mode: 0o600 });
+  // Keep the owner lease fresh, as a live MCP server does every 2 s.
+  const leaseTimer = setInterval(() => {
+    const now = Date.now() / 1000;
+    utimesSync(lease, now, now);
+  }, 2_000);
+  const child = spawn(process.execPath, [POLLER, "--agent", me, "--owner-pid", String(process.pid), "--owner-token", token, "--timeout", "60"], {
+    env: { ...process.env, AGENT_CHAT_DB: db },
+    stdio: "ignore",
+  });
+  try {
+    const { runningWatchers, backgroundWatcherFor } = await import("../web/watchers.mjs");
+    await sleep(38_000);
+    expect(child.exitCode).toBe(null);
+    const w = backgroundWatcherFor(runningWatchers(db), me, room);
+    expect(w).toMatchObject({ mentions_only: false, all_rooms: true });
+    expect(w.running_for_seconds).toBeGreaterThanOrEqual(35);
+  } finally {
+    clearInterval(leaseTimer);
+    child.kill("SIGKILL");
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

@@ -7,14 +7,19 @@
 // long as its process runs, and writes into it which persona, room and mode it
 // watches (src/poller.ts LockDescription). Only OWNED watchers (generated for
 // an MCP session) count: a hand-run diagnostic watch is not the agent
-// listening. A lock whose process is gone (killed without cleanup) fails the
-// pid check; locks from older watcher builds name no persona and are skipped.
+// listening. A lock left by a watcher that was killed fails the pid check, or,
+// if the pid was reused, the freshness check (owned watchers touch their lock
+// every few seconds); locks from older builds name no persona and are skipped.
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const LOCK_SCAN_MAX = 500;
 const LOCK_MAX_BYTES = 1024;
+// An owned watcher touches its lock at least every ~13 s (5 s owner checks,
+// plus at most a 6 s stale-owner grace and a 2 s busy wait). Older than this,
+// the lock was left by a watcher that is gone, whatever its pid now names.
+const LOCK_FRESH_MS = 30_000;
 
 function pidIsAlive(pid) {
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) return false;
@@ -41,6 +46,7 @@ export function runningWatchers(dbPath) {
         const file = join(dir, name);
         const st = lstatSync(file);
         if (!st.isFile() || st.size > LOCK_MAX_BYTES) continue;
+        if (Date.now() - st.mtimeMs > LOCK_FRESH_MS) continue;
         const v = JSON.parse(readFileSync(file, "utf8"));
         if (!v || v.db !== dbHash || v.owned !== true) continue;
         if (typeof v.agent !== "string" || !pidIsAlive(v.pid)) continue;

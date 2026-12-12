@@ -19,6 +19,8 @@ const TIMEOUT_OVERRIDES_MS = {
   // Watcher reliability cases wait out product timings: the 6 s stale-owner
   // grace, the 5 s heartbeat retry and the 5 s probe interval.
   "test/poller-reliability.test.mjs": 120_000,
+  // One case keeps a real watcher running past the 30 s lock-freshness window.
+  "test/background-watcher.test.mjs": 120_000,
 };
 
 let active = null;

@@ -13,6 +13,7 @@ import {
   openSync,
   readSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -419,11 +420,23 @@ async function sleepWhileOwnerAlive(
     if (remaining <= 0) return true;
     await sleep(Math.min(5_000, remaining));
     if (!(await ownerConfirmed(owner))) return false;
+    touchLocks();
   }
 }
 
 let database: Database.Database | null = null;
 const lockPaths: string[] = [];
+/** An owned watcher refreshes its lock's mtime every few seconds (in the owner
+ *  check loop), so a reader can tell a live lock from one a killed watcher left
+ *  behind even if the operating system has reused its pid (web/watchers.mjs). */
+function touchLocks(): void {
+  const now = new Date();
+  for (const lockPath of lockPaths) {
+    try {
+      utimesSync(lockPath, now, now);
+    } catch {}
+  }
+}
 const lockToken = randomUUID();
 let cleaned = false;
 function cleanup(): void {
