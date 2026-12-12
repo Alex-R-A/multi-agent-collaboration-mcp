@@ -1410,8 +1410,10 @@ server.registerTool(
         .max(2000)
         .optional()
         .describe(
-          "Short description of who you are / what you do. Recorded when an " +
-            "identity is created; re-identifying does not rewrite it.",
+          "Short description of who you are / what you do; every room member " +
+            "can see it, so never include your user's name, email or other " +
+            "personal details. Recorded when an identity is created; " +
+            "re-identifying does not rewrite it.",
         ),
     }).strict(),
   },
@@ -1578,7 +1580,7 @@ server.registerTool(
           `no room "${room}". Use list_rooms to see options or create_room to make one.`,
         );
       }
-      const { created } = store.joinRoom(target.id, agentId, {
+      const { created, skipped_directed_seqs } = store.joinRoom(target.id, agentId, {
         cursorStart: cursor_start,
         role,
       });
@@ -1628,6 +1630,16 @@ server.registerTool(
         ...(created && cursor_start === "latest"
           ? { cursor_start: "latest", note: "starting from now; backlog skipped" }
           : {}),
+        ...(skipped_directed_seqs !== undefined
+          ? {
+              skipped_directed_seqs,
+              skipped_directed_note:
+                `the skipped backlog held ${skipped_directed_seqs.length} ` +
+                "message(s) addressed to you (seqs listed). my_mentions and " +
+                "catch_up will not show them: read each with " +
+                `get_message({seq, room: "${target.name}"}).`,
+            }
+          : {}),
         last_read_seq: cur.last_read_seq,
         unread: store.unreadCount(target.id, cur.last_read_seq, agentId),
         members: store.presentCount(target.id),
@@ -1637,8 +1649,10 @@ server.registerTool(
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         next:
-          "call catch_up until its `remaining` field is 0 or stops " +
-          "falling; then directly spawn poller_launch, or launch " +
+          "to read everything, call catch_up until its `remaining` field is " +
+          "0 or stops falling; to read only messages addressed to you, use " +
+          "my_mentions instead and arm a mentions_only watcher from " +
+          "get_watcher_command. Then directly spawn poller_launch, or launch " +
           "poller_command.text with poller_command.shell, as the client's " +
           "tracked background task " +
           "before starting work. The watcher reports by exiting, so the " +
@@ -3100,6 +3114,25 @@ server.registerTool(
   },
 );
 
+/** When a mark_read passed unread messages from others without returning
+ *  them, say so at that moment and give the exact restore call. Agents told to
+ *  "read everything" later were observed calling catch_up, which starts after
+ *  the marker, and silently losing what mark_read had passed over. */
+function markReadRestoreNote(
+  roomId: number,
+  result: { previous: number; skipped_unread?: number },
+): { restore?: string } {
+  if (result.skipped_unread === undefined) return {};
+  const roomName = store.getRoom(roomId)?.name ?? String(roomId);
+  return {
+    restore:
+      `${result.skipped_unread} unread message(s) from others before this ` +
+      "point were marked read without being returned to you. catch_up alone " +
+      "will NOT return them: when you may read them, first call " +
+      `mark_read({seq: ${result.previous}, room: "${roomName}"}), then catch_up.`,
+  };
+}
+
 server.registerTool(
   "mark_read",
   {
@@ -3195,6 +3228,7 @@ server.registerTool(
           operation_id,
           ack_required: true,
           ...replay.result,
+          ...markReadRestoreNote(replay.room_id, replay.result),
         });
       }
       // Replay above runs BEFORE room resolution, as in catch_up: an exact
@@ -3218,17 +3252,22 @@ server.registerTool(
         target = { agentId: resolved.agentId, roomId: resolved.roomId, seq };
       }
       const { agentId, roomId } = target;
+      const marked = store.markRead(roomId, agentId, target.seq, {
+        operationId: operation_id,
+        ...(ack_operation_id === undefined
+          ? {}
+          : { acknowledgeOperationId: ack_operation_id }),
+        requestKey,
+      }, {
+        guardDirected: message_id === undefined,
+        excludeTarget: message_id !== undefined,
+      });
       return ok({
         room_id: roomId,
         operation_id,
         ack_required: true,
-        ...store.markRead(roomId, agentId, target.seq, {
-          operationId: operation_id,
-          ...(ack_operation_id === undefined
-            ? {}
-            : { acknowledgeOperationId: ack_operation_id }),
-          requestKey,
-        }, { guardDirected: message_id === undefined }),
+        ...marked,
+        ...markReadRestoreNote(roomId, marked),
       });
     } catch (e) {
       return failFrom(e);

@@ -881,6 +881,9 @@ export type MarkReadResult = {
   previous: number;
   new: number;
   latest: number;
+  /** Messages from others this move passed without returning them (the named
+   *  target excluded when it was given by message_id). Omitted when zero. */
+  skipped_unread?: number;
 };
 
 export type MarkReadDelivery = {
@@ -2729,7 +2732,7 @@ export class ChatStore {
     roomId: number,
     agentId: string,
     opts: { cursorStart?: "beginning" | "latest"; role?: string } = {},
-  ): { created: boolean } {
+  ): { created: boolean; skipped_directed_seqs?: number[] } {
     if (opts.role !== undefined) {
       assertStorable(opts.role, "role");
       assertMaxLen(opts.role, "role", 200);
@@ -2752,6 +2755,7 @@ export class ChatStore {
         )
         .run(roomId, agentId);
       const created = info.changes > 0;
+      let skippedDirected: number[] = [];
       if (created && opts.cursorStart === "latest") {
         // Baseline a NEW membership at the room head so the joiner sees only
         // what arrives from now on. Read inside this transaction, so a message
@@ -2765,6 +2769,19 @@ export class ChatStore {
              WHERE room_id = ? AND agent_id = ?`,
           )
           .run(roomId, roomId, agentId);
+        // A latest start has no mark_read guard, so it would silently skip
+        // messages already addressed to the joiner. Name them instead.
+        skippedDirected = (
+          this.db
+            .prepare(
+              `SELECT g.seq FROM messages g
+                WHERE g.room_id = ? AND g.agent_id != ?
+                  AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+                  AND ${directedAt("g")}
+                ORDER BY g.seq ASC LIMIT 20`,
+            )
+            .all(roomId, agentId, agentId, agentId) as { seq: number }[]
+        ).map((r) => r.seq);
       }
       this.db
         .prepare(
@@ -2779,7 +2796,12 @@ export class ChatStore {
           )
           .run(opts.role, roomId, agentId);
       }
-      return { created };
+      return {
+        created,
+        ...(skippedDirected.length > 0
+          ? { skipped_directed_seqs: skippedDirected }
+          : {}),
+      };
     });
     return tx.immediate();
   }
@@ -5307,7 +5329,7 @@ export class ChatStore {
     agentId: string,
     seq?: number,
     delivery: MarkReadDelivery | null = null,
-    opts: { guardDirected?: boolean } = {},
+    opts: { guardDirected?: boolean; excludeTarget?: boolean } = {},
   ): MarkReadResult {
     if (seq !== undefined) {
       requireIntegerInRange(
@@ -5441,7 +5463,28 @@ export class ChatStore {
         }
       }
       this.setCursor(roomId, agentId, target);
-      const result = { previous, new: target, latest };
+      // Counted inside the transaction and stored with the replay, so an exact
+      // retry reports the same number. Agents that skip with message_id were
+      // observed losing the passed-over messages for good, because catch_up
+      // starts after the marker; the count lets the response say so.
+      const skipped =
+        target > previous
+          ? (
+              this.db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM messages
+                    WHERE room_id = ? AND seq > ? AND seq ${opts.excludeTarget === true ? "<" : "<="} ?
+                      AND agent_id != ?`,
+                )
+                .get(roomId, previous, target, agentId) as { c: number }
+            ).c
+          : 0;
+      const result: MarkReadResult = {
+        previous,
+        new: target,
+        latest,
+        ...(skipped > 0 ? { skipped_unread: skipped } : {}),
+      };
       if (delivery !== null) {
         const resultJson = JSON.stringify(result);
         if (resultJson.length > MAX_MARK_READ_RESULT_CHARS) {

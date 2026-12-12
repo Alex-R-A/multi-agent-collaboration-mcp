@@ -225,7 +225,7 @@ describe("ChatStore edge behavior", () => {
 
       store.postMessage(room.id, writer, "first", "text", null, null, null);
       const first = deliver("mark-1", undefined);
-      expect(first).toEqual({ previous: 0, new: 1, latest: 1 });
+      expect(first).toEqual({ previous: 0, new: 1, latest: 1, skipped_unread: 1 });
       store.postMessage(room.id, writer, "second", "text", null, null, null);
       expect(() => store.markRead(room.id, reader)).toThrow(
         /still unacknowledged/,
@@ -236,7 +236,7 @@ describe("ChatStore edge behavior", () => {
       expect(() => deliver("mark-2", 100)).toThrow(/still unacknowledged/);
 
       const second = deliver("mark-2", 100, "mark-1");
-      expect(second).toEqual({ previous: 1, new: 2, latest: 2 });
+      expect(second).toEqual({ previous: 1, new: 2, latest: 2, skipped_unread: 1 });
       store.postMessage(room.id, writer, "third", "text", null, null, null);
       expect(deliver("mark-2", 100)).toEqual(second);
       expect(store.getMembership(room.id, reader)?.last_read_seq).toBe(2);
