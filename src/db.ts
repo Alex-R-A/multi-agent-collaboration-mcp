@@ -4820,7 +4820,8 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new catch_up call; acknowledging discards the stored response, and read_history can reread its messages.",
+              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new catch_up call; acknowledging discards the stored response, and read_history can reread its messages." +
+              replayRange(pending.room_id, pending.result_json),
           );
         }
         this.db
@@ -5423,7 +5424,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `mark_read operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new mark_read call; acknowledging discards the stored response, and the mark already took effect.",
+              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new mark_read call; acknowledging discards the stored response, and the mark already took effect.",
           );
         }
         this.db
@@ -5828,7 +5829,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new prune_messages call; acknowledging discards the stored response, and the deletion already happened.",
+              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new prune_messages call; acknowledging discards the stored response, and the deletion already happened.",
           );
         }
         this.db
@@ -7006,6 +7007,28 @@ function safeParse(s: string): unknown {
 }
 
 /** One-line, length-capped preview of a referenced message body. */
+/** Where a stored catch_up response's messages sit, so a client that lost
+ *  the response (and its arguments) can reread them in one read_history call
+ *  instead of paging blind. The error path is rare, so parsing is cheap. */
+function replayRange(roomId: number, resultJson: string): string {
+  let seqs: number[];
+  try {
+    seqs = (JSON.parse(resultJson) as CatchUpResult).messages.map((m) => m.seq);
+  } catch {
+    return "";
+  }
+  if (seqs.length === 0) return "";
+  const lo = Math.min(...seqs);
+  const hi = Math.max(...seqs);
+  const span = hi - lo + 1;
+  return (
+    ` It held messages seq ${lo} to ${hi} in room ${roomId}: ` +
+    (span <= 500
+      ? `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: ${span}}) returns that range.`
+      : `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: 500}), then page back with before_seq until seq ${lo}.`)
+  );
+}
+
 function makePreview(s: string | null, limit = 100): string {
   if (!s || limit <= 0) return "";
   const flat = s.replace(/\s+/g, " ").trim();

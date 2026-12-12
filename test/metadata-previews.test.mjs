@@ -119,6 +119,8 @@ test("a lost catch_up response: the error names the id and both ways out", () =>
     expect(message).toContain("retry with that operation_id and the same arguments");
     expect(message).toContain("ack_operation_id");
     expect(message).toContain("read_history can reread");
+    expect(message).toContain(`It held messages seq 1 to 1 in room ${room}`);
+    expect(message).toContain(`read_history({room: "${room}", before_seq: 2, limit: 1})`);
     // The documented way out works, and read_history does reread the row.
     store.catchUp(room, reader, 10, undefined, undefined, {}, undefined, {
       operationId: "op-new",
