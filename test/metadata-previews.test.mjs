@@ -165,3 +165,69 @@ test("MCP schemas: 0 accepted where metadata-only is safe, refused on catch_up",
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("get_message include_reply_preview:false hides the parent's text on every page", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-reply-preview-"));
+  const db = join(dir, "chat.db");
+  const client = new Client({ name: "reply-preview-test", version: "1" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [SERVER],
+        env: { ...process.env, AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off" },
+        stderr: "ignore",
+      }),
+    );
+    const call = async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      const text = result.content?.[0]?.text ?? "";
+      let body = {};
+      try { body = JSON.parse(text); } catch {}
+      return { ...body, text, isError: result.isError === true };
+    };
+    const me = (await call("identify_persona", { brand: "fixture", model: "reply-preview", version: "1" })).agent_id;
+    const store = new ChatStore(db);
+    const room = mkRoom(store, "notes").id;
+    const lead = mkMember(store, room, "fixture-lead");
+    const hr = mkMember(store, room, "fixture-hr");
+    const parent = store.postMessage(room, hr, "CONFIDENTIAL parent note for the lead only.", "text", [lead], null, null);
+    // A long directed reply, so get_message pages it.
+    const reply = store.postMessage(room, lead, "Question for you. " + "x".repeat(230), "text", [me], parent.seq, null);
+    store.close();
+    await call("join_room", { room: "notes" });
+
+    // Default keeps today's behavior: the parent preview is included.
+    const plain = await call("get_message", { room: "notes", seq: reply.seq });
+    expect(plain.reply_to.preview).toContain("CONFIDENTIAL");
+
+    // false: whole read and every page of a paged read carry no parent text,
+    // and keep the parent's seq and author.
+    const whole = await call("get_message", { room: "notes", seq: reply.seq, include_reply_preview: false });
+    expect(whole.reply_to).toEqual({ seq: parent.seq, from: hr, preview: "" });
+    expect(whole.content).toContain("Question for you.");
+    let offset = 0;
+    let pages = 0;
+    let body = "";
+    for (;;) {
+      const page = await call("get_message", { room: "notes", seq: reply.seq, max_chars: 100, offset, include_reply_preview: false });
+      expect(page.isError).toBe(false);
+      expect(page.text).not.toContain("CONFIDENTIAL");
+      expect(page.reply_to).toEqual({ seq: parent.seq, from: hr, preview: "" });
+      body += page.content;
+      pages++;
+      if (!page.truncated) break;
+      offset = page.next_offset;
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(body).toBe("Question for you. " + "x".repeat(230));
+
+    // A message that is not a reply is unaffected; a non-boolean is refused.
+    const top = await call("get_message", { room: "notes", seq: parent.seq, include_reply_preview: false });
+    expect(top.reply_to).toBe(null);
+    expect((await call("get_message", { room: "notes", seq: reply.seq, include_reply_preview: "no" })).isError).toBe(true);
+  } finally {
+    await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);

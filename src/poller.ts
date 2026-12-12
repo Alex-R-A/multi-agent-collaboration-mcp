@@ -270,22 +270,52 @@ function ownerLeasePath(lockDir: string, pid: number): string {
 
 type Owner = { pid: number; token: string; lockDir: string };
 
-function ownerIsAlive(owner: Owner): boolean {
-  if (!processIsAlive(owner.pid)) return false;
+/**
+ * "stale" means the owner process exists and its lease names this exact
+ * instance, but the lease has not been refreshed recently. That is what a
+ * suspended (or just-resumed) server looks like, so it earns a bounded grace
+ * period; a missing process, a mismatched token or an unreadable lease is
+ * "dead" at once.
+ */
+function ownerState(owner: Owner): "alive" | "stale" | "dead" {
+  if (!processIsAlive(owner.pid)) return "dead";
   try {
     const metadata = readPrivateMetadata(
       ownerLeasePath(owner.lockDir, owner.pid),
     );
     const value = metadata.value as { pid?: unknown; token?: unknown };
+    if (value.pid !== owner.pid || value.token !== owner.token) return "dead";
     const ageMs = Date.now() - metadata.mtimeMs;
-    return (
-      value.pid === owner.pid &&
-      value.token === owner.token &&
-      ageMs >= -OWNER_LEASE_FUTURE_TOLERANCE_MS &&
-      ageMs <= OWNER_LEASE_MAX_AGE_MS
-    );
+    if (ageMs < -OWNER_LEASE_FUTURE_TOLERANCE_MS) return "dead";
+    return ageMs <= OWNER_LEASE_MAX_AGE_MS ? "alive" : "stale";
   } catch {
-    return false;
+    return "dead";
+  }
+}
+
+// After a machine sleep both processes resume together, and the watcher can
+// look before the server's 2 s lease refresh has run. Three refresh periods.
+const OWNER_STALE_GRACE_MS = 6_000;
+const OWNER_STALE_RECHECK_MS = 500;
+// Monotonic start of the current stale episode. Set once and cleared only by
+// a fresh lease, so repeated stale observations never extend the grace.
+let ownerStaleSinceMs: number | null = null;
+
+/** True while the owner is alive. A stale lease is waited out, at most
+ *  OWNER_STALE_GRACE_MS from its first observation, rechecking every 500 ms. */
+async function ownerConfirmed(owner: Owner): Promise<boolean> {
+  for (;;) {
+    const state = ownerState(owner);
+    if (state === "alive") {
+      ownerStaleSinceMs = null;
+      return true;
+    }
+    if (state === "dead") return false;
+    const now = performance.now();
+    ownerStaleSinceMs ??= now;
+    const left = ownerStaleSinceMs + OWNER_STALE_GRACE_MS - now;
+    if (left <= 0) return false;
+    await sleep(Math.min(OWNER_STALE_RECHECK_MS, left));
   }
 }
 
@@ -373,7 +403,7 @@ async function sleepWhileOwnerAlive(
     const remaining = deadline - performance.now();
     if (remaining <= 0) return true;
     await sleep(Math.min(5_000, remaining));
-    if (!ownerIsAlive(owner)) return false;
+    if (!(await ownerConfirmed(owner))) return false;
   }
 }
 
@@ -427,7 +457,7 @@ try {
     args.ownerPid === undefined
       ? undefined
       : { pid: args.ownerPid, token: args.ownerToken!, lockDir };
-  if (owner && !ownerIsAlive(owner)) {
+  if (owner && !(await ownerConfirmed(owner))) {
     argumentError(
       `owner MCP process instance ${owner.pid} has ended; regenerate the poller command`,
     );
@@ -685,18 +715,27 @@ try {
     // Anchor on the persona so every quiet probe still returns retirement and
     // membership state. A vanished persona yields no row.
     const statement = database.prepare(
-      `WITH candidate AS (
-         SELECT mb.room_id AS room_id, r.name AS room_name
+      // FAIRNESS: report the room whose first qualifying unread message is
+      // oldest (messages.id is database-wide and only grows). A bare LIMIT 1
+      // let a room that keeps refilling win every wake while an older
+      // directed request waited in another room. Each room's first qualifying
+      // row is found by its (room_id, seq) order, then the rooms compete.
+      `WITH firsts AS (
+         SELECT mb.room_id AS room_id, r.name AS room_name,
+                (SELECT g.id FROM messages g
+                  WHERE g.room_id = mb.room_id
+                    AND g.seq > mb.last_read_seq
+                    AND g.agent_id != @agent${directed}
+                  ORDER BY g.seq
+                  LIMIT 1) AS first_id
          FROM memberships mb
          JOIN rooms r ON r.id = mb.room_id
          WHERE mb.agent_id = @agent AND mb.left_at IS NULL
-           AND EXISTS (
-             SELECT 1 FROM messages g
-             WHERE g.room_id = mb.room_id
-               AND g.seq > mb.last_read_seq
-               AND g.agent_id != @agent${directed}
-             LIMIT 1
-           )
+       ),
+       candidate AS (
+         SELECT room_id, room_name FROM firsts
+         WHERE first_id IS NOT NULL
+         ORDER BY first_id
          LIMIT 1
        )
        SELECT a.retired_at AS retired_at,
@@ -768,6 +807,9 @@ try {
    */
   const HEARTBEAT_INTERVAL_MS = 120_000;
   const HEARTBEAT_RETRY_MS = 5_000;
+  // Not due yet: look again in 30 s, so last_seen is refreshed within about
+  // 150 s of the last contact. A read, not a write.
+  const HEARTBEAT_RECHECK_MS = 30_000;
   // SCOPE MATTERS. A watcher with --room listens to exactly ONE room, so it may
   // only refresh THAT room. Refreshing every present membership from a scoped
   // watcher tells peers in rooms nobody is watching that this persona is
@@ -775,24 +817,54 @@ try {
   // work exists to remove. An unscoped watcher does watch every present room,
   // so it refreshes them all.
   const heartbeatScope = resolvedRoom ? " AND room_id = @room_id" : "";
+  // ACROSS LAUNCHES: the throttle above lives in this process, so a run of
+  // short watches (each relaunched at once) used to write on every start. A
+  // membership whose last_seen is younger than the interval is not due. The
+  // read runs first because even an UPDATE that matches no row takes SQLite's
+  // write lock (measured: SQLITE_BUSY under a competing writer); the same
+  // condition stays on the UPDATE for concurrent watchers.
+  const heartbeatDue = `(last_seen IS NULL OR last_seen <= datetime('now', '-${HEARTBEAT_INTERVAL_MS / 1000} seconds'))`;
+  const heartbeatDueStatement = heartbeatEnabled
+    ? database.prepare(
+        `SELECT EXISTS (SELECT 1 FROM memberships
+                         WHERE agent_id = @agent AND left_at IS NULL${heartbeatScope}
+                           AND ${heartbeatDue}) AS due`,
+      )
+    : null;
   const heartbeatStatement = heartbeatEnabled
     ? database.prepare(
         `UPDATE memberships SET last_seen = datetime('now')
           WHERE agent_id = @agent AND left_at IS NULL${heartbeatScope}
+            AND ${heartbeatDue}
             AND EXISTS (SELECT 1 FROM agents a
                          WHERE a.id = @agent AND a.retired_at IS NULL)`,
       )
     : null;
+  // Test hook (undocumented): trace each heartbeat write attempt on stderr.
+  const traceHeartbeat = process.env.AGENT_CHAT_POLLER_TRACE_HEARTBEAT === "1";
   let nextHeartbeatAttemptMs = 0;
   const heartbeat = (now: number): void => {
-    if (!heartbeatStatement) return;
+    if (!heartbeatStatement || !heartbeatDueStatement) return;
     if (now < nextHeartbeatAttemptMs) return;
+    const params = {
+      agent: args.agent,
+      ...(resolvedRoom ? { room_id: resolvedRoom.id } : {}),
+    };
+    try {
+      // Recently seen (by this persona's MCP calls or another watcher): check
+      // again later instead of taking the write lock now.
+      if ((heartbeatDueStatement.get(params) as { due: number }).due !== 1) {
+        nextHeartbeatAttemptMs = now + HEARTBEAT_RECHECK_MS;
+        return;
+      }
+    } catch {
+      nextHeartbeatAttemptMs = now + HEARTBEAT_RETRY_MS;
+      return;
+    }
+    if (traceHeartbeat) process.stderr.write("heartbeat-attempt\n");
     database!.pragma("busy_timeout = 0");
     try {
-      heartbeatStatement.run({
-        agent: args.agent,
-        ...(resolvedRoom ? { room_id: resolvedRoom.id } : {}),
-      });
+      heartbeatStatement.run(params);
       nextHeartbeatAttemptMs = now + HEARTBEAT_INTERVAL_MS;
     } catch {
       nextHeartbeatAttemptMs = now + HEARTBEAT_RETRY_MS;
@@ -800,23 +872,34 @@ try {
       database!.pragma("busy_timeout = 2000");
     }
   };
-  const assertOwnerAlive = (): void => {
-    if (owner && !ownerIsAlive(owner)) {
+  const assertOwnerAlive = async (): Promise<void> => {
+    if (owner && !(await ownerConfirmed(owner))) {
       argumentError(
         `owner MCP process instance ${owner.pid} has ended; regenerate the poller command`,
       );
     }
   };
   const deadline = performance.now() + args.timeoutSeconds * 1000;
+  // A quiet verdict needs a probe that STARTED at or after the deadline: a
+  // stall between an earlier probe and the clock read could otherwise report
+  // a message committed just before the deadline as quiet. At most one extra
+  // probe, so the loop stays bounded.
+  const probeStallMs = Math.max(0, Number(process.env.AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS) || 0);
+  let probeStartedAt = 0;
+  let finalProbeDone = false;
   for (;;) {
-    assertOwnerAlive();
+    await assertOwnerAlive();
+    probeStartedAt = performance.now();
     // Probe before deciding that the deadline is quiet. The final sleep lands
     // on the deadline; checking time first discarded messages that arrived
     // during that last interval and reported a false timeout.
     const hit = probe();
+    // Test hook (undocumented): stall after each probe, to reproduce a
+    // scheduling delay between the probe and the deadline check.
+    if (probeStallMs > 0) await sleep(probeStallMs);
     // A probe may wait on a database writer. Recheck the exact process
     // instance before delivering or writing a heartbeat afterward.
-    assertOwnerAlive();
+    await assertOwnerAlive();
     if (hit) {
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
@@ -857,6 +940,10 @@ try {
       break;
     }
     const now = performance.now();
+    if (now >= deadline && probeStartedAt < deadline && !finalProbeDone) {
+      finalProbeDone = true;
+      continue;
+    }
     if (now >= deadline) {
       if (args.timeoutOk) {
         await new Promise<void>((resolveWrite, rejectWrite) => {

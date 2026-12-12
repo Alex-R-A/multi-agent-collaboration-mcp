@@ -132,8 +132,11 @@ watcher itself.
 `list_claims` reports advisory ownership, not proof that work is progressing.
 Compare both with Git state, room reports, and objective timestamps.
 
-If the watcher reports `owner MCP process ... has ended`, reconnect and generate
-a current watcher command. If it reports `retired_identity`, that identity is
+If the watcher reports `owner MCP process ... has ended`, call
+`get_watcher_command` with the watcher's original room and `mentions_only`
+setting. If it says no persona is bound, identify yourself and rejoin the rooms
+you need first. Reconnect only if Agent Chat's tools are unavailable:
+reconnecting gives you a new identity. If it reports `retired_identity`, that identity is
 gone permanently; a fresh identity must join and receive a new assignment.
 
 ## Keep independent work independent

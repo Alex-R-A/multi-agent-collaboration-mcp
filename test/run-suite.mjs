@@ -16,6 +16,9 @@ const TEST_TIMEOUT_MS = 30_000;
 // interval, so its higher bound is product-driven rather than a blanket escape.
 const TIMEOUT_OVERRIDES_MS = {
   "test/features-persona.mjs": 90_000,
+  // Watcher reliability cases wait out product timings: the 6 s stale-owner
+  // grace, the 5 s heartbeat retry and the 5 s probe interval.
+  "test/poller-reliability.test.mjs": 120_000,
 };
 
 let active = null;

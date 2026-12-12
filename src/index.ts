@@ -2993,7 +2993,9 @@ server.registerTool(
             `you have LEFT room "${target.name}", so peers see you as absent ` +
               `there and a watcher on it would wake you for a room you are not ` +
               `in. Call join_room to rejoin -- your read position and role are ` +
-              `preserved -- then use the watcher command it returns.`,
+              `preserved -- then call get_watcher_command again with the same ` +
+              `room and mentions_only setting (join_room's own command watches ` +
+              `every message in every room).`,
           );
         }
         roomArg = String(target.id);
@@ -3341,9 +3343,17 @@ server.registerTool(
         .max(400_000)
         .optional()
         .describe("Max body characters to return (default 100000)"),
+      include_reply_preview: z
+        .boolean()
+        .optional()
+        .describe(
+          "Default true. false returns reply_to with an empty preview (its " +
+            "seq and author kept) on every page: use it when you must not " +
+            "see the message being replied to.",
+        ),
     }).strict(),
   },
-  async ({ room, seq, offset, max_chars }) => {
+  async ({ room, seq, offset, max_chars, include_reply_preview }) => {
     try {
       touchSession();
       const { agentId, roomId, roomName } = resolveJoinedRoom(room);
@@ -3351,6 +3361,9 @@ server.registerTool(
       const msg = store.getMessage(roomId, seq, offset ?? 0, max_chars);
       if (!msg) {
         return fail(`no message ${seq} in room "${roomName}"`);
+      }
+      if (include_reply_preview === false && msg.reply_to) {
+        msg.reply_to = { ...msg.reply_to, preview: "" };
       }
       return ok({ ...lossDisclosure(agentId), ...msg });
     } catch (e) {
