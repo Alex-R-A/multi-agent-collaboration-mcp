@@ -28,7 +28,8 @@ const check = (n, c, x) => {
 // integration tests: an old jump freezes ordinary polling and only an explicit
 // tail action performs a full bounded refresh.
 const viewerSource = readFileSync(join(ROOT, "web", "index.html"), "utf8");
-const serverSource = readFileSync(join(ROOT, "web", "server.mjs"), "utf8");
+// The request handlers live in viewer.mjs; server.mjs is the thin CLI.
+const serverSource = readFileSync(join(ROOT, "web", "viewer.mjs"), "utf8");
 const viewerSection = (start, end) => {
   const from = viewerSource.indexOf(start);
   const to = viewerSource.indexOf(end, from + start.length);

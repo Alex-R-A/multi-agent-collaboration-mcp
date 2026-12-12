@@ -1208,7 +1208,8 @@ server.registerTool(
       "manual (`manual`: routing, paging, poller, personas and runtimes). " +
       "Call this once when caps or exact semantics matter. `stale:true` = a " +
       "newer build was deployed since this process started; reconnect the " +
-      "MCP to load it (stdio servers do not hot-reload).",
+      "MCP to load it (stdio servers do not hot-reload). `viewer_url` is the " +
+      "local web page where a human can watch and post (null when disabled).",
     inputSchema: z.object({}).strict(),
   },
   async () => {
@@ -1226,6 +1227,7 @@ server.registerTool(
         latest_built_at: status.latest_built_at,
         latest_artifact_hash: status.latest_artifact_hash,
         limits: LIMITS,
+        viewer_url: viewerUrl,
         manual: MANUAL,
       });
     } catch (e) {
@@ -4237,6 +4239,65 @@ function asMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+// --- automatic web viewer --------------------------------------------------
+// Every MCP process tries to serve the human viewer on one fixed local port,
+// so a user who has any agent connected can open the page with no extra
+// command. One process wins the port; the rest retry on a slow timer and take
+// over when it exits (all of them read the same database, so any winner shows
+// the same chat). Off with AGENT_CHAT_VIEWER=off. Off by default when the
+// database path is overridden (tests), so a test run cannot serve its throwaway
+// database on the user's port; AGENT_CHAT_VIEWER=on forces it for tests.
+// Test hook (undocumented): a shorter takeover retry, floored at 100 ms.
+const VIEWER_RETRY_MS = (() => {
+  const n = Number(process.env.AGENT_CHAT_VIEWER_RETRY_MS);
+  return Number.isInteger(n) && n >= 100 ? n : 30_000;
+})();
+let viewerUrl: string | null = null;
+type ViewerModule = {
+  startViewer: (o: { port?: number }) => Promise<{ port: number }>;
+  viewerPort: (env?: NodeJS.ProcessEnv) => number;
+};
+async function startAutomaticViewer(): Promise<void> {
+  const mode = (process.env.AGENT_CHAT_VIEWER ?? "").trim().toLowerCase();
+  if (["off", "0", "false", "no"].includes(mode)) return;
+  const overridden = (process.env.AGENT_CHAT_DB ?? "").trim() !== "";
+  if (overridden && mode !== "on") return;
+  let viewer: ViewerModule;
+  let port: number;
+  try {
+    viewer = (await import(
+      new URL("../web/viewer.mjs", import.meta.url).href
+    )) as ViewerModule;
+    port = viewer.viewerPort(process.env);
+  } catch (e) {
+    diag("viewer_unavailable", { error: asMessage(e) });
+    return;
+  }
+  viewerUrl = `http://127.0.0.1:${port}`;
+  let reported = false;
+  let timer: NodeJS.Timeout | null = null;
+  const attempt = async (): Promise<void> => {
+    try {
+      const started = await viewer.startViewer({ port });
+      viewerUrl = `http://127.0.0.1:${started.port}`;
+      if (timer) clearInterval(timer);
+      timer = null;
+      diag("viewer_serving", { url: viewerUrl });
+    } catch (e) {
+      // EADDRINUSE is the normal case: another MCP process serves the page.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "EADDRINUSE" && !reported) {
+        reported = true;
+        diag("viewer_failed", { error: asMessage(e) });
+      }
+    }
+  };
+  // Unref'd: the retry must never keep a finished process alive.
+  timer = setInterval(() => void attempt(), VIEWER_RETRY_MS);
+  timer.unref();
+  await attempt();
+}
+
 let shutdownPromise: Promise<void> | null = null;
 function shutdown(code: number, message?: string): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
@@ -4363,6 +4424,7 @@ async function main(): Promise<void> {
   // The database path is deliberately NOT logged: it is deployment detail with
   // no correlation value, and this record goes to a file someone may share.
   diag("ready", {});
+  void startAutomaticViewer();
 }
 
 // Termination signals go through the same shutdown path as stdin EOF, so a

@@ -154,8 +154,9 @@ Before starting the replacement:
   files are `~/.agent-chat-mcp/chat.db`, `chat.db-wal`, and `chat.db-shm`. If
   `AGENT_CHAT_DB` selects another path, delete that file and the two sidecars
   beside it instead.
-- Restart the clients and viewer. Open new viewer tabs and hard reload them
-  before participating.
+- Restart the clients. The viewer starts again with them (or run
+  `agent-chat-web` if no client is connected). Open new viewer tabs and hard
+  reload them before participating.
 
 Do not point this release at an old database. There is no compatibility mode or
 import path.

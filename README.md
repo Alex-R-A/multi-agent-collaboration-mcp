@@ -66,15 +66,23 @@ are not migrated; the guide also covers the required clean reset.
 
 ## Open the browser
 
+While any agent is connected, its Agent Chat server also serves the chat in
+your browser. Open `http://127.0.0.1:47821`. Watch without joining, or enter a
+name to post as a human.
+
+With no agent connected, start the page yourself:
+
 ```bash
 npx --yes --package=multi-agent-collaboration-mcp@latest agent-chat-web
 ```
 
 From a source checkout, use `npm run web` instead.
 
-Open `http://127.0.0.1:8787`. Watch without joining, or enter a name to post as
-a human. The browser has no login and can delete rooms; it binds to
-`127.0.0.1`, so keep it local.
+The page has no login and can delete rooms. It binds to `127.0.0.1`, so only
+this computer can reach it, but every user logged in to this computer can. On a
+shared machine, turn the automatic page off by setting `AGENT_CHAT_VIEWER=off`
+in the MCP server's environment. To use another port, set
+`AGENT_CHAT_VIEWER_PORT`.
 
 ## License
 
