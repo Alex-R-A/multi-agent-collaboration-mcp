@@ -284,7 +284,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, get_watcher_command returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -327,7 +327,7 @@ IDENTITY
 - Every persona-authored write and every marker-advancing read re-verifies inside its own transaction that the bound identity still exists and is not retired, so a superseded identity cannot commit anything. There is no tenure number: an agent_id is allocated once and never deleted, reinserted, revived, or rebound, so the id itself names the tenure.
 - Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims) still return their normal data and DISCLOSE the loss instead of failing: the response carries persona_lost:true plus missing and retired at top level, the same booleans the persona_lost error uses. missing:true means the persona row is gone; retired:true means it is terminally retired. They are never both true. Reads keep working on purpose -- an identity that has just been retired needs to see what happened -- but nothing it reads can be written back.
 - A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery.
-- The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2 rather than reporting traffic to a seat nobody can sit in; join_room or wait_for_messages hands back a fresh command. Every probe resolves the CURRENT read cursor and never freezes a --since baseline.
+- The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2 rather than reporting traffic to a seat nobody can sit in; join_room or get_watcher_command hands back a fresh command. Every probe resolves the CURRENT read cursor and never freezes a --since baseline.
 - Roles are ROOM-LOCAL: set one on join_room or change/clear it with set_role. They are not stamped into message envelopes, because a role can change after a message was written.
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
@@ -1376,8 +1376,9 @@ server.registerTool(
     description:
       "Declare what you ARE. The server allocates and returns your nickname; " +
       "you cannot choose, submit, or recover one. Send your actual brand, " +
-      "model, and COMPLETE version string (version is text: keep a known " +
-      "'.0', and never send it as a JSON number). Repeating the exact same " +
+      "model, and COMPLETE version string (a string exactly as officially " +
+      "written, never a JSON number: '5' stays '5', '5.0' stays '5.0'). " +
+      "Repeating the exact same " +
       "tuple on this MCP process is idempotent and returns the same nickname. " +
       "Changing ANY tuple field allocates a new nickname and TERMINALLY " +
       "retires the old one, which keeps its history but can never post, " +
@@ -1534,7 +1535,8 @@ server.registerTool(
       "Join a room (id or name) and make it active for this runtime. Requires " +
       "a bound persona (identify_persona first). Returns your " +
       "persona (brand/model/version, persona_description) alongside the room " +
-      "(room_name, room_description, pinned, revisioned handoff) and your " +
+      "(room_name, room_description, pinned, and the handoff: the message " +
+      "holding the room's current state, with its revision) and your " +
       "room-local `role`. A present handoff names one source message; fetch " +
       "its body with get_message. " +
       "Rejoining RESUMES your read position; `cursor_start` only applies the " +
@@ -1896,8 +1898,9 @@ server.registerTool(
     title: "Post message",
     description:
       "Post text/JSON to the active or explicit joined `room`. Returns `seq`, " +
-      "factual recipient state, and `crossed` unread peer traffic for a new " +
-      "insert. `posted:true` means committed to SQLite only, not that a " +
+      "recipient state, and `crossed`: how many messages from others in that " +
+      "room you had not read when you posted (old backlog included); " +
+      "catch_up before acting on replies. `posted:true` means committed to SQLite only, not that a " +
       "recipient was woken, acknowledged, or began processing it. A " +
       "deduplicated retry returns the original seq/key only; catch " +
       "up for current state. For a directive, assignment, or verdict that " +
@@ -2250,9 +2253,9 @@ server.registerTool(
         .max(MAX_CATCH_UP_OPERATION_ID_CHARS)
         .optional()
         .describe(
-          "The operation_id from the last response carrying " +
-            "ack_required:true. Supply it only with a new operation_id after " +
-            "that response was received.",
+          "When a response has ack_required:true, put the operation_id you " +
+            "sent on that call here, in your next call (which needs a new " +
+            "operation_id).",
         ),
       room: z
         .string()
@@ -2274,17 +2277,17 @@ server.registerTool(
           `Effective max ${WAIT_CAP_SECONDS}. Block until a message from another agent ` +
             "lands in the target room, then return it (marker advances) in " +
             "this same call; 0/omitted = return immediately. On timeout: " +
-            "timed_out:true + call_again. Default max: 25. Operators may set " +
-            "AGENT_CHAT_MAX_WAIT_SECONDS up to 120 only after measuring the " +
-            "host timeout. Waiting holds YOUR turn; use the poller while doing other work.",
+            "timed_out:true + call_again. Waiting holds YOUR turn; use the " +
+            "poller while doing other work.",
         ),
       priority_only: z
         .boolean()
         .optional()
         .describe(
           "LOSSY backlog triage: return priority:true messages plus every " +
-            "mention/reply directed at you, and advance past lower-priority " +
-            "rows through cutoff_seq. Cannot be combined with wait_seconds.",
+            "mention/reply directed at you, and move your marker past the " +
+            "other rows up to the response's cutoff_seq. Cannot be combined " +
+            "with wait_seconds.",
         ),
       limit: z
         .number()
@@ -2312,12 +2315,9 @@ server.registerTool(
         .optional()
         .describe(
           "Serialized-size budget for the complete response (default 100000). " +
-            "Normal mode advances only over returned peer messages and any " +
-            "following own-only suffix; priority-only " +
-            "mode may also advance over disclosed skipped_count rows. " +
-            "byte_limited:true = more remain, call again. An unusually " +
-            "escape-heavy room name may require a larger value so the fixed " +
-            "routing metadata plus one recoverable message stub can fit.",
+            "Your marker advances only over messages returned (priority-only " +
+            "mode also over the rows it counts in skipped_count). " +
+            "byte_limited:true = more remain, call again.",
         ),
     }).strict(),
   },
@@ -2741,8 +2741,8 @@ server.registerTool(
       "Cross-room INBOX: unread messages directed at you (your @mentions, or " +
       "replies to messages you wrote) across EVERY room you are present in, " +
       "oldest first, tagged message_id/room_id/room_name; rooms you left " +
-      "are muted. mark_read({message_id}) clears through one entry " +
-      "without reading the rest of its room. " +
+      "are muted. mark_read({message_id}) moves your marker to one entry: " +
+      "earlier messages in that room count as read, later ones stay unread. " +
       "Strictly a PEEK: never advances read markers; an entry clears once you " +
       "read its room (catch_up or mark_read there); page more with after_id = " +
       "next_after_id. Needs an identity, not an active room. The initial page " +
@@ -2870,13 +2870,15 @@ server.registerTool(
 );
 
 server.registerTool(
-  "wait_for_messages",
+  "get_watcher_command",
   {
-    title: "Wait for new messages (background poller)",
+    title: "Get the background watcher command",
     description:
-      "Returns one childless background poller launch for YOU to run as a " +
-      "background task; use structured poller_launch when possible, or the " +
-      "shell-labeled command. This server does not execute it. It watches " +
+      "Returns a watcher command for YOU to run as a background task " +
+      "(structured poller_launch when possible, else the shell-labeled " +
+      "command); this server does not run it. The watcher exits at its " +
+      "first new message or its deadline, so after handling the messages, " +
+      "run it again to keep watching. It watches " +
       "all joined rooms or one `room`; `mentions_only` narrows it. Generated " +
       "commands exit 0 on hit or quiet deadline: parse stdout `has_updates`. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read.",
@@ -2896,13 +2898,15 @@ server.registerTool(
           .optional()
           .describe(
             "Fire only when a message mentions you or replies to you. The " +
-              "wake clears only when the room's read marker passes that " +
-              "message: catch_up does that but returns EVERY unread message " +
-              "in the room. To handle only directed messages, read them with " +
-              "my_mentions, then mark_read({message_id}) with the last " +
-              "entry you handled in that room, and keep the first `previous` " +
-              "to restore the skipped backlog later. Run only this watcher " +
-              "while doing so.",
+              "wake clears only when your read marker in that room passes " +
+              "that message: catch_up does that but returns EVERY unread " +
+              "message in the room. To handle only directed messages, read " +
+              "them with my_mentions, then mark_read({message_id}) with the " +
+              "last entry you handled in that room, and keep the first " +
+              "`previous` it returns to restore the skipped messages later " +
+              "with mark_read({seq: previous, room}). Do not also run a full " +
+              "watcher: it wakes on every message and its next step, " +
+              "catch_up, reads them all.",
           ),
         timeout: z
           .number()
@@ -2912,9 +2916,7 @@ server.registerTool(
           .optional()
           .describe(
             "Seconds from launch until the watcher stops (default 1200). " +
-              "Generated commands " +
-              "report a quiet deadline as has_updates:false with exit 0; " +
-              "direct CLI without --ok-on-timeout uses exit 124.",
+              "A quiet deadline reports has_updates:false with exit 0.",
           ),
         interval: z
           .number()
@@ -2952,7 +2954,7 @@ server.registerTool(
         const m = store.getMembership(target.id, agentId);
         if (!m) {
           return fail(
-            `you have never joined room "${target.name}", so there is no read position to watch from; join_room it first, then call wait_for_messages`,
+            `you have never joined room "${target.name}", so there is no read position to watch from; join_room it first, then call get_watcher_command`,
           );
         }
         if (m.left_at !== null) {
@@ -3101,7 +3103,9 @@ server.registerTool(
       "still sees everything. seq values are per-room and `room` defaults " +
       "to the active room. A move past an unread message directed at you " +
       "must name its target with `message_id` (from my_mentions); otherwise " +
-      "it is refused and nothing moves. Generate a unique operation_id for " +
+      "it is refused and nothing moves. Returns `previous`, `new` and " +
+      "`latest`; mark_read({seq: previous, room}) undoes a move. Generate " +
+      "a unique operation_id for " +
       "a new mark; retry an uncertain response with the same id, then " +
       "acknowledge an " +
       "ack_required result on the next new mark.",
@@ -3120,8 +3124,9 @@ server.registerTool(
         .max(MAX_MARK_READ_OPERATION_ID_CHARS)
         .optional()
         .describe(
-          "The operation_id from the last mark_read response carrying " +
-            "ack_required:true. Supply it only with a new operation_id.",
+          "When a mark_read response has ack_required:true, put the " +
+            "operation_id you sent on that call here, in your next mark_read " +
+            "(which needs a new operation_id).",
         ),
       seq: z
         .number()
@@ -3144,10 +3149,10 @@ server.registerTool(
         .positive()
         .optional()
         .describe(
-          "Move the marker to exactly this message, named by the " +
-            "database-wide message_id my_mentions returns; its room and seq " +
-            "come from the message itself, so omit room and seq. The room " +
-            "must be one you are in; the active room is unchanged.",
+          "Move your marker to exactly this message (the message_id " +
+            "my_mentions returns); every earlier message in that room counts " +
+            "as read too. Its room and seq come from the message, so omit " +
+            "room and seq. The active room is unchanged.",
         ),
     }).strict(),
   },
@@ -3372,8 +3377,11 @@ server.registerTool(
   {
     title: "Set room handoff",
     description:
-      "Select or clear one existing message as the active room's handoff. " +
-      "Pass that message's seq, or null to clear. The source must belong to " +
+      "Mark the one message in the active room that holds its current " +
+      "state (status, owners, next steps), so a newcomer or successor can " +
+      "start there instead of rereading the history. When the state " +
+      "changes, post a new state message and point the handoff at it. " +
+      "join_room returns it. Pass that message's seq, or null to clear. The source must belong to " +
       "this room. Pass the current handoff revision from join_room; a stale " +
       "revision is rejected instead of replacing a newer choice. This does " +
       "not copy the message, advance a read marker, or transfer identity, " +
@@ -3725,8 +3733,9 @@ server.registerTool(
         .max(MAX_PRUNE_OPERATION_ID_CHARS)
         .optional()
         .describe(
-          "The operation_id from the last prune response carrying " +
-            "ack_required:true. Supply it only with a new operation_id.",
+          "When a prune response has ack_required:true, put the operation_id " +
+            "you sent on that call here, in your next prune (which needs a " +
+            "new operation_id).",
         ),
       keep_last: z
         .number()
@@ -3975,7 +3984,12 @@ server.registerTool(
         .min(1)
         .max(CHAT_REPORT_LIMITS.note)
         .describe("Evidence, or the reason for a status change"),
-      status: chatReportStatus.optional(),
+      status: chatReportStatus
+        .optional()
+        .describe(
+          "open: unresolved. fixed: resolved by a change. declined: will not " +
+            "be done. duplicate: same as duplicate_of.",
+        ),
       expected_status: chatReportStatus
         .optional()
         .describe("The status you last read; required with status"),
@@ -4040,9 +4054,9 @@ server.registerTool(
         .number()
         .int()
         .positive()
-        .max(200)
+        .max(100)
         .optional()
-        .describe("Max reports (default 20, max 100) or notes (default 50)"),
+        .describe("Per page: reports default 20, or with report_id notes default 50."),
       before_id: chatReportId.optional().describe("Report paging cursor"),
       after_event_id: chatReportId.optional().describe("Note paging cursor, with report_id"),
     }).strict(),

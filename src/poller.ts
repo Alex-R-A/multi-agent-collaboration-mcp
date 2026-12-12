@@ -435,7 +435,7 @@ try {
 
   database = new Database(path, { fileMustExist: true });
   database.pragma("busy_timeout = 2000");
-  // A GENERATED runtime watcher -- one this server's wait_for_messages handed
+  // A GENERATED runtime watcher -- one this server's get_watcher_command handed
   // out, identified by carrying the paired owner PID and token -- refreshes its
   // persona's last_seen so an armed seat does not read as offline while the
   // model is between turns. Nothing else the watcher does may write, and a

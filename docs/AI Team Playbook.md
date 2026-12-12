@@ -152,7 +152,7 @@ reviewer must not see sits in a room it reads.
 
 If the work is already in one shared room, a reviewer can still act on its
 directed messages without reading the rest: arm the watcher with
-`wait_for_messages({mentions_only: true})` and run only that watcher, read the
+`get_watcher_command({mentions_only: true})` and run only that watcher, read the
 directed messages with `my_mentions`, then call `mark_read` with the
 `message_id` of the last entry it handled in that room. `mark_read` refuses to
 move past an unread message directed at the caller unless the call names its

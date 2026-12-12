@@ -1454,7 +1454,7 @@ export class ChatStore {
       --
       -- last_seen means RECENT RUNTIME ACTIVITY, not model activity. Two things
       -- set it: an MCP call from the bound runtime, and the two-minute heartbeat
-      -- of a generated watcher armed by wait_for_messages. So a fresh last_seen
+      -- of a generated watcher armed by get_watcher_command. So a fresh last_seen
       -- proves a runtime exists and is reachable; it does NOT prove the model is
       -- reasoning, reading, or able to wake. An armed seat therefore reads as
       -- recently active for as long as its watcher lives, which is the point:
@@ -6762,7 +6762,7 @@ export class ChatStore {
     size_trimmed?: boolean;
   } {
     requireIntegerInRange(reportId, "report_id", 1, Number.MAX_SAFE_INTEGER);
-    const lim = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+    const lim = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 50)));
     const after = opts.after_event_id ?? 0;
     requireIntegerInRange(after, "after_event_id", 0, Number.MAX_SAFE_INTEGER);
     const tx = this.db.transaction(() => {

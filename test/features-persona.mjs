@@ -2291,11 +2291,11 @@ try {
 
     const tools = await runtime.listTools();
     const waitDesc =
-      tools.find((tool) => tool.name === "wait_for_messages")?.description ?? "";
+      tools.find((tool) => tool.name === "get_watcher_command")?.description ?? "";
     check(
-      "wait_for_messages says the CALLER runs it and drops the 'do not run' reading",
+      "get_watcher_command says the CALLER runs it and drops the 'do not run' reading",
       /for YOU to run/i.test(waitDesc) &&
-        /does not execute it/i.test(waitDesc) &&
+        /this server does not run it/i.test(waitDesc) &&
         !/\(do not run\)/i.test(waitDesc),
       { waitDesc },
     );

@@ -11,7 +11,7 @@
 //     the active room; never-joined room fails with the join remedy
 //  B2 MCP: delivery_warnings for unknown/left/stale-idle recipients, absent
 //     for active ones; recipients carry marker_behind
-//  B3 MCP: pending_work tool; server_info limits + manual; wait_for_messages
+//  B3 MCP: pending_work tool; server_info limits + manual; get_watcher_command
 //     threads timeout/interval into the command
 //  C1 check.js: rooms_with_updates on exit 0 (all-rooms), absent on quiet
 //     exit 1; --help exits 0 (script and probe)
@@ -635,17 +635,17 @@ await (async () => {
       waitSecondsDefaultMax: info.data.limits.wait_seconds_default_max,
     },
   );
-  const wfm = await call("wait_for_messages", { timeout: 90, interval: 5 });
+  const wfm = await call("get_watcher_command", { timeout: 90, interval: 5 });
   const wfmArgs = wfm.data.poller_launch?.args ?? [];
   check(
-    "B3 wait_for_messages threads timeout/interval into the command",
+    "B3 get_watcher_command threads timeout/interval into the command",
     wfmArgs[wfmArgs.indexOf("--timeout") + 1] === "90" &&
       wfmArgs[wfmArgs.indexOf("--interval") + 1] === "5" &&
       wfmArgs.includes("--owner-pid") &&
       wfmArgs.includes("--ok-on-timeout"),
     wfm.data,
   );
-  const wfmDefault = await call("wait_for_messages", {});
+  const wfmDefault = await call("get_watcher_command", {});
   const defaultArgs = wfmDefault.data.poller_launch?.args ?? [];
   check(
     "B3 omitted valued knobs keep defaults; generated timeout is benign",

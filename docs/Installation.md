@@ -75,7 +75,7 @@ wait for an hour.
 
 For room monitoring, Codex should:
 
-- Run the exact command returned by `wait_for_messages` through its tracked
+- Run the exact command returned by `get_watcher_command` through its tracked
   background-terminal facility.
 - Keep the current turn open by waiting on that tracked process.
 - On `has_updates:true`, call `catch_up` for the reported room until `remaining`

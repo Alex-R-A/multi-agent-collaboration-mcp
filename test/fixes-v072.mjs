@@ -7,7 +7,7 @@
 //  2b paged reads reuse the stored codepoint length instead of rescanning body
 //  5  fetchBounded charges mentions too (empty-body/huge-mention rows no longer
 //     materialize ~10 MB), fitRows reserves the response envelope
-//  6  wait_for_messages refuses a doomed watch (room never joined / no rooms)
+//  6  get_watcher_command refuses a doomed watch (room never joined / no rooms)
 //  10 poller accepts zero-padded values, rejects genuinely huge ones
 import { ChatStore } from "../dist/db.js";
 import Database from "better-sqlite3";
@@ -351,7 +351,7 @@ const throws = (fn, re) => {
   s.close();
 }
 
-// --- 6 + 10: wait_for_messages membership guard, poller numeric edges ----------
+// --- 6 + 10: get_watcher_command membership guard, poller numeric edges ----------
 {
   const dir = mkdtempSync(join(tmpdir(), "v072-mcp-"));
   const DB = join(dir, "t.db");
@@ -400,9 +400,9 @@ const throws = (fn, re) => {
   });
   const mcpAgentId = identified.data.agent_id;
 
-  const noMemberships = await call("wait_for_messages", {});
+  const noMemberships = await call("get_watcher_command", {});
   check(
-    "wait_for_messages distinguishes no memberships from rooms left",
+    "get_watcher_command distinguishes no memberships from rooms left",
     noMemberships.isErr &&
       /no_room_memberships/.test(noMemberships.data.error) &&
       /join_room/.test(noMemberships.data.error),
@@ -410,13 +410,13 @@ const throws = (fn, re) => {
   );
   await call("join_room", { room: "joined-room" });
   // Scoping to a room the identity never joined -> refuse.
-  const notJoined = await call("wait_for_messages", { room: "other-room" });
-  check("wait_for_messages refuses a room you never joined", notJoined.isErr && /never joined/.test(notJoined.data.error), notJoined);
+  const notJoined = await call("get_watcher_command", { room: "other-room" });
+  check("get_watcher_command refuses a room you never joined", notJoined.isErr && /never joined/.test(notJoined.data.error), notJoined);
   // The joined room works.
-  const ok = await call("wait_for_messages", {});
+  const ok = await call("get_watcher_command", {});
   const okArgs = ok.data.poller_launch?.args ?? [];
   check(
-    "wait_for_messages returns a command for a joined identity",
+    "get_watcher_command returns a command for a joined identity",
     typeof ok.data.command === "string" &&
       ok.data.poller_launch?.command === process.execPath &&
       okArgs[okArgs.indexOf("--agent") + 1] === mcpAgentId &&
@@ -425,9 +425,9 @@ const throws = (fn, re) => {
   );
   // Leave the only room, then unscoped watch -> refuse (would exit 2).
   await call("leave_room", {});
-  const noRooms = await call("wait_for_messages", {});
+  const noRooms = await call("get_watcher_command", {});
   check(
-    "wait_for_messages reports when every joined room was left",
+    "get_watcher_command reports when every joined room was left",
     noRooms.isErr &&
       /left_all_rooms/.test(noRooms.data.error) &&
       /join_room/.test(noRooms.data.error),

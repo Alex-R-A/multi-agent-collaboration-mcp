@@ -254,28 +254,28 @@ function mcpClient(env) {
   );
   c2.child.kill();
 
-  // --- wait_for_messages: the poller is discoverable as a TOOL ----------------
+  // --- get_watcher_command: the poller is discoverable as a TOOL ----------------
   // The recurring failure was an agent told "turn on a poller" grepping the
   // tool list, finding nothing, and stalling even though join_room already
   // returned the command. A named tool that returns the command fixes that.
   const cp = mcpClient({ AGENT_CHAT_DB: DB });
   await cp.init();
   const tools = await cp.listTools();
-  const wfm = tools.find((t) => t.name === "wait_for_messages");
+  const wfm = tools.find((t) => t.name === "get_watcher_command");
   check(
-    "wait_for_messages appears in the tool list (mentions 'poller')",
+    "get_watcher_command appears in the tool list (mentions 'poller')",
     !!wfm && /poller/i.test(wfm.description || ""),
     wfm && wfm.name,
   );
   check(
-    "server instructions point at the wait_for_messages tool",
-    /wait_for_messages/.test(cp.instructions() || ""),
+    "server instructions point at the get_watcher_command tool",
+    /get_watcher_command/.test(cp.instructions() || ""),
     (cp.instructions() || "").length,
   );
   // Before binding a persona: no identity to watch for.
-  const preJoin = await cp.raw("wait_for_messages", {});
+  const preJoin = await cp.raw("get_watcher_command", {});
   check(
-    "wait_for_messages before binding asks you to identify a persona",
+    "get_watcher_command before binding asks you to identify a persona",
     !!(preJoin.result && preJoin.result.isError) &&
       /identify_persona/.test(preJoin.result.content[0].text),
     preJoin,
@@ -286,7 +286,7 @@ function mcpClient(env) {
     version: "1.0",
   });
   const pollerJoin = await cp.call("join_room", { room: "strict" });
-  const w = await cp.call("wait_for_messages", {});
+  const w = await cp.call("get_watcher_command", {});
   const wArgs = w.poller_launch?.args;
   const argValue = (args, flag) => {
     const index = Array.isArray(args) ? args.indexOf(flag) : -1;
@@ -315,22 +315,22 @@ function mcpClient(env) {
       !wArgs.includes("--mentions-only"),
     w,
   );
-  const wScoped = await cp.call("wait_for_messages", { room: "strict", mentions_only: true });
+  const wScoped = await cp.call("get_watcher_command", { room: "strict", mentions_only: true });
   check(
-    "wait_for_messages honors room + mentions_only (room resolved to its id)",
+    "get_watcher_command honors room + mentions_only (room resolved to its id)",
     argValue(wScoped.poller_launch?.args, "--room") === "1" &&
       wScoped.poller_launch.args.includes("--mentions-only"),
     wScoped,
   );
-  const wWasteful = await cp.raw("wait_for_messages", { rooms: "strict" });
+  const wWasteful = await cp.raw("get_watcher_command", { rooms: "strict" });
   check(
-    "wait_for_messages rejects unknown keys (strict) too",
+    "get_watcher_command rejects unknown keys (strict) too",
     cp.rejectedKeys(wWasteful, "rooms"),
     wWasteful,
   );
-  const wBadRoom = await cp.raw("wait_for_messages", { room: "no-such-room" });
+  const wBadRoom = await cp.raw("get_watcher_command", { room: "no-such-room" });
   check(
-    "wait_for_messages rejects a nonexistent room instead of emitting a broken command",
+    "get_watcher_command rejects a nonexistent room instead of emitting a broken command",
     !!(wBadRoom.result && wBadRoom.result.isError) &&
       /no room/.test(wBadRoom.result.content[0].text),
     wBadRoom,
@@ -340,7 +340,7 @@ function mcpClient(env) {
   // "other"), so the deterministic result is exit 0 = "new messages".
   // Run the whole rendered command through its declared shell. A finite
   // five-second fallback prevents a broken unread fixture from orphaning it.
-  const wRunnable = await cp.call("wait_for_messages", { timeout: 5, interval: 5 });
+  const wRunnable = await cp.call("get_watcher_command", { timeout: 5, interval: 5 });
   const shell = process.platform === "win32"
     ? join(process.env.SystemRoot ?? "", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
     : "bash";
@@ -351,7 +351,7 @@ function mcpClient(env) {
     env: { ...process.env, AGENT_CHAT_DB: DB }, encoding: "utf8", timeout: 15_000,
   });
   check(
-    "the command wait_for_messages returned actually runs (unread backlog -> exit 0)",
+    "the command get_watcher_command returned actually runs (unread backlog -> exit 0)",
     runnable.status === 0 && /has_updates":true/.test(runnable.stdout),
     { status: runnable.status, stdout: runnable.stdout, stderr: runnable.stderr },
   );

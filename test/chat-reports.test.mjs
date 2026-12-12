@@ -338,7 +338,7 @@ test("store: byte-trimmed pages under `limit` still hand back cursors", () => {
     expect(listed.next_before_id).toBeUndefined();
 
     // 40 notes of 4 KB beside an 8 KB report exceed the budget although the
-    // limit (200) does not; every note still arrives exactly once.
+    // limit (100) does not; every note still arrives exactly once.
     const longNote = "z".repeat(CHAT_REPORT_LIMITS.note);
     const noteIds = [];
     for (let i = 0; i < 40; i++) {
@@ -349,7 +349,7 @@ test("store: byte-trimmed pages under `limit` still hand back cursors", () => {
     const seen = [];
     let after;
     for (let guard = 0; guard < 45; guard++) {
-      const page = store.getChatReport(ids[0], { limit: 200, after_event_id: after });
+      const page = store.getChatReport(ids[0], { limit: 100, after_event_id: after });
       expect(page.events.length).toBeGreaterThan(0);
       expect(JSON.stringify(page).length).toBeLessThan(100_000);
       seen.push(...page.events.map((e) => e.event_id));

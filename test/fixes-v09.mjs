@@ -7,7 +7,7 @@
 //   (3 covered the cursored NUL heal, which repaired rows written by builds
 //    predating the write-time NUL rejection. The schema is fresh-only now, no
 //    such rows can exist, and the heal was deleted with them.)
-//   8b wait_for_messages REFUSES a scoped watch on a soft-left room and names
+//   8b get_watcher_command REFUSES a scoped watch on a soft-left room and names
 //      rejoin as the remedy; rejoining restores it. (This reverses the original
 //      #8b, which allowed it: delivery and visibility have to read the same
 //      membership state.) A never-joined room is still refused, separately.
@@ -158,10 +158,10 @@ const check = (n, c, x) => {
   // would deliver traffic every peer can see it is not receiving, and the
   // heartbeat correctly refuses to refresh that room, so the two disagreed.
   await call("join_room", { room: "watch-me" });
-  const present = await call("wait_for_messages", { room: "watch-me" });
+  const present = await call("get_watcher_command", { room: "watch-me" });
   const presentArgs = present.data.poller_launch?.args ?? [];
   check(
-    "wait_for_messages arms a scoped watch while present",
+    "get_watcher_command arms a scoped watch while present",
     !present.isErr &&
       typeof present.data.command === "string" &&
       present.data.poller_launch?.command === process.execPath &&
@@ -169,9 +169,9 @@ const check = (n, c, x) => {
     present,
   );
   await call("leave_room", {});
-  const softLeft = await call("wait_for_messages", { room: "watch-me" });
+  const softLeft = await call("get_watcher_command", { room: "watch-me" });
   check(
-    "wait_for_messages REFUSES a scoped watch on a room the persona has left",
+    "get_watcher_command REFUSES a scoped watch on a room the persona has left",
     softLeft.isErr && /LEFT room/.test(JSON.stringify(softLeft.data)),
     softLeft,
   );
@@ -182,20 +182,20 @@ const check = (n, c, x) => {
   );
   // Rejoining restores it, so the boundary costs one call and loses nothing.
   await call("join_room", { room: "watch-me" });
-  const rejoined = await call("wait_for_messages", { room: "watch-me" });
+  const rejoined = await call("get_watcher_command", { room: "watch-me" });
   check(
     "rejoining restores the scoped watch",
     !rejoined.isErr && typeof rejoined.data.command === "string",
     rejoined,
   );
   // But a never-joined room is still refused.
-  const never = await call("wait_for_messages", { room: "nope-never" });
-  check("wait_for_messages still refuses a never-existent room", never.isErr, never);
+  const never = await call("get_watcher_command", { room: "nope-never" });
+  check("get_watcher_command still refuses a never-existent room", never.isErr, never);
 
   // #5: generated watches carry their exact owner process instance and never
   // a frozen --since value. Every probe reads the current cursor.
   await call("join_room", { room: "watch-me" });
-  const scoped = await call("wait_for_messages", { room: "watch-me" });
+  const scoped = await call("get_watcher_command", { room: "watch-me" });
   const scopedArgs = scoped.data.poller_launch?.args ?? [];
   check(
     "scoped watch carries owner PID and token, never --since",
@@ -205,7 +205,7 @@ const check = (n, c, x) => {
       !scopedArgs.includes("--since"),
     scoped.data,
   );
-  const allRooms = await call("wait_for_messages", {});
+  const allRooms = await call("get_watcher_command", {});
   const allRoomArgs = allRooms.data.poller_launch?.args ?? [];
   check(
     "all-rooms watch also carries owner PID and token and omits --since",
