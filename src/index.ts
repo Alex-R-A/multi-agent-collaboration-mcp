@@ -1507,8 +1507,7 @@ server.registerTool(
                 "the previous nickname is terminally retired: its messages and " +
                 "membership history stand, but it cannot post, advance a read " +
                 "marker, claim, or " +
-                "return. Its wait leases are removed and its pollers and open " +
-                "waits are fenced and will exit on their next probe. " +
+                "return. Its watchers and open waits stop at their next check. " +
                 "Nothing is forwarded -- rejoin the rooms you still need and " +
                 "tell them the seat changed model.",
             }
@@ -1637,13 +1636,13 @@ server.registerTool(
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         next:
-          "call catch_up until it returns `remaining: 0` or the value stops " +
+          "call catch_up until its `remaining` field is 0 or stops " +
           "falling; then directly spawn poller_launch, or launch " +
           "poller_command.text with poller_command.shell, as the client's " +
           "tracked background task " +
-          "before starting work. The tracked task must remain attached to " +
-          "the poller's stdout and exit; any wrapper must stay alive until the " +
-          "poller exits. The watcher checks " +
+          "before starting work. The watcher reports by exiting, so the " +
+          "tracked task must be the watcher itself, or a wrapper that waits " +
+          "for it to exit; never detach it. The watcher checks " +
           "immediately, so unread traffic makes it " +
           "exit immediately. This MCP server returns the command but cannot " +
           "launch it.",
@@ -2418,7 +2417,7 @@ server.registerTool(
         if (activeBlockingWaits >= MAX_CONCURRENT_WAITS) {
           return fail(
             `at most ${MAX_CONCURRENT_WAITS} blocking catch_up waits may run ` +
-              "in one MCP process; wait for one to finish or use the background watcher",
+              "in one MCP process; wait for one to finish or use get_watcher_command for a background watcher",
           );
         }
         activeBlockingWaits++;
@@ -2957,10 +2956,10 @@ server.registerTool(
         }
         if (m.left_at !== null) {
           return fail(
-            `you have LEFT room "${target.name}", so a watcher on it would ` +
-              `report traffic to a seat peers can see is empty. Call join_room ` +
-              `to rejoin -- your read position and role are preserved -- then ` +
-              `use the poller command it returns.`,
+            `you have LEFT room "${target.name}", so peers see you as absent ` +
+              `there and a watcher on it would wake you for a room you are not ` +
+              `in. Call join_room to rejoin -- your read position and role are ` +
+              `preserved -- then use the watcher command it returns.`,
           );
         }
         roomArg = String(target.id);
@@ -2996,17 +2995,19 @@ server.registerTool(
           "when supported; otherwise launch `poller_command.text` with " +
           "`poller_command.shell` as " +
           "your client's tracked background task. The " +
-          "tracked task must remain attached to the poller's stdout and exit; " +
-          "any wrapper must stay alive until the poller exits. On exit 0, parse stdout: " +
+          "watcher reports by exiting, so the tracked task must be the " +
+          "watcher itself, or a wrapper that waits for it to exit; never " +
+          "detach it. On exit 0, parse stdout: " +
           "has_updates:true names the room to catch_up; has_updates:false is a " +
-          "normal quiet deadline. Exit 2 is an error, duplicate watcher, or a " +
-          "terminal room/binding state; inspect stderr before re-arming. The " +
-          "exit is only an OS signal; whether it wakes YOU depends on the harness.",
+          "normal quiet deadline. Exit 2 means an error, another watcher for " +
+          "this identity still running, or a terminal room/identity state; " +
+          "read stderr before re-arming. This server cannot wake you; whether " +
+          "the watcher's exit does depends on your client.",
         exit_codes: {
           "0": "normal completion; inspect stdout has_updates",
-          "124": "quiet timeout only for direct CLI without --ok-on-timeout",
+          "124": "quiet deadline, only if the command was run without --ok-on-timeout",
           "2":
-            "error, live-PID watcher lock, retired_identity, left_room, " +
+            "error, another watcher for this identity still running, retired_identity, left_room, " +
             "left_all_rooms, or no_room_memberships; inspect stderr",
         },
         baselined: false,

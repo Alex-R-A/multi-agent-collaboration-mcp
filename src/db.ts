@@ -4776,7 +4776,7 @@ export class ChatStore {
         if (delivery === null) {
           throw new Error(
             `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it through the MCP tool or acknowledge it before another advancing read",
+              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new catch_up",
           );
         }
         if (pending.operation_id === delivery.operationId) {
@@ -4793,7 +4793,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new catch_up",
           );
         }
         this.db
@@ -5387,7 +5387,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `mark_read operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new mark_read",
           );
         }
         this.db
@@ -5435,8 +5435,8 @@ export class ChatStore {
               `without returning them (room ${roomId}, seq ${listed}` +
               `${crossed.length > 5 ? ", ..." : ""}). Read them with ` +
               "my_mentions or catch_up, then call mark_read with the " +
-              "message_id of the last one you handled; naming it is also how " +
-              "to skip them deliberately",
+              "message_id of the last one you handled. To skip them on " +
+              "purpose, pass the message_id of the last one anyway.",
           );
         }
       }
@@ -5771,7 +5771,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the original arguments or pass it as ack_operation_id with a new operation_id",
+              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new prune_messages",
           );
         }
         this.db

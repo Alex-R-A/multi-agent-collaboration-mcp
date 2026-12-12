@@ -63,6 +63,7 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     const full = poll(db, "me");
     expect(full.state).toBe("hit:r1");
     expect(full.out.next).not.toMatch(/my_mentions/);
+    expect(full.out.next).toMatch(/^catch_up room \d+/);
     drain();
 
     // A mention in a list, scoped and unscoped.
@@ -70,7 +71,7 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     const hit = poll(db, "me", ["--mentions-only"]);
     expect(hit.state).toBe("hit:r2");
     expect(hit.out.mentions_only).toBe(true);
-    expect(hit.out.next).toMatch(/^catch_up room \d+/);
+    expect(hit.out.next).toMatch(/^A message directed at you is unread in room \d+\. Either catch_up room \d+/);
     expect(hit.out.next).toMatch(/EVERY unread message/);
     expect(hit.out.next).toMatch(/mark_read\(\{message_id\}\)/);
     expect(poll(db, "me", ["--mentions-only", "--room", String(r2)]).state).toBe("hit:r2");

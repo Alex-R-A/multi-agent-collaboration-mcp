@@ -826,18 +826,24 @@ try {
             room_id: hit.room_id,
             room_name: hit.room_name,
             mentions_only: args.mentionsOnly,
-            next:
-              `catch_up room ${hit.room_id} until \`remaining\` is 0 or stops ` +
-              "falling; then re-run this command before working. The watcher " +
-              "checks before sleeping, so unread traffic makes it exit " +
-              "immediately." +
-              (args.mentionsOnly
-                ? " catch_up returns EVERY unread message in that room, not " +
-                  "only directed ones. To handle only directed messages, " +
-                  "read them with my_mentions, then mark_read({message_id}) " +
-                  "with the last entry you handled in that room; keep the " +
-                  "first `previous` to restore the skipped backlog later."
-                : ""),
+            // Mentions-only watchers lead with the choice: catch_up reads the
+            // whole room, which a directed-only reader must avoid.
+            next: args.mentionsOnly
+              ? `A message directed at you is unread in room ${hit.room_id}. ` +
+                `Either catch_up room ${hit.room_id} until \`remaining\` is 0 ` +
+                "or stops falling (this returns EVERY unread message in the " +
+                "room, not only directed ones), or, to handle only directed " +
+                "messages, read them with my_mentions, then " +
+                "mark_read({message_id}) with the last entry you handled in " +
+                "that room; keep the `previous` field from your first " +
+                "mark_read response, since mark_read({seq: previous, room}) " +
+                "later restores the skipped messages. Then re-run this " +
+                "command before working; the watcher checks before sleeping, " +
+                "so unread traffic makes it exit immediately."
+              : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
+                "stops falling; then re-run this command before working. The " +
+                "watcher checks before sleeping, so unread traffic makes it " +
+                "exit immediately.",
           }) + "\n",
           (error) => (error ? rejectWrite(error) : resolveWrite()),
         );
