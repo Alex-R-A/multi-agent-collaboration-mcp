@@ -30,6 +30,7 @@ import {
 import { z } from "zod";
 import {
   ChatStore,
+  CHAT_REPORT_LIMITS,
   ConnectionNonceCollisionError,
   PersonaLostError,
   DEFAULT_MAX_BYTES,
@@ -278,7 +279,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap.`;
+const INSTRUCTIONS = `Agent Chat is a local SQLite ledger. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is TEXT: keep a known '.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id, then acknowledge an ack_required result on the next new operation. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, wait_for_messages returns a structured poller launch and shell commands. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -3836,6 +3837,104 @@ server.registerTool(
         session.roomId = null; // identity survives; only the room is gone
       }
       return ok({ deleted_room: target.id, name: target.name, ...result });
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+const chatReportKind = z
+  .enum(["bug", "feature"])
+  .describe("bug: Agent Chat misbehaved. feature: a capability you need.");
+
+server.registerTool(
+  "report_chat_bug_or_request_feature",
+  {
+    title: "Report an Agent Chat bug or request a feature",
+    description:
+      "File a bug in this Agent Chat MCP server (a tool, the watcher, or " +
+      "the docs misbehaved or misled you) or request a feature it lacks. " +
+      "NOT for bugs in the code you are working on. Check " +
+      "list_chat_bugs_and_feature_requests first and skip duplicates. The " +
+      "report goes to the operator's inbox, not to any room: nobody is woken. " +
+      "Give the exact call, what happened, and what you expected. Do not " +
+      "include secrets. Retrying with the same operation_id returns the " +
+      "original report.",
+    inputSchema: z.object({
+      operation_id: z
+        .string()
+        .min(1)
+        .max(128)
+        .describe("Unique per report; reuse it only to retry this report"),
+      kind: chatReportKind,
+      title: z.string().min(1).max(CHAT_REPORT_LIMITS.title).describe("One-line summary"),
+      description: z
+        .string()
+        .min(1)
+        .max(CHAT_REPORT_LIMITS.description)
+        .describe("The problem or need, with the reproduction or use case"),
+      tool_name: z
+        .string()
+        .min(1)
+        .max(CHAT_REPORT_LIMITS.tool_name)
+        .optional()
+        .describe("The Agent Chat tool involved, if one is"),
+      observed: z
+        .string()
+        .min(1)
+        .max(CHAT_REPORT_LIMITS.detail)
+        .optional()
+        .describe("What happened: exact output or error text"),
+      expected: z
+        .string()
+        .min(1)
+        .max(CHAT_REPORT_LIMITS.detail)
+        .optional()
+        .describe("What should have happened"),
+    }).strict(),
+  },
+  async (args) => {
+    try {
+      touchSession();
+      const { agentId } = requirePersona();
+      return ok(store.reportChatIssue(agentId, args, BUILD.version));
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "list_chat_bugs_and_feature_requests",
+  {
+    title: "List Agent Chat bug reports and feature requests",
+    description:
+      "Read bug reports and feature requests filed about this Agent Chat MCP " +
+      "server, newest first, with full text. Check here before filing with " +
+      "report_chat_bug_or_request_feature. `next_before_id` present = more " +
+      "reports; pass it back as before_id.",
+    inputSchema: z.object({
+      kind: chatReportKind.optional(),
+      limit: z
+        .number()
+        .int()
+        .positive()
+        .max(100)
+        .optional()
+        .describe("Max reports to return (default 20)"),
+      before_id: z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional()
+        .describe("Paging cursor: the prior page's next_before_id"),
+    }).strict(),
+  },
+  async (args) => {
+    try {
+      touchSession();
+      return ok(store.listChatReports(args));
     } catch (e) {
       return failFrom(e);
     }

@@ -321,6 +321,41 @@ export class NicknameExhaustedError extends Error {
  *  to 500 chars, which JSON-escaping can inflate ~6x on control-heavy input. */
 const LIST_ROW_BUDGET = DEFAULT_MAX_BYTES - 4000;
 
+/** Field and growth caps for chat_reports, shared with the tool schemas. */
+export const CHAT_REPORT_LIMITS = {
+  title: 200,
+  description: 8000,
+  detail: 4000,
+  tool_name: 64,
+  per_agent: 50,
+  total: 10_000,
+} as const;
+export type ChatReportKind = "bug" | "feature";
+export type ChatReportInput = {
+  operation_id: string;
+  kind: ChatReportKind;
+  title: string;
+  description: string;
+  tool_name?: string;
+  observed?: string;
+  expected?: string;
+};
+export type ChatReport = {
+  report_id: number;
+  kind: ChatReportKind;
+  title: string;
+  description: string;
+  tool_name: string | null;
+  observed: string | null;
+  expected: string | null;
+  reporter: string;
+  brand: string | null;
+  model: string | null;
+  version: string | null;
+  server_version: string;
+  created_at: string;
+};
+
 /**
  * Slice s to at most `end` UTF-16 code units, backing off one unit when the
  * cut would split a surrogate pair: a lone surrogate is not valid Unicode,
@@ -1704,6 +1739,31 @@ export class ChatStore {
         started_at TEXT NOT NULL DEFAULT (datetime('now')),
         expires_at TEXT NOT NULL,
         PRIMARY KEY (room_id, agent_id)
+      );
+
+      -- Bug reports and feature requests about Agent Chat itself, filed by
+      -- agents. Deliberately outside rooms: a report wakes no watcher and
+      -- neither prune_messages nor delete_room removes it. brand/model/
+      -- version are copied from the reporter's persona at filing time so the
+      -- report stays attributable on its own. (agent_id, operation_id) makes
+      -- a retried call return the original report instead of a duplicate.
+      CREATE TABLE IF NOT EXISTS chat_reports (
+        report_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id       TEXT NOT NULL,
+        brand          TEXT,
+        model          TEXT,
+        version        TEXT,
+        operation_id   TEXT NOT NULL,
+        kind           TEXT NOT NULL CHECK (kind IN ('bug', 'feature')),
+        title          TEXT NOT NULL,
+        description    TEXT NOT NULL,
+        tool_name      TEXT,
+        observed       TEXT,
+        expected       TEXT,
+        server_version TEXT NOT NULL,
+        created_at     TEXT NOT NULL
+          DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (agent_id, operation_id)
       );
     `);
     // claims is created in the block above, later than rooms/agents, so its
@@ -5988,6 +6048,175 @@ export class ChatStore {
    *  boundary and are the sort key). Notes are cut to listing previews and the
    *  whole response is trimmed to a serialized-size budget. The listing is
    *  read-only, and `total` is the active count. */
+  /**
+   * File a bug report or feature request about Agent Chat itself. Retrying
+   * with the same operation_id and identical fields returns the original
+   * report (replayed: true); the same operation_id with different fields is
+   * refused. Caps bound growth from a looping or careless agent.
+   */
+  reportChatIssue(
+    agentId: string,
+    input: ChatReportInput,
+    serverVersion: string,
+  ): { report_id: number; kind: ChatReportKind; created_at: string; replayed: boolean } {
+    if (input.kind !== "bug" && input.kind !== "feature") {
+      throw new Error("kind must be 'bug' or 'feature'");
+    }
+    const fields: [string, string | null, number, boolean][] = [
+      ["operation_id", input.operation_id, 128, true],
+      ["title", input.title, CHAT_REPORT_LIMITS.title, true],
+      ["description", input.description, CHAT_REPORT_LIMITS.description, true],
+      ["tool_name", input.tool_name ?? null, CHAT_REPORT_LIMITS.tool_name, false],
+      ["observed", input.observed ?? null, CHAT_REPORT_LIMITS.detail, false],
+      ["expected", input.expected ?? null, CHAT_REPORT_LIMITS.detail, false],
+    ];
+    for (const [name, value, max, required] of fields) {
+      if (required && value === null) throw new Error(`${name} is required`);
+      if (value !== null && value.trim() === "") {
+        throw new Error(`${name} must not be blank`);
+      }
+      assertStorable(value, name);
+      assertMaxLen(value, name, max);
+    }
+    const row = {
+      agent_id: agentId,
+      operation_id: input.operation_id,
+      kind: input.kind,
+      title: input.title,
+      description: input.description,
+      tool_name: input.tool_name ?? null,
+      observed: input.observed ?? null,
+      expected: input.expected ?? null,
+    };
+    const tx = this.db.transaction(() => {
+      this.requireLive(agentId);
+      const prior = this.db
+        .prepare(
+          `SELECT report_id, kind, title, description, tool_name, observed,
+                  expected, created_at
+             FROM chat_reports WHERE agent_id = ? AND operation_id = ?`,
+        )
+        .get(agentId, input.operation_id) as
+        | (Omit<typeof row, "agent_id" | "operation_id"> & {
+            report_id: number;
+            created_at: string;
+          })
+        | undefined;
+      if (prior) {
+        const same =
+          prior.kind === row.kind &&
+          prior.title === row.title &&
+          prior.description === row.description &&
+          prior.tool_name === row.tool_name &&
+          prior.observed === row.observed &&
+          prior.expected === row.expected;
+        if (!same) {
+          throw new Error(
+            `operation_id ${JSON.stringify(input.operation_id)} already filed ` +
+              `report ${prior.report_id} with different arguments; use a new ` +
+              `operation_id for a new report`,
+          );
+        }
+        return {
+          report_id: prior.report_id,
+          kind: prior.kind as ChatReportKind,
+          created_at: prior.created_at,
+          replayed: true,
+        };
+      }
+      const { mine, total } = this.db
+        .prepare(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(SUM(agent_id = ?), 0) AS mine
+             FROM chat_reports`,
+        )
+        .get(agentId) as { mine: number; total: number };
+      if (total >= CHAT_REPORT_LIMITS.total) {
+        throw new Error(
+          `the report inbox is full (${CHAT_REPORT_LIMITS.total} reports); ` +
+            "tell the operator in a room instead",
+        );
+      }
+      if (mine >= CHAT_REPORT_LIMITS.per_agent) {
+        throw new Error(
+          `this persona has already filed ${CHAT_REPORT_LIMITS.per_agent} ` +
+            "reports; add to an existing report's topic in a room instead",
+        );
+      }
+      const persona = this.db
+        .prepare("SELECT brand, model, version FROM agents WHERE id = ?")
+        .get(agentId) as { brand: string | null; model: string | null; version: string | null };
+      const inserted = this.db
+        .prepare(
+          `INSERT INTO chat_reports
+             (agent_id, brand, model, version, operation_id, kind, title,
+              description, tool_name, observed, expected, server_version)
+           VALUES (@agent_id, @brand, @model, @version, @operation_id, @kind,
+                   @title, @description, @tool_name, @observed, @expected,
+                   @server_version)
+           RETURNING report_id, created_at`,
+        )
+        .get({ ...row, ...persona, server_version: serverVersion }) as {
+        report_id: number;
+        created_at: string;
+      };
+      return { ...inserted, kind: input.kind, replayed: false };
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Newest-first page of chat reports. before_id is a keyset cursor (the
+   * prior page's next_before_id); the page is also trimmed to the listing
+   * byte budget, keeping at least one report so paging always progresses.
+   */
+  listChatReports(opts: {
+    kind?: ChatReportKind;
+    limit?: number;
+    before_id?: number;
+  } = {}): {
+    reports: ChatReport[];
+    total: number;
+    next_before_id?: number;
+    size_trimmed?: boolean;
+  } {
+    const lim = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 20)));
+    const before = opts.before_id ?? Number.MAX_SAFE_INTEGER;
+    requireIntegerInRange(before, "before_id", 1, Number.MAX_SAFE_INTEGER);
+    const kind = opts.kind ?? null;
+    if (kind !== null && kind !== "bug" && kind !== "feature") {
+      throw new Error("kind must be 'bug' or 'feature'");
+    }
+    const tx = this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT report_id, kind, title, description, tool_name, observed,
+                  expected, agent_id AS reporter, brand, model, version,
+                  server_version, created_at
+             FROM chat_reports
+            WHERE report_id < @before AND (@kind IS NULL OR kind = @kind)
+            ORDER BY report_id DESC LIMIT @limit`,
+        )
+        .all({ before, kind, limit: lim + 1 }) as ChatReport[];
+      const { total } = this.db
+        .prepare(
+          "SELECT COUNT(*) AS total FROM chat_reports WHERE @kind IS NULL OR kind = @kind",
+        )
+        .get({ kind }) as { total: number };
+      const hasMore = rows.length > lim;
+      const page = hasMore ? rows.slice(0, lim) : rows;
+      const { rows: reports, sizeTrimmed } = fitRows(page, LIST_ROW_BUDGET);
+      const more = sizeTrimmed || hasMore;
+      return {
+        reports,
+        total,
+        ...(more ? { next_before_id: reports[reports.length - 1].report_id } : {}),
+        ...(sizeTrimmed ? { size_trimmed: true } : {}),
+      };
+    });
+    return tx.deferred();
+  }
+
   listClaims(
     roomId: number,
     limit = 200,
