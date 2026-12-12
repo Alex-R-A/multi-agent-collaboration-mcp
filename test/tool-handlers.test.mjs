@@ -114,7 +114,12 @@ test("list_agents, set_role and set_room_intro through the server", async () => 
     mkMember(store, alpha, "fixture-reviewer", { role: "reviewer" });
     store.close();
     await call("join_room", { room: "beta" });
-    await call("join_room", { room: "alpha" });
+    const joined = await call("join_room", { room: "alpha" });
+    // The addressed-only path comes first and says what catch_up returns:
+    // with catch_up first, agents told not to see peers' messages called it
+    // anyway (4 leaks in 18 synthetic runs, 0 in 18 with this order).
+    expect(joined.next).toMatch(/^to read only messages addressed to you, or if you must not see some messages, use my_mentions \(preview_chars: 0/);
+    expect(joined.next).toContain("catch_up returns every unread message in the room in full and marks them read");
 
     // Unpaged listing: everyone present in alpha, with total matching.
     const all = await call("list_agents");

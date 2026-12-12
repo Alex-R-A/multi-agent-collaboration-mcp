@@ -1663,10 +1663,12 @@ server.registerTool(
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         next:
-          "to read everything, call catch_up until its `remaining` field is " +
-          "0 or stops falling; to read only messages addressed to you, use " +
-          "my_mentions instead and arm a mentions_only watcher from " +
-          "get_watcher_command. Then directly spawn poller_launch, or launch " +
+          "to read only messages addressed to you, or if you must not see " +
+          "some messages, use my_mentions (preview_chars: 0 lists senders " +
+          "and seqs without text) and arm a mentions_only watcher from " +
+          "get_watcher_command; catch_up returns every unread message in the " +
+          "room in full and marks them read. To read everything, call " +
+          "catch_up until its `remaining` field is 0 or stops falling. Then directly spawn poller_launch, or launch " +
           "poller_command.text with poller_command.shell, as the client's " +
           "tracked background task " +
           "before starting work. The watcher reports by exiting, so the " +
