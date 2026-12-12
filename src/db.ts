@@ -3255,7 +3255,7 @@ export class ChatStore {
     // preview.
     const pc = Math.min(
       MAX_CROSSED_PREVIEW_CHARS,
-      Math.max(1, Math.floor(previewChars ?? 300)),
+      Math.max(0, Math.floor(previewChars ?? 300)),
     );
     const fetched = this.db
       .prepare(
@@ -3709,7 +3709,12 @@ export class ChatStore {
           : {
               seq: r.reply_to_seq,
               from: r.reply_from,
-              preview: makePreview(r.reply_preview),
+              // preview_chars bounds the parent preview too, so a small
+              // budget (or 0, metadata only) does not leak 100 parent chars.
+              preview: makePreview(
+                r.reply_preview,
+                previewChars === undefined ? 100 : Math.min(100, previewChars),
+              ),
             },
       at: r.created_local,
       unix: r.created_unix,
@@ -4815,7 +4820,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new catch_up",
+              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new catch_up call; acknowledging discards the stored response, and read_history can reread its messages.",
           );
         }
         this.db
@@ -5418,7 +5423,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `mark_read operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new mark_read",
+              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new mark_read call; acknowledging discards the stored response, and the mark already took effect.",
           );
         }
         this.db
@@ -5823,7 +5828,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged; retry it with the same operation_id and arguments, or pass it as ack_operation_id on your next new prune_messages",
+              "unacknowledged. If you did not receive its response, retry with that operation_id and the same arguments to get it again. Otherwise pass that operation_id as ack_operation_id on this new prune_messages call; acknowledging discards the stored response, and the deletion already happened.",
           );
         }
         this.db
@@ -7001,11 +7006,11 @@ function safeParse(s: string): unknown {
 }
 
 /** One-line, length-capped preview of a referenced message body. */
-function makePreview(s: string | null): string {
-  if (!s) return "";
+function makePreview(s: string | null, limit = 100): string {
+  if (!s || limit <= 0) return "";
   const flat = s.replace(/\s+/g, " ").trim();
   // Codepoint-based cut/threshold (parity with preview_chars) so an emoji-heavy
   // reply preview is not cut at half its visible length. flat is at most ~101
   // codepoints (from a 101-codepoint reply_preview), so the spread is cheap.
-  return [...flat].length > 100 ? cutToCodepoints(flat, 100) + "..." : flat;
+  return [...flat].length > limit ? cutToCodepoints(flat, limit) + "..." : flat;
 }

@@ -20,6 +20,29 @@ test("concurrent oversized posts each get a readable 413; an endless body is cut
   const { server, port } = await startViewer({ port: 0 });
   const base = `http://127.0.0.1:${port}`;
   try {
+    // Deterministic form of the race: send an over-cap first part, pause, then
+    // send the rest. The 413 must arrive only after the whole body was sent,
+    // and the late write must not fail (the old viewer answered and closed
+    // mid-body, so the second write hit EPIPE or ECONNRESET).
+    const paused = await new Promise((resolve) => {
+      const events = [];
+      const req = request({ host: "127.0.0.1", port, path: "/api/post", method: "POST", headers: { "Content-Type": "application/json", "Content-Length": 2 * 800_000 } });
+      req.on("response", (res) => {
+        events.push(`response ${res.statusCode}`);
+        res.resume();
+        res.on("end", () => resolve(events));
+      });
+      req.on("error", (e) => {
+        events.push(`error ${e.code}`);
+        resolve(events);
+      });
+      req.write(Buffer.alloc(800_000, 97));
+      setTimeout(() => {
+        req.end(Buffer.alloc(800_000, 97), () => events.push("sent all"));
+      }, 300);
+    });
+    expect(paused).toEqual(["sent all", "response 413"]);
+
     const big = JSON.stringify({ room: 1, agent_id: "human-x-1", body: "a".repeat(800_000) });
     const results = await Promise.all(
       Array.from({ length: 50 }, () =>

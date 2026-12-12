@@ -1979,7 +1979,11 @@ server.registerTool(
         .int()
         .positive()
         .optional()
-        .describe("seq of a message in this room you are replying to"),
+        .describe(
+          "seq of a message in this room you are replying to. Its author " +
+            "also gets this message in my_mentions and mentions-only " +
+            "watchers, even if not listed in to.",
+        ),
       supersedes_seq: z
         .number()
         .int()
@@ -2042,7 +2046,7 @@ server.registerTool(
       crossed_preview_chars: z
         .number()
         .int()
-        .positive()
+        .nonnegative()
         .max(MAX_CROSSED_PREVIEW_CHARS)
         .optional()
         .describe(
@@ -2051,7 +2055,10 @@ server.registerTool(
             "crossed_remaining when the bound cut the list). Posting never " +
             "consumes a crossed peer message: previews remain unread for " +
             "catch_up. An accepted post may move your marker only past your " +
-            "own messages.",
+            "own messages. Previews include messages addressed to others. " +
+            "A stale_read rejection previews 300 chars per row even when " +
+            "this is omitted; pass 0 for rows without text (seq, from, " +
+            "directed) on both accepted and rejected posts.",
         ),
     }).strict(),
   },
@@ -2779,12 +2786,13 @@ server.registerTool(
       preview_chars: z
         .number()
         .int()
-        .positive()
+        .nonnegative()
         .optional()
         .describe(
-          "Truncate each body to this many chars (truncated:true + length " +
-            "mark the cut; fetch the full body with get_message and pass the " +
-            "entry's room_id or room_name as room)",
+          "Truncate each body, and each reply_to.preview, to this many chars " +
+            "(truncated:true + length mark the cut; fetch the full body with " +
+            "get_message and pass the entry's room_id or room_name as room). " +
+            "0 returns metadata only (seq, from, to, times, no text).",
         ),
       max_bytes: z
         .number()
@@ -3073,12 +3081,13 @@ server.registerTool(
       preview_chars: z
         .number()
         .int()
-        .positive()
+        .nonnegative()
         .optional()
         .describe(
-          "Truncate each body to this many chars; cut bodies carry " +
-            "truncated:true + length (full body via get_message). Truncated " +
-            "json = partial string, not an object.",
+          "Truncate each body, and each reply_to.preview, to this many " +
+            "chars; cut bodies carry truncated:true + length (full body via " +
+            "get_message). Truncated json = partial string, not an object. " +
+            "0 returns metadata only (seq, from, to, times, no text).",
         ),
       max_bytes: z
         .number()
