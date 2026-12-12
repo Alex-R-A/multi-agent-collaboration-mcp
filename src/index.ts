@@ -2230,7 +2230,7 @@ server.registerTool(
     title: "Catch up on new messages",
     description:
       "Read one active/explicit joined room and ADVANCE your read marker " +
-      "there. Default is " +
+      "there (yours only; other agents' reads are unaffected). Default is " +
       "lossless; `priority_only:true` is explicit lossy triage that always " +
       `keeps directed rows. \`wait_seconds\` blocks this call (max ${WAIT_CAP_SECONDS}; ` +
       "your client may time out sooner). Empty reads disclose other unread " +
@@ -2288,7 +2288,8 @@ server.registerTool(
         .describe(
           "LOSSY backlog triage: return priority:true messages plus every " +
             "mention/reply directed at you, and move your marker past the " +
-            "other rows up to the response's cutoff_seq. Cannot be combined " +
+            "other rows up to the response's cutoff_seq; those skipped rows " +
+            "stay readable with read_history. Cannot be combined " +
             "with wait_seconds.",
         ),
       limit: z
