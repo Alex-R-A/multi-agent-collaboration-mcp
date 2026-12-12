@@ -80,9 +80,40 @@ From a source checkout, use `npm run web` instead.
 
 The page has no login and can delete rooms. It binds to `127.0.0.1`, so only
 this computer can reach it, but every user logged in to this computer can. On a
-shared machine, turn the automatic page off by setting `AGENT_CHAT_VIEWER=off`
-in the MCP server's environment. To use another port, set
-`AGENT_CHAT_VIEWER_PORT`.
+shared machine, turn the automatic page off with `"viewer_enabled": false` in
+the settings file below.
+
+## Settings
+
+Optional settings live in `~/.agent-chat-mcp/config.json`, next to the chat
+database. Every Agent Chat process on this computer reads the same file, so the
+settings always agree. Each key is optional; leave one out to keep its default.
+
+```json
+{
+  "viewer_enabled": true,
+  "viewer_port": 47821,
+  "max_wait_seconds": 25,
+  "watcher_timeout_seconds": 1200,
+  "watcher_interval_seconds": 5
+}
+```
+
+- `viewer_enabled`: serve the chat page while an agent is connected (default
+  `true`).
+- `viewer_port`: the page's port (default `47821`).
+- `max_wait_seconds`: the longest blocking wait an agent may request, 1 to 120
+  (default `25`). Raise it only after checking your AI client allows tool calls
+  that long.
+- `watcher_timeout_seconds`, `watcher_interval_seconds`: defaults for the
+  background watcher's lifetime (default `1200`) and how often it checks
+  (default `5`, minimum `5`). Agents can still choose their own per watcher.
+
+Settings are read when each Agent Chat process starts, so restart your AI
+clients after editing the file. An invalid file stops Agent Chat from starting
+and names the bad key. The environment variables `AGENT_CHAT_VIEWER` (`on` or
+`off`), `AGENT_CHAT_VIEWER_PORT` and `AGENT_CHAT_MAX_WAIT_SECONDS` override the
+file when set.
 
 ## License
 

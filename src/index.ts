@@ -47,6 +47,11 @@ import {
   MAX_SEARCH_ROOMS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
+import {
+  DEFAULT_MAX_WAIT_SECONDS,
+  HARD_MAX_WAIT_SECONDS,
+  loadConfig,
+} from "../web/config.mjs";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -147,11 +152,15 @@ function pollerLaunch(
   //
   // Baked-in loop knobs, so callers stop hand-editing the command string
   // (the historical -32602 friction: the values LOOK like tool params).
-  if (opts.timeoutSec !== undefined) {
-    args.push("--timeout", String(opts.timeoutSec));
+  // An explicit value wins; otherwise config.json's watcher defaults, if set.
+  // Neither set: no flag, so the watcher keeps its own defaults.
+  const timeoutSec = opts.timeoutSec ?? CONFIG.watcherTimeoutSeconds;
+  const intervalSec = opts.intervalSec ?? CONFIG.watcherIntervalSeconds;
+  if (timeoutSec !== undefined) {
+    args.push("--timeout", String(timeoutSec));
   }
-  if (opts.intervalSec !== undefined) {
-    args.push("--interval", String(opts.intervalSec));
+  if (intervalSec !== undefined) {
+    args.push("--interval", String(intervalSec));
   }
   // Generated commands treat an expected quiet deadline as successful
   // completion. `has_updates` in stdout distinguishes timeout from a hit;
@@ -170,25 +179,13 @@ function pollerLaunch(
  * the server able to advance a marker into an undeliverable response. Keep the
  * safe default below even pessimistic host deadlines; longer waits are an
  * explicit deployment choice, bounded by a small hard ceiling. */
-const DEFAULT_WAIT_CAP_SECONDS = 25;
-const HARD_WAIT_CAP_SECONDS = 120;
-function configuredWaitCapSeconds(): number {
-  const raw = process.env.AGENT_CHAT_MAX_WAIT_SECONDS;
-  if (raw === undefined || raw === "") return DEFAULT_WAIT_CAP_SECONDS;
-  if (!/^\d+$/.test(raw)) {
-    throw new Error(
-      `AGENT_CHAT_MAX_WAIT_SECONDS must be an integer from 1 to ${HARD_WAIT_CAP_SECONDS}`,
-    );
-  }
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < 1 || value > HARD_WAIT_CAP_SECONDS) {
-    throw new Error(
-      `AGENT_CHAT_MAX_WAIT_SECONDS must be an integer from 1 to ${HARD_WAIT_CAP_SECONDS}`,
-    );
-  }
-  return value;
-}
-const WAIT_CAP_SECONDS = configuredWaitCapSeconds();
+const DEFAULT_WAIT_CAP_SECONDS = DEFAULT_MAX_WAIT_SECONDS;
+const HARD_WAIT_CAP_SECONDS = HARD_MAX_WAIT_SECONDS;
+// Machine-wide settings: environment variable, then config.json beside the
+// database, then built-in defaults (web/config.mjs). Read once, here, before
+// the database opens, so a bad value fails without touching production state.
+const CONFIG = loadConfig(process.env);
+const WAIT_CAP_SECONDS = CONFIG.maxWaitSeconds;
 // Validate process-level configuration before opening the shared
 // database. A typo must fail without mutating production state first.
 const store = new ChatStore();
@@ -2937,7 +2934,7 @@ server.registerTool(
           .max(86_400)
           .optional()
           .describe(
-            "Seconds from launch until the watcher stops (default 1200). " +
+            `Seconds from launch until the watcher stops (default ${CONFIG.watcherTimeoutSeconds ?? 1200}). ` +
               "A quiet deadline reports has_updates:false with exit 0.",
           ),
         interval: z
@@ -2946,7 +2943,7 @@ server.registerTool(
           .min(5)
           .max(3600)
           .optional()
-          .describe("Seconds between probes (default 5)"),
+          .describe(`Seconds between probes (default ${CONFIG.watcherIntervalSeconds ?? 5})`),
       })
       .strict(),
   },
@@ -4244,9 +4241,10 @@ function asMessage(e: unknown): string {
 // so a user who has any agent connected can open the page with no extra
 // command. One process wins the port; the rest retry on a slow timer and take
 // over when it exits (all of them read the same database, so any winner shows
-// the same chat). Off with AGENT_CHAT_VIEWER=off. Off by default when the
-// database path is overridden (tests), so a test run cannot serve its throwaway
-// database on the user's port; AGENT_CHAT_VIEWER=on forces it for tests.
+// the same chat). Off with AGENT_CHAT_VIEWER=off or "viewer_enabled": false.
+// Off by default when the database path is overridden (tests), so a test run
+// cannot serve its throwaway database on the user's port; an explicit on
+// (environment or the config file beside that database) forces it.
 // Test hook (undocumented): a shorter takeover retry, floored at 100 ms.
 const VIEWER_RETRY_MS = (() => {
   const n = Number(process.env.AGENT_CHAT_VIEWER_RETRY_MS);
@@ -4255,20 +4253,17 @@ const VIEWER_RETRY_MS = (() => {
 let viewerUrl: string | null = null;
 type ViewerModule = {
   startViewer: (o: { port?: number }) => Promise<{ port: number }>;
-  viewerPort: (env?: NodeJS.ProcessEnv) => number;
 };
 async function startAutomaticViewer(): Promise<void> {
-  const mode = (process.env.AGENT_CHAT_VIEWER ?? "").trim().toLowerCase();
-  if (["off", "0", "false", "no"].includes(mode)) return;
+  if (CONFIG.viewerMode === "off") return;
   const overridden = (process.env.AGENT_CHAT_DB ?? "").trim() !== "";
-  if (overridden && mode !== "on") return;
+  if (overridden && CONFIG.viewerMode !== "on") return;
   let viewer: ViewerModule;
-  let port: number;
+  const port = CONFIG.viewerPort;
   try {
     viewer = (await import(
       new URL("../web/viewer.mjs", import.meta.url).href
     )) as ViewerModule;
-    port = viewer.viewerPort(process.env);
   } catch (e) {
     diag("viewer_unavailable", { error: asMessage(e) });
     return;

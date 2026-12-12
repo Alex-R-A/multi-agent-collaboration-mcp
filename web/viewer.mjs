@@ -20,48 +20,22 @@ import {
   closeSync, constants, existsSync, fstatSync, lstatSync, openSync,
   readFileSync, readSync, realpathSync, statSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { loadConfig, resolveDbPath } from "./config.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-// PORT=0 is meaningful (bind an ephemeral port; used by tests), so a falsy
-// check must not swallow it. An explicitly SET but invalid value is a user
-// error and must fail loudly: silently defaulting served the viewer on a
-// port the operator does not expect, and out-of-range values crashed
-// listen() with a stack trace instead of a diagnosis.
-// Uncommon on purpose (8787, the old default, collides with common dev
-// servers) and below 49152, where operating systems allocate ephemeral ports.
-export const DEFAULT_VIEWER_PORT = 47821;
-// Throws instead of exiting: the MCP server imports this module, and a
-// library must never terminate its host process.
+// Port and database path come from web/config.mjs: environment variable,
+// then config.json beside the database, then built-in defaults. PORT=0
+// (ephemeral) stays meaningful for tests. Throws instead of exiting: the MCP
+// server imports this module, and a library must never end its host process.
+export { DEFAULT_VIEWER_PORT } from "./config.mjs";
 export function viewerPort(env = process.env) {
-  const rawPort = env.AGENT_CHAT_VIEWER_PORT;
-  if (rawPort === undefined || rawPort.trim() === "") return DEFAULT_VIEWER_PORT;
-  const p = Number(rawPort.trim());
-  if (!Number.isInteger(p) || p < 0 || p > 65535) {
-    throw new Error(
-      `AGENT_CHAT_VIEWER_PORT must be an integer 0-65535, got "${rawPort}"`,
-    );
-  }
-  return p;
+  return loadConfig(env).viewerPort;
 }
 
-// Same resolution the server uses (kept in sync deliberately, not imported, so
-// the viewer needs no build output and never creates or alters the schema).
-// Absolute always: a relative override means a different file per cwd.
-function resolveDbPath() {
-  const override = process.env.AGENT_CHAT_DB;
-  if (override && override.trim().length > 0) {
-    const t = override.trim();
-    // Only the ":memory:" sentinel is special; URI parsing is not enabled.
-    if (t === ":memory:") return t;
-    return resolve(t);
-  }
-  return join(homedir(), ".agent-chat-mcp", "chat.db");
-}
-const DB_PATH = resolveDbPath();
+const DB_PATH = resolveDbPath(process.env);
 export const viewerDbPath = DB_PATH;
 const AGENT_CHAT_APPLICATION_ID = 0x41494348;
 const SQLITE_DATABASE_HEADER_BYTES = 72;

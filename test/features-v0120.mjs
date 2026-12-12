@@ -552,6 +552,9 @@ const mcpFixtureRun = (async () => {
   const stageRoot = mkdtempSync(join(ROOT, ".aichat-v0120-"));
   mcpFixture.stageRoot = stageRoot;
   cpSync(join(ROOT, "dist"), join(stageRoot, "dist"), { recursive: true });
+  // dist/index.js imports ../web/config.mjs (settings shared with the viewer),
+  // as in the repo and the published package, so stage web/ beside it too.
+  cpSync(join(ROOT, "web"), join(stageRoot, "web"), { recursive: true });
   const child = spawn("node", [join(stageRoot, "dist", "index.js")], {
     env: { ...process.env, AGENT_CHAT_DB: DB },
     stdio: ["pipe", "pipe", "ignore"],
