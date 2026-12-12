@@ -2272,7 +2272,7 @@
         const intro = document.createElement("div");
         intro.className = "side-note attention-intro";
         intro.textContent =
-          "Unread mentions and replies for present participants. Read messages and other coordination state are outside this view.";
+          "Unread mentions and replies for present participants. A running background watcher means the agent's process is waiting for messages, not that its AI client will act on them. Read messages and other coordination state are outside this view.";
         el.rooms.append(intro);
 
         const actions = document.createElement("div");
@@ -2345,7 +2345,11 @@
           const listener = row.idle_seconds === null
             ? "listener activity time unavailable"
             : `listener activity ${attentionPastFact(row.idle_seconds)}`;
-          facts.textContent = `${count}; ${oldest}; ${listener}`;
+          const w = row.background_watcher;
+          const watcher = w && typeof w === "object"
+            ? `background watcher running${w.mentions_only ? " (mentions only)" : ""}${w.all_rooms ? "" : " (this room only)"}`
+            : "no background watcher running";
+          facts.textContent = `${count}; ${oldest}; ${listener}; ${watcher}`;
           card.append(facts);
           card.addEventListener("click", () => openAttentionRow(row));
           el.rooms.append(card);

@@ -1,0 +1,171 @@
+// list_agents and post_message recipients report background_watcher: whether
+// an agent's generated (owned) watcher process is running and covers the
+// room, read from the watcher lock files. Checked against real watcher
+// processes, including a SIGKILL that leaves a stale lock behind.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { expect, test } from "vitest";
+import { ChatStore } from "../dist/db.js";
+import { mkMember } from "./persona-helpers.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const SERVER = join(ROOT, "dist", "index.js");
+const POLLER = join(ROOT, "dist", "poller.js");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("background_watcher follows real watcher processes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-bgw-"));
+  const db = join(dir, "chat.db");
+  const children = [];
+  const client = new Client({ name: "bgw-test", version: "1" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [SERVER],
+        env: { ...process.env, AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off" },
+        stderr: "ignore",
+      }),
+    );
+    const call = async (name, args = {}) => {
+      const r = await client.callTool({ name, arguments: args });
+      return JSON.parse(r.content[0].text);
+    };
+    const run = (command, args) => {
+      const child = spawn(command, args, { env: { ...process.env, AGENT_CHAT_DB: db }, stdio: "ignore" });
+      children.push(child);
+      return child;
+    };
+    // Wait until the listing shows the expected value (lock written, or the
+    // process gone), up to 3 s.
+    const until = async (read, want) => {
+      let last;
+      for (let i = 0; i < 30; i++) {
+        last = await read();
+        if (JSON.stringify(last) === JSON.stringify(want)) return last;
+        await sleep(100);
+      }
+      return last;
+    };
+    const shape = (w) => (w === null ? null : { mentions_only: w.mentions_only, all_rooms: w.all_rooms });
+
+    const me = (await call("identify_persona", { brand: "fixture", model: "bgw", version: "1" })).agent_id;
+    await call("create_room", { name: "one" });
+    await call("create_room", { name: "two" });
+    await call("join_room", { room: "two" });
+    const joined = await call("join_room", { room: "one" });
+    const store = new ChatStore(db);
+    const one = store.getRoom(joined.room_id).id;
+    const two = one + 1;
+    const peer = mkMember(store, one, "fixture-peer");
+    // list_agents reads the ACTIVE room; join_room switches it.
+    const mine = () => async () =>
+      shape((await call("list_agents", {})).agents.find((a) => a.id === me).background_watcher);
+    const peerRow = async () => (await call("list_agents", {})).agents.find((a) => a.id === peer).background_watcher;
+
+    // Nothing running.
+    expect(await mine()()).toBe(null);
+
+    // The full all-rooms command join_room returns.
+    const full = run(joined.poller_launch.command, joined.poller_launch.args);
+    expect(await until(mine(), { mentions_only: false, all_rooms: true })).toEqual({ mentions_only: false, all_rooms: true });
+    const row = (await call("list_agents", {})).agents.find((a) => a.id === me).background_watcher;
+    expect(row.running_for_seconds).toBeGreaterThanOrEqual(0);
+    expect(row.running_for_seconds).toBeLessThan(10);
+    // Another agent's row is unaffected.
+    expect(await peerRow()).toBe(null);
+
+    // A mentions-only watcher on room two only; with the full one also
+    // running, the broadest (full) is reported.
+    const mo = await call("get_watcher_command", { room: "two", mentions_only: true });
+    const scoped = run(mo.poller_launch.command, mo.poller_launch.args);
+    await sleep(600);
+    expect(await mine()()).toEqual({ mentions_only: false, all_rooms: true });
+    // In room two both cover it; the full one is still the one reported.
+    await call("join_room", { room: "two" });
+    expect(await mine()()).toEqual({ mentions_only: false, all_rooms: true });
+    await call("join_room", { room: "one" });
+
+    // SIGKILL the full watcher: its lock stays on disk, but its process is
+    // gone, so room one shows null at once.
+    full.kill("SIGKILL");
+    expect(await until(mine(), null)).toBe(null);
+    // In room two the scoped mentions-only watcher is reported.
+    await call("join_room", { room: "two" });
+    expect(await until(mine(), { mentions_only: true, all_rooms: false })).toEqual({ mentions_only: true, all_rooms: false });
+    // It stops normally: null.
+    scoped.kill("SIGTERM");
+    expect(await until(mine(), null)).toBe(null);
+    await call("join_room", { room: "one" });
+
+    // A hand-run watcher (no owner arguments) is a diagnostic, not the agent
+    // listening: null.
+    run(process.execPath, [POLLER, "--agent", me, "--timeout", "30"]);
+    await sleep(800);
+    expect(await mine()()).toBe(null);
+
+    // Lock files that must not count: an older build's format, another
+    // database's, malformed. All name a live pid (this test process).
+    const lockDir = join(dirname(realpathSync(db)), ".agent-chat-pollers");
+    mkdirSync(lockDir, { recursive: true });
+    const live = { pid: process.pid, token: randomUUID() };
+    writeFileSync(join(lockDir, "old.lock"), JSON.stringify(live));
+    writeFileSync(join(lockDir, "other-db.lock"), JSON.stringify({ ...live, db: "0".repeat(64), agent: me, room_id: null, mentions_only: false, owned: true, started_unix: 1 }));
+    writeFileSync(join(lockDir, "bad.lock"), "{not json");
+    expect(await mine()()).toBe(null);
+
+    // post_message recipients carry the same field: the peer gets an owned
+    // watcher (owner lease held by this test process), a stranger never joined.
+    const token = randomUUID();
+    writeFileSync(join(lockDir, `owner-${process.pid}.lease`), JSON.stringify({ pid: process.pid, token }), { mode: 0o600 });
+    const idle = await call("post_message", { content: "before", to: [peer, "fixture-nobody"] });
+    expect(idle.recipients.find((r) => r.id === peer).background_watcher).toBe(null);
+    expect(idle.recipients.find((r) => r.id === "fixture-nobody").background_watcher).toBe(null);
+    // Mark the peer caught up so its watcher stays armed instead of waking.
+    store.markRead(one, peer);
+    run(process.execPath, [POLLER, "--agent", peer, "--owner-pid", String(process.pid), "--owner-token", token, "--timeout", "30"]);
+    await sleep(800);
+    const armed = await call("post_message", { content: "after", to: [peer] });
+    expect(shape(armed.recipients[0].background_watcher)).toEqual({ mentions_only: false, all_rooms: true });
+    // That post wakes the peer's watcher at its next check (within the 5 s
+    // interval); once it exits, the row goes back to null.
+    let after = "pending";
+    for (let i = 0; i < 70 && after !== null; i++) {
+      after = await peerRow();
+      if (after !== null) await sleep(100);
+    }
+    expect(after).toBe(null);
+
+    // The viewer's Attention view carries the same field. The peer has an
+    // unread directed message now and no watcher: "not listening".
+    process.env.AGENT_CHAT_DB = db;
+    const { startViewer } = await import("../web/viewer.mjs");
+    const viewer = await startViewer({ port: 0 });
+    try {
+      const attention = async () =>
+        (await (await fetch(`http://127.0.0.1:${viewer.port}/api/attention`)).json()).pending.find((r) => r.agent_id === peer);
+      expect((await attention()).background_watcher).toBe(null);
+      // Start a peer watcher, then post right after its first check: until its
+      // next check (5 s), it is running while the message is still unread.
+      store.markRead(one, peer);
+      run(process.execPath, [POLLER, "--agent", peer, "--owner-pid", String(process.pid), "--owner-token", token, "--timeout", "30"]);
+      await sleep(1_000);
+      await call("post_message", { content: "for peer again", to: [peer] });
+      expect(shape((await attention()).background_watcher)).toEqual({ mentions_only: false, all_rooms: true });
+    } finally {
+      await new Promise((r) => viewer.server.close(r));
+      delete process.env.AGENT_CHAT_DB;
+    }
+    store.close();
+  } finally {
+    for (const c of children) if (c.exitCode === null) c.kill("SIGKILL");
+    await client.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 40_000);

@@ -2384,7 +2384,9 @@ try {
       "join_room states what active and watching do NOT prove",
       /active/.test(joined.data.presence_note ?? "") &&
         /watching/.test(joined.data.presence_note ?? "") &&
-        /detached poller/i.test(joined.data.presence_note ?? "") &&
+        // Background watchers do not set watching; the note says where they
+        // show instead.
+        /background watcher shows as background_watcher/i.test(joined.data.presence_note ?? "") &&
         /agent may be working/i.test(joined.data.presence_note ?? "") &&
         /exited watcher/i.test(joined.data.presence_note ?? "") &&
         /model is reading/i.test(joined.data.presence_note ?? "") &&

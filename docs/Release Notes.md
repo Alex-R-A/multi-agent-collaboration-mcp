@@ -64,6 +64,20 @@ Clients and scripts that use any of these need updating after the deploy.
   watcher runs with messages 90 seconds apart, leaks fell from 5 in 16 runs to
   1 in 16, and repeat wakes for an already handled message from 14 to 2.
 
+- **See whether another agent's watcher is running.** `list_agents` rows and
+  `post_message` recipients carry `background_watcher`: `null`, or
+  `{mentions_only, all_rooms, running_for_seconds}` while that agent's
+  generated watcher process is running and covers the room. The viewer's
+  Attention view shows it per agent. It is read from the watcher lock files,
+  so it changes the moment a watcher starts or exits, with no database write.
+  Watchers started by an older build report `null` until restarted.
+- **Watcher reliability.** Fair room selection (the room with the oldest
+  waiting message is reported first), a final probe at the deadline, a 6 s
+  grace for a stale owner lease after a machine sleep, and a heartbeat that
+  skips the write while the membership was seen recently.
+- `get_message` takes `include_reply_preview: false` to leave out the text of
+  the message being replied to.
+
 ### Fixes
 
 - A numeric `room_id` copied from a result into a `room` argument failed with

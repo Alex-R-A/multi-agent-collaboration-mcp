@@ -319,11 +319,26 @@ async function ownerConfirmed(owner: Owner): Promise<boolean> {
   }
 }
 
-function acquireLock(path: string, token: string): void {
+/** What a lock tells other processes about the watcher holding it. The MCP
+ *  server reads these to report `background_watcher` in list_agents; only
+ *  pid and token matter to the locking itself. */
+type LockDescription = {
+  /** sha256 of the canonical database path. */
+  db: string;
+  agent: string;
+  room_id: number | null;
+  mentions_only: boolean;
+  owned: boolean;
+};
+
+function acquireLock(path: string, token: string, about: LockDescription): void {
   try {
     const fd = openSync(path, "wx", 0o600);
     try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, token }));
+      writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, token, ...about, started_unix: Math.floor(Date.now() / 1000) }),
+      );
     } catch (error) {
       try {
         unlinkSync(path);
@@ -506,7 +521,15 @@ try {
   // Register before acquiring: a signal delivered immediately after the
   // synchronous create still lets cleanup find the token-owned file.
   lockPaths.push(lockPath);
-  acquireLock(lockPath, lockToken);
+  acquireLock(lockPath, lockToken, {
+    // A hash, not the path: lock metadata is capped at 1 KiB, and a long
+    // database path must not make the lock unreadable to the next watcher.
+    db: createHash("sha256").update(path).digest("hex"),
+    agent: args.agent,
+    room_id: resolvedRoom?.id ?? null,
+    mentions_only: args.mentionsOnly,
+    owned: args.ownerPid !== undefined,
+  });
 
   const params: Record<string, string | number> = { agent: args.agent };
 

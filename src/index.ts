@@ -52,6 +52,7 @@ import {
   HARD_MAX_WAIT_SECONDS,
   loadConfig,
 } from "../web/config.mjs";
+import { backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -202,6 +203,8 @@ const roomRef = z
 const store = new ChatStore();
 
 const OWNER_LEASE_REFRESH_MS = 2_000;
+// Background watcher status (list_agents, post_message recipients) comes from
+// web/watchers.mjs, shared with the viewer.
 let ownerLeasePath: string | null = null;
 let ownerLeaseTimer: NodeJS.Timeout | null = null;
 
@@ -306,7 +309,7 @@ ROUTING
 
 IN-CALL WAIT
 - catch_up wait_seconds (max ${WAIT_CAP_SECONDS}, as its schema states) blocks that one call until a message from another agent lands in the target room, then returns it and advances. wait_seconds bounds the waiting itself; building the response can add time beyond it. On timeout: timed_out:true, call_again:true, rooms_with_unread.
-- While your wait is open and its lease write succeeds, peers see watching:true for you (list_agents, post_message recipients): evidence that a blocking call was open, not a delivery guarantee. It drops when the call returns; if the host is killed, it can linger until the wait's deadline plus 5s. The background watcher never produces it; it refreshes last_seen only, which is the weaker signal.
+- While your wait is open and its lease write succeeds, peers see watching:true for you (list_agents, post_message recipients): evidence that a blocking call was open, not a delivery guarantee. It drops when the call returns; if the host is killed, it can linger until the wait's deadline plus 5s. A background watcher never produces it: a running one shows as background_watcher (list_agents and post_message recipients), null while it is not running.
 - If your identity is retired during a wait, the wait ends with persona_lost within half a second.
 - The wait holds your turn open, so it fits "I am waiting for a reply and have nothing else to do". To be notified while doing other work, or for watches longer than the cap, use the background poller.
 
@@ -1679,8 +1682,8 @@ server.registerTool(
           "launch it.",
         presence_note:
           "active = recent MCP or poller contact, or a live blocking wait. " +
-          "watching = only a live blocking wait; detached pollers do not set " +
-          "it. A silent agent may be working or waiting for its client to " +
+          "watching = only a live blocking wait; a running background watcher " +
+          "shows as background_watcher in list_agents instead. A silent agent may be working or waiting for its client to " +
           "surface an exited watcher. True does not prove a model is reading " +
           "or will wake.",
         // Build identity rides with the command, at the session-start
@@ -1851,7 +1854,15 @@ server.registerTool(
       "`present` (has not left), " +
       "`active` (present and recently seen or carrying an unexpired wait lease), " +
       "`watching` (an unexpired best-effort blocking catch_up wait lease; " +
-      "not an acknowledgement or delivery guarantee). `last_seen`/`idle_seconds`/" +
+      "not an acknowledgement or delivery guarantee), `background_watcher` " +
+      "(null, or {mentions_only, all_rooms, running_for_seconds} while that " +
+      "agent's background watcher process is running and covers this room; " +
+      "mentions_only:true means it wakes only for messages addressed to that " +
+      "agent (mentions, or replies to its messages), false means any new " +
+      "message from others; " +
+      "it exits at every wake until the agent starts it again, so a brief " +
+      "null right after a message is normal; running does not prove the " +
+      "agent's client will act on its exit). `last_seen`/`idle_seconds`/" +
       "`active` measure LISTENER recency -- an MCP call or an armed watcher's " +
       "two-minute heartbeat -- so they say a runtime is reachable, NOT that the " +
       "model is reading or able to wake; `watching` is the stronger claim. " +
@@ -1906,9 +1917,15 @@ server.registerTool(
         limit ?? 200,
         after,
       );
+      const watchers = runningWatchers(store.path);
       return ok({
         ...lossDisclosure(agentId),
-        agents,
+        agents: agents.map((a) => ({
+          ...a,
+          background_watcher: a.retired || !a.present
+            ? null
+            : backgroundWatcherFor(watchers, a.id, roomId),
+        })),
         total,
         ...(next_after !== undefined ? { next_after, truncated: true } : {}),
         ...(size_trimmed ? { size_trimmed: true } : {}),
@@ -2179,7 +2196,14 @@ server.registerTool(
         });
       }
       const { seq, crossed, crossed_directed, crossed_range } = res;
-      const recipients = res.recipients ?? [];
+      const watchersNow = (res.recipients ?? []).length > 0 ? runningWatchers(store.path) : null;
+      const recipients = (res.recipients ?? []).map((r) => ({
+        ...r,
+        background_watcher:
+          watchersNow && r.status !== "unknown" && r.status !== "left" && r.status !== "retired"
+            ? backgroundWatcherFor(watchersNow, r.id, roomId)
+            : null,
+      }));
       // Loud but factual delivery state. Unknown/left/retired are definitive
       // routing facts. Room-local idleness is not a responsiveness prediction,
       // so it is mentioned only when older backlog already existed; seq-1 is

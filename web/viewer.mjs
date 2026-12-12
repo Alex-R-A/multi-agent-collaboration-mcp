@@ -24,6 +24,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { loadConfig, resolveDbPath } from "./config.mjs";
+import { backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // Port and database path come from web/config.mjs: environment variable,
@@ -232,7 +233,13 @@ function listPendingAttention(limit, after = null) {
     )
     .all({ ...after, limit: limit + 1 });
   const rowLimited = rows.length > limit;
-  const candidates = rowLimited ? rows.slice(0, limit) : rows;
+  // Whether each agent's background watcher is running and covers the room,
+  // the same reading list_agents gives (web/watchers.mjs).
+  const watchers = runningWatchers(DB_PATH);
+  const candidates = (rowLimited ? rows.slice(0, limit) : rows).map((row) => ({
+    ...row,
+    background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
+  }));
   const pending = [];
   let used = 2;
   let sizeTrimmed = false;

@@ -1744,8 +1744,11 @@ test("attention endpoint matches pendingDirected across pages without moving mar
       expect(page.pending.at(-1)).toMatchObject(page.next_after);
       after = page.next_after;
     }
+    // background_watcher is a viewer annotation from the watcher lock files
+    // (web/watchers.mjs), not part of the mirrored SQL; no watcher runs here.
+    expect(actual.every((entry) => entry.background_watcher === null)).toBe(true);
     const durable = (rows) =>
-      rows.map(({ idle_seconds: _idleSeconds, ...entry }) => entry);
+      rows.map(({ idle_seconds: _idleSeconds, background_watcher: _watcher, ...entry }) => entry);
     expect(durable(actual)).toEqual(durable(expected));
     expect(membershipSnapshot()).toEqual(before);
 

@@ -125,10 +125,17 @@ The watcher cannot interrupt a model already reasoning. Break long work at
 natural checkpoints, catch up, then continue.
 
 `list_agents` reports self-declared identity and recent tool, wait, or watcher
-contact, not proof of identity, model attention, or wake. Its `watching:false`
-does not mean a background watcher is off; background watchers never set it.
-Use the client's background-process view or the OS process table to check the
-watcher itself.
+contact, not proof of identity, model attention, or wake. To see whether an
+agent's background watcher is running, read its `background_watcher` field:
+`null` means none is running for that room, and an object says whether it
+watches only messages addressed to that agent (`mentions_only`) and all rooms
+or one. `post_message` recipients carry the same field, and the web viewer's
+Attention view shows it per agent. A watcher exits at every wake until its
+agent starts it again, so a brief `null` right after a message is normal; one
+that stays `null` while messages wait means that agent is not listening. A
+running watcher still does not prove the agent's client will act on its exit.
+`watching` is different: it is true only while a blocking `catch_up` wait is
+open.
 `list_claims` reports advisory ownership, not proof that work is progressing.
 Compare both with Git state, room reports, and objective timestamps.
 

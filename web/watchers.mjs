@@ -1,0 +1,80 @@
+// Which background watchers are running, read from the watcher lock files.
+// Shared by the MCP server (list_agents, post_message recipients) and the web
+// viewer (Attention view), so both report the same thing. Plain JS, no build
+// step, like config.mjs.
+//
+// A generated watcher holds a lock file beside the database for exactly as
+// long as its process runs, and writes into it which persona, room and mode it
+// watches (src/poller.ts LockDescription). Only OWNED watchers (generated for
+// an MCP session) count: a hand-run diagnostic watch is not the agent
+// listening. A lock whose process is gone (killed without cleanup) fails the
+// pid check; locks from older watcher builds name no persona and are skipped.
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const LOCK_SCAN_MAX = 500;
+const LOCK_MAX_BYTES = 1024;
+
+function pidIsAlive(pid) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/** Running owned watchers for the database at `dbPath`, keyed by persona.
+ *  Read fresh on every call; any unreadable file or directory reads as none. */
+export function runningWatchers(dbPath) {
+  const out = new Map();
+  if (!dbPath || dbPath === ":memory:") return out;
+  try {
+    const real = realpathSync(dbPath);
+    const dbHash = createHash("sha256").update(real).digest("hex");
+    const dir = join(dirname(real), ".agent-chat-pollers");
+    const names = readdirSync(dir).filter((n) => n.endsWith(".lock")).slice(0, LOCK_SCAN_MAX);
+    for (const name of names) {
+      try {
+        const file = join(dir, name);
+        const st = lstatSync(file);
+        if (!st.isFile() || st.size > LOCK_MAX_BYTES) continue;
+        const v = JSON.parse(readFileSync(file, "utf8"));
+        if (!v || v.db !== dbHash || v.owned !== true) continue;
+        if (typeof v.agent !== "string" || !pidIsAlive(v.pid)) continue;
+        const entry = {
+          room_id: typeof v.room_id === "number" ? v.room_id : null,
+          mentions_only: v.mentions_only === true,
+          started_unix: typeof v.started_unix === "number" ? v.started_unix : Math.floor(Date.now() / 1000),
+        };
+        const list = out.get(v.agent) ?? [];
+        list.push(entry);
+        out.set(v.agent, list);
+      } catch {}
+    }
+  } catch {}
+  return out;
+}
+
+/** The broadest running watcher of `agentId` covering `roomId`, or null: a
+ *  full watcher before a mentions-only one, all rooms before one room. */
+export function backgroundWatcherFor(watchers, agentId, roomId) {
+  const covering = (watchers.get(agentId) ?? []).filter(
+    (w) => w.room_id === null || w.room_id === roomId,
+  );
+  if (covering.length === 0) return null;
+  covering.sort(
+    (a, b) =>
+      Number(a.mentions_only) - Number(b.mentions_only) ||
+      Number(b.room_id === null) - Number(a.room_id === null) ||
+      a.started_unix - b.started_unix,
+  );
+  const w = covering[0];
+  return {
+    mentions_only: w.mentions_only,
+    all_rooms: w.room_id === null,
+    running_for_seconds: Math.max(0, Math.floor(Date.now() / 1000) - w.started_unix),
+  };
+}
