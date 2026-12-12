@@ -62,8 +62,12 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     // filter working, not a dead probe.
     const full = poll(db, "me");
     expect(full.state).toBe("hit:r1");
-    expect(full.out.next).not.toMatch(/my_mentions/);
+    // Mode-specific: the full watcher points to the directed-only path for
+    // agents that must not see some messages, but does not carry its
+    // procedure (that is the mentions-only hint's job).
+    expect(full.out.next).not.toMatch(/mark_read\(\{message_id\}\)/);
     expect(full.out.next).toMatch(/^catch_up room \d+/);
+    expect(full.out.next).toContain("it returns every unread message in full; if you must not see some messages, use my_mentions and a mentions_only watcher instead");
     drain();
 
     // A mention in a list, scoped and unscoped.
@@ -74,6 +78,8 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     expect(hit.out.next).toMatch(/^A message directed at you is unread in room \d+\. Either catch_up room \d+/);
     expect(hit.out.next).toMatch(/EVERY unread message/);
     expect(hit.out.next).toMatch(/mark_read\(\{message_id\}\)/);
+    // The consequence of skipping mark_read, which synthetic agents missed.
+    expect(hit.out.next).toContain("reading with my_mentions does not clear the wake: until that mark_read, every new watcher exits at once for the same message");
     expect(poll(db, "me", ["--mentions-only", "--room", String(r2)]).state).toBe("hit:r2");
     expect(poll(db, "me", ["--mentions-only", "--room", String(r1)]).state).toBe("quiet");
     drain();

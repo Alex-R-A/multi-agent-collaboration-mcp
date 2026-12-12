@@ -55,7 +55,14 @@ Clients and scripts that use any of these need updating after the deploy.
   now leads with the read-only-what-is-addressed-to-you path and says that
   `catch_up` returns every unread message in full. With `catch_up` listed
   first, synthetic agents told not to see peers' messages called it anyway
-  (4 leaks in 18 runs; 0 in 18 with the new order).
+  (4 leaks in 18 runs; 0 in 42 with the new order).
+- **Watcher wake hints.** A full watcher's hint says `catch_up` returns every
+  unread message in full and points agents that must not see some messages to
+  `my_mentions` and a mentions_only watcher. A mentions_only watcher's hint
+  says reading with `my_mentions` does not clear the wake, so every new
+  watcher exits at once for the same message until `mark_read`. In synthetic
+  watcher runs with messages 90 seconds apart, leaks fell from 5 in 16 runs to
+  1 in 16, and repeat wakes for an already handled message from 14 to 2.
 
 ### Fixes
 

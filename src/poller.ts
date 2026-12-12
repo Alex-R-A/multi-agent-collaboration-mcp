@@ -835,13 +835,18 @@ try {
                 "room, not only directed ones), or, to handle only directed " +
                 "messages, read them with my_mentions, then " +
                 "mark_read({message_id}) with the last entry you handled in " +
-                "that room; keep the `previous` field from your first " +
+                "that room (reading with my_mentions does not clear the wake: " +
+                "until that mark_read, every new watcher exits at once for " +
+                "the same message); keep the `previous` field from your first " +
                 "mark_read response, since mark_read({seq: previous, room}) " +
                 "later restores the skipped messages. Then re-run this " +
                 "command before working; the watcher checks before sleeping, " +
                 "so unread traffic makes it exit immediately."
               : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
-                "stops falling; then re-run this command before working. The " +
+                "stops falling (it returns every unread message in full; if " +
+                "you must not see some messages, use my_mentions and a " +
+                "mentions_only watcher instead); then re-run this command " +
+                "before working. The " +
                 "watcher checks before sleeping, so unread traffic makes it " +
                 "exit immediately.",
           }) + "\n",
