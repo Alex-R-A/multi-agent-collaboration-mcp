@@ -321,16 +321,38 @@ export class NicknameExhaustedError extends Error {
  *  to 500 chars, which JSON-escaping can inflate ~6x on control-heavy input. */
 const LIST_ROW_BUDGET = DEFAULT_MAX_BYTES - 4000;
 
-/** Field and growth caps for chat_reports, shared with the tool schemas. */
+/** Field and growth caps for chat reports, shared with the tool schemas.
+ *  Per-persona caps reset when a process takes a new persona; the totals are
+ *  the real bound, and delete_chat_report on closed reports is the exit. */
 export const CHAT_REPORT_LIMITS = {
   title: 200,
   description: 8000,
   detail: 4000,
   tool_name: 64,
+  note: 4000,
+  refs: 8,
+  preview: 300,
   per_agent: 50,
   total: 10_000,
+  events_per_report: 200,
+  events_per_agent: 200,
+  events_total: 100_000,
 } as const;
+export const CHAT_REPORT_STATUSES = ["open", "fixed", "declined", "duplicate"] as const;
 export type ChatReportKind = "bug" | "feature";
+export type ChatReportStatus = (typeof CHAT_REPORT_STATUSES)[number];
+/** A message the report points at, named the way agents see messages. */
+export type ChatReportRefInput = { room: string; seq: number };
+/** Where an announcement may go. explicitRoomId is the caller's `room`: it
+ *  must succeed or nothing is written. activeRoomId is a best-effort
+ *  default; a failure there is reported, not thrown. */
+export type ChatReportAnnounceTarget = {
+  explicitRoomId: number | null;
+  activeRoomId: number | null;
+};
+export type ChatReportAnnouncement =
+  | { announced: true; room_id: number; room_name: string | null; seq: number | null; gone?: true }
+  | { announced: false; reason?: string };
 export type ChatReportInput = {
   operation_id: string;
   kind: ChatReportKind;
@@ -339,20 +361,49 @@ export type ChatReportInput = {
   tool_name?: string;
   observed?: string;
   expected?: string;
+  refs?: ChatReportRefInput[];
+  room?: string;
 };
-export type ChatReport = {
+export type ChatReportUpdateInput = {
+  operation_id: string;
+  report_id: number;
+  note: string;
+  status?: ChatReportStatus;
+  expected_status?: ChatReportStatus;
+  duplicate_of?: number;
+  refs?: ChatReportRefInput[];
+  room?: string;
+};
+export type ChatReportRef = { room_id: number; seq: number; gone?: true };
+export type ChatReportSummary = {
   report_id: number;
   kind: ChatReportKind;
+  status: ChatReportStatus;
+  duplicate_of?: number;
   title: string;
   description: string;
+  description_truncated?: true;
   tool_name: string | null;
-  observed: string | null;
-  expected: string | null;
   reporter: string;
   brand: string | null;
   model: string | null;
   version: string | null;
   server_version: string;
+  note_count: number;
+  created_at: string;
+  last_activity_at: string;
+};
+export type ChatReportEvent = {
+  event_id: number;
+  by: string;
+  brand: string | null;
+  model: string | null;
+  version: string | null;
+  note: string;
+  old_status?: ChatReportStatus;
+  new_status?: ChatReportStatus;
+  duplicate_of?: number;
+  refs?: ChatReportRef[];
   created_at: string;
 };
 
@@ -1742,29 +1793,73 @@ export class ChatStore {
       );
 
       -- Bug reports and feature requests about Agent Chat itself, filed by
-      -- agents. Deliberately outside rooms: a report wakes no watcher and
-      -- neither prune_messages nor delete_room removes it. brand/model/
-      -- version are copied from the reporter's persona at filing time so the
-      -- report stays attributable on its own. (agent_id, operation_id) makes
-      -- a retried call return the original report instead of a duplicate.
+      -- agents. The report lives outside rooms: neither prune_messages nor
+      -- delete_room removes it. A one-line announcement may be posted into a
+      -- room; announce_room_id is kept apart from the message id so the room
+      -- is still known after pruning removes the message. brand/model/
+      -- version are copied at filing time so a report stays attributable on
+      -- its own. request_json is the canonical request, compared on retry.
+      -- duplicate_of and the announce/ref ids are plain ids, NOT foreign keys:
+      -- foreign_keys is ON, and a reference would block deleting the target
+      -- report, room or message. Every id here is AUTOINCREMENT and never
+      -- reused, so a dangling id cannot come to name a different row.
       CREATE TABLE IF NOT EXISTS chat_reports (
-        report_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-        agent_id       TEXT NOT NULL,
-        brand          TEXT,
-        model          TEXT,
-        version        TEXT,
-        operation_id   TEXT NOT NULL,
-        kind           TEXT NOT NULL CHECK (kind IN ('bug', 'feature')),
-        title          TEXT NOT NULL,
-        description    TEXT NOT NULL,
-        tool_name      TEXT,
-        observed       TEXT,
-        expected       TEXT,
-        server_version TEXT NOT NULL,
-        created_at     TEXT NOT NULL
+        report_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id            TEXT NOT NULL,
+        brand               TEXT,
+        model               TEXT,
+        version             TEXT,
+        operation_id        TEXT NOT NULL,
+        request_json        TEXT NOT NULL,
+        kind                TEXT NOT NULL CHECK (kind IN ('bug', 'feature')),
+        status              TEXT NOT NULL DEFAULT 'open'
+          CHECK (status IN ('open', 'fixed', 'declined', 'duplicate')),
+        duplicate_of        INTEGER,
+        title               TEXT NOT NULL,
+        description         TEXT NOT NULL,
+        tool_name           TEXT,
+        observed            TEXT,
+        expected            TEXT,
+        refs_json           TEXT,
+        server_version      TEXT NOT NULL,
+        announce_room_id    INTEGER,
+        announce_message_id INTEGER,
+        created_at          TEXT NOT NULL
           DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at          TEXT NOT NULL
+          DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK ((status = 'duplicate') = (duplicate_of IS NOT NULL)),
         UNIQUE (agent_id, operation_id)
       );
+
+      -- One row per note or status change on a report, deleted with it.
+      -- old_status/new_status are both set for a status change, both NULL
+      -- for a note.
+      CREATE TABLE IF NOT EXISTS chat_report_events (
+        event_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        report_id           INTEGER NOT NULL REFERENCES chat_reports(report_id),
+        agent_id            TEXT NOT NULL,
+        brand               TEXT,
+        model               TEXT,
+        version             TEXT,
+        operation_id        TEXT NOT NULL,
+        request_json        TEXT NOT NULL,
+        note                TEXT NOT NULL,
+        old_status          TEXT
+          CHECK (old_status IN ('open', 'fixed', 'declined', 'duplicate')),
+        new_status          TEXT
+          CHECK (new_status IN ('open', 'fixed', 'declined', 'duplicate')),
+        duplicate_of        INTEGER,
+        refs_json           TEXT,
+        announce_room_id    INTEGER,
+        announce_message_id INTEGER,
+        created_at          TEXT NOT NULL
+          DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK ((old_status IS NULL) = (new_status IS NULL)),
+        UNIQUE (agent_id, operation_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_report_events_report
+        ON chat_report_events(report_id, event_id);
     `);
     // claims is created in the block above, later than rooms/agents, so its
     // NUL guards install here, after the table exists.
@@ -6040,142 +6135,554 @@ export class ChatStore {
     return tx.immediate();
   }
 
-  /** Active (unexpired) claims in one room or explicit shared scope,
-   *  KEYSET-paged by key: pass the prior page's `next_key` back as `afterKey`
-   *  for the next page. Keyset, NOT OFFSET, because a claim expiring between
-   *  pages shifts every OFFSET after it and skips a still-live claim;
-   *  `key > afterKey` is immune to that (keys are unique within the selected
-   *  boundary and are the sort key). Notes are cut to listing previews and the
-   *  whole response is trimmed to a serialized-size budget. The listing is
-   *  read-only, and `total` is the active count. */
+  // --- chat reports (bugs and feature requests about Agent Chat itself) ---
+
+  /** Validate one optional/required text field of a chat report or note. */
+  private chatReportText(
+    name: string,
+    value: string | null,
+    max: number,
+    required: boolean,
+  ): void {
+    if (value === null) {
+      if (required) throw new Error(`${name} is required`);
+      return;
+    }
+    if (value.trim() === "") throw new Error(`${name} must not be blank`);
+    assertStorable(value, name);
+    assertMaxLen(value, name, max);
+  }
+
+  /** Resolve refs ({room, seq}, as agents see messages) to stored message
+   *  ids. Each room must be one the caller has joined, and each message must
+   *  exist now; it may be pruned later, which the listing reports as gone. */
+  private resolveChatReportRefs(
+    agentId: string,
+    refs: ChatReportRefInput[] | undefined,
+  ): string | null {
+    if (refs === undefined || refs.length === 0) return null;
+    if (refs.length > CHAT_REPORT_LIMITS.refs) {
+      throw new Error(`refs must contain at most ${CHAT_REPORT_LIMITS.refs} messages`);
+    }
+    const out = refs.map((ref, i) => {
+      requireIntegerInRange(ref.seq, `refs[${i}].seq`, 1, Number.MAX_SAFE_INTEGER);
+      const room = this.resolveRoom(ref.room);
+      if (!room) throw new Error(`refs[${i}]: no room "${ref.room}"`);
+      if (!this.getMembership(room.id, agentId)) {
+        throw new Error(`refs[${i}]: you have never joined room "${room.name}"`);
+      }
+      const msg = this.db
+        .prepare("SELECT id FROM messages WHERE room_id = ? AND seq = ?")
+        .get(room.id, ref.seq) as { id: number } | undefined;
+      if (!msg) {
+        throw new Error(`refs[${i}]: room "${room.name}" has no message seq ${ref.seq}`);
+      }
+      return { message_id: msg.id, room_id: room.id, seq: ref.seq };
+    });
+    return JSON.stringify(out);
+  }
+
+  /** Render stored refs, marking any whose message no longer exists. */
+  private renderChatReportRefs(refsJson: string | null): ChatReportRef[] | undefined {
+    if (refsJson === null) return undefined;
+    const stored = JSON.parse(refsJson) as { message_id: number; room_id: number; seq: number }[];
+    const exists = this.db.prepare("SELECT 1 FROM messages WHERE id = ?");
+    return stored.map((r) => ({
+      room_id: r.room_id,
+      seq: r.seq,
+      ...(exists.get(r.message_id) === undefined ? { gone: true as const } : {}),
+    }));
+  }
+
+  /** The announcement a stored row points at, as it stands now. */
+  private renderChatReportAnnouncement(
+    roomId: number | null,
+    messageId: number | null,
+  ): ChatReportAnnouncement {
+    if (roomId === null || messageId === null) return { announced: false };
+    const room = this.db.prepare("SELECT name FROM rooms WHERE id = ?").get(roomId) as
+      | { name: string }
+      | undefined;
+    const msg = this.db.prepare("SELECT seq FROM messages WHERE id = ?").get(messageId) as
+      | { seq: number }
+      | undefined;
+    return {
+      announced: true,
+      room_id: roomId,
+      room_name: room?.name ?? null,
+      seq: msg?.seq ?? null,
+      ...(msg === undefined ? { gone: true as const } : {}),
+    };
+  }
+
   /**
-   * File a bug report or feature request about Agent Chat itself. Retrying
-   * with the same operation_id and identical fields returns the original
-   * report (replayed: true); the same operation_id with different fields is
-   * refused. Caps bound growth from a looping or careless agent.
+   * Post a chat-report announcement inside the caller's transaction. The
+   * nested postMessage transaction runs as a SAVEPOINT, so a failed post rolls
+   * back only itself. An explicit room rethrows (the caller asked for it, so
+   * the whole write rolls back); fallback rooms are tried in order and a
+   * failure is reported as the reason.
+   */
+  private announceChatReport(
+    agentId: string,
+    body: string,
+    explicitRoomId: number | null,
+    fallbackRoomIds: (number | null)[],
+  ): { roomId: number; messageId: number; result: ChatReportAnnouncement } | { result: ChatReportAnnouncement } {
+    const post = (roomId: number) => {
+      const res = this.postMessage(roomId, agentId, body, "text", null, null, null);
+      if (!res.posted) throw new Error("announcement was not posted");
+      const room = this.db.prepare("SELECT name FROM rooms WHERE id = ?").get(roomId) as { name: string };
+      return {
+        roomId,
+        messageId: res.id,
+        result: { announced: true as const, room_id: roomId, room_name: room.name, seq: res.seq },
+      };
+    };
+    if (explicitRoomId !== null) return post(explicitRoomId);
+    let reason = "no active room; join_room first or pass room to announce";
+    const tried = new Set<number>();
+    for (const roomId of fallbackRoomIds) {
+      if (roomId === null || tried.has(roomId)) continue;
+      tried.add(roomId);
+      try {
+        return post(roomId);
+      } catch (e) {
+        if (e instanceof PersonaLostError) throw e;
+        reason = e instanceof Error ? e.message : String(e);
+      }
+    }
+    return { result: { announced: false, reason } };
+  }
+
+  private chatPersona(agentId: string): { brand: string | null; model: string | null; version: string | null } {
+    return this.db
+      .prepare("SELECT brand, model, version FROM agents WHERE id = ?")
+      .get(agentId) as { brand: string | null; model: string | null; version: string | null };
+  }
+
+  /**
+   * File a bug report or feature request about Agent Chat itself, and
+   * announce it in one line (target.explicitRoomId, else the active room).
+   * Report and announcement commit together. Retrying with the same
+   * operation_id and identical request returns the original report
+   * (replayed: true); a different request under that id is refused.
    */
   reportChatIssue(
     agentId: string,
     input: ChatReportInput,
     serverVersion: string,
-  ): { report_id: number; kind: ChatReportKind; created_at: string; replayed: boolean } {
+    target: ChatReportAnnounceTarget = { explicitRoomId: null, activeRoomId: null },
+  ): {
+    report_id: number;
+    kind: ChatReportKind;
+    status: ChatReportStatus;
+    created_at: string;
+    replayed: boolean;
+    announcement: ChatReportAnnouncement;
+  } {
     if (input.kind !== "bug" && input.kind !== "feature") {
       throw new Error("kind must be 'bug' or 'feature'");
     }
-    const fields: [string, string | null, number, boolean][] = [
-      ["operation_id", input.operation_id, 128, true],
-      ["title", input.title, CHAT_REPORT_LIMITS.title, true],
-      ["description", input.description, CHAT_REPORT_LIMITS.description, true],
-      ["tool_name", input.tool_name ?? null, CHAT_REPORT_LIMITS.tool_name, false],
-      ["observed", input.observed ?? null, CHAT_REPORT_LIMITS.detail, false],
-      ["expected", input.expected ?? null, CHAT_REPORT_LIMITS.detail, false],
-    ];
-    for (const [name, value, max, required] of fields) {
-      if (required && value === null) throw new Error(`${name} is required`);
-      if (value !== null && value.trim() === "") {
-        throw new Error(`${name} must not be blank`);
-      }
-      assertStorable(value, name);
-      assertMaxLen(value, name, max);
-    }
-    const row = {
-      agent_id: agentId,
-      operation_id: input.operation_id,
-      kind: input.kind,
-      title: input.title,
-      description: input.description,
-      tool_name: input.tool_name ?? null,
-      observed: input.observed ?? null,
-      expected: input.expected ?? null,
-    };
+    this.chatReportText("operation_id", input.operation_id, 128, true);
+    this.chatReportText("title", input.title, CHAT_REPORT_LIMITS.title, true);
+    this.chatReportText("description", input.description, CHAT_REPORT_LIMITS.description, true);
+    this.chatReportText("tool_name", input.tool_name ?? null, CHAT_REPORT_LIMITS.tool_name, false);
+    this.chatReportText("observed", input.observed ?? null, CHAT_REPORT_LIMITS.detail, false);
+    this.chatReportText("expected", input.expected ?? null, CHAT_REPORT_LIMITS.detail, false);
+    // Fixed field order, independent of how the caller ordered its keys.
+    const requestJson = JSON.stringify([
+      input.kind,
+      input.title,
+      input.description,
+      input.tool_name ?? null,
+      input.observed ?? null,
+      input.expected ?? null,
+      (input.refs ?? []).map((r) => [r.room, r.seq]),
+      input.room ?? null,
+    ]);
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
       const prior = this.db
         .prepare(
-          `SELECT report_id, kind, title, description, tool_name, observed,
-                  expected, created_at
+          `SELECT report_id, kind, status, created_at, request_json,
+                  announce_room_id, announce_message_id
              FROM chat_reports WHERE agent_id = ? AND operation_id = ?`,
         )
         .get(agentId, input.operation_id) as
-        | (Omit<typeof row, "agent_id" | "operation_id"> & {
+        | {
             report_id: number;
+            kind: ChatReportKind;
+            status: ChatReportStatus;
             created_at: string;
-          })
+            request_json: string;
+            announce_room_id: number | null;
+            announce_message_id: number | null;
+          }
         | undefined;
       if (prior) {
-        const same =
-          prior.kind === row.kind &&
-          prior.title === row.title &&
-          prior.description === row.description &&
-          prior.tool_name === row.tool_name &&
-          prior.observed === row.observed &&
-          prior.expected === row.expected;
-        if (!same) {
+        if (prior.request_json !== requestJson) {
           throw new Error(
             `operation_id ${JSON.stringify(input.operation_id)} already filed ` +
               `report ${prior.report_id} with different arguments; use a new ` +
-              `operation_id for a new report`,
+              "operation_id for a new report",
           );
         }
         return {
           report_id: prior.report_id,
-          kind: prior.kind as ChatReportKind,
+          kind: prior.kind,
+          status: prior.status,
           created_at: prior.created_at,
           replayed: true,
+          announcement: this.renderChatReportAnnouncement(
+            prior.announce_room_id,
+            prior.announce_message_id,
+          ),
         };
       }
-      const { mine, total } = this.db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  COALESCE(SUM(agent_id = ?), 0) AS mine
-             FROM chat_reports`,
-        )
-        .get(agentId) as { mine: number; total: number };
+      const { total } = this.db
+        .prepare("SELECT COUNT(*) AS total FROM chat_reports")
+        .get() as { total: number };
       if (total >= CHAT_REPORT_LIMITS.total) {
         throw new Error(
           `the report inbox is full (${CHAT_REPORT_LIMITS.total} reports); ` +
-            "tell the operator in a room instead",
+            "delete closed reports with delete_chat_report",
         );
       }
+      const { mine } = this.db
+        .prepare("SELECT COUNT(*) AS mine FROM chat_reports WHERE agent_id = ?")
+        .get(agentId) as { mine: number };
       if (mine >= CHAT_REPORT_LIMITS.per_agent) {
         throw new Error(
           `this persona has already filed ${CHAT_REPORT_LIMITS.per_agent} ` +
-            "reports; add to an existing report's topic in a room instead",
+            "reports; add evidence to an existing one with update_chat_report",
         );
       }
-      const persona = this.db
-        .prepare("SELECT brand, model, version FROM agents WHERE id = ?")
-        .get(agentId) as { brand: string | null; model: string | null; version: string | null };
+      const refsJson = this.resolveChatReportRefs(agentId, input.refs);
       const inserted = this.db
         .prepare(
           `INSERT INTO chat_reports
-             (agent_id, brand, model, version, operation_id, kind, title,
-              description, tool_name, observed, expected, server_version)
-           VALUES (@agent_id, @brand, @model, @version, @operation_id, @kind,
-                   @title, @description, @tool_name, @observed, @expected,
-                   @server_version)
+             (agent_id, brand, model, version, operation_id, request_json,
+              kind, title, description, tool_name, observed, expected,
+              refs_json, server_version)
+           VALUES (@agent_id, @brand, @model, @version, @operation_id,
+                   @request_json, @kind, @title, @description, @tool_name,
+                   @observed, @expected, @refs_json, @server_version)
            RETURNING report_id, created_at`,
         )
-        .get({ ...row, ...persona, server_version: serverVersion }) as {
-        report_id: number;
-        created_at: string;
+        .get({
+          agent_id: agentId,
+          ...this.chatPersona(agentId),
+          operation_id: input.operation_id,
+          request_json: requestJson,
+          kind: input.kind,
+          title: input.title,
+          description: input.description,
+          tool_name: input.tool_name ?? null,
+          observed: input.observed ?? null,
+          expected: input.expected ?? null,
+          refs_json: refsJson,
+          server_version: serverVersion,
+        }) as { report_id: number; created_at: string };
+      const id = inserted.report_id;
+      const announced = this.announceChatReport(
+        agentId,
+        `Chat report #${id} (${input.kind}) filed: ${input.title}. Read it with ` +
+          `list_chat_bugs_and_feature_requests {"report_id": ${id}}.`,
+        target.explicitRoomId,
+        [target.activeRoomId],
+      );
+      if ("roomId" in announced) {
+        this.db
+          .prepare(
+            "UPDATE chat_reports SET announce_room_id = ?, announce_message_id = ? WHERE report_id = ?",
+          )
+          .run(announced.roomId, announced.messageId, id);
+      }
+      return {
+        report_id: id,
+        kind: input.kind,
+        status: "open" as const,
+        created_at: inserted.created_at,
+        replayed: false,
+        announcement: announced.result,
       };
-      return { ...inserted, kind: input.kind, replayed: false };
     });
     return tx.immediate();
   }
 
   /**
-   * Newest-first page of chat reports. before_id is a keyset cursor (the
-   * prior page's next_before_id); the page is also trimmed to the listing
-   * byte budget, keeping at least one report so paging always progresses.
+   * Add a note to a report, optionally changing its status. A status change
+   * needs expected_status (refused if the status moved meanwhile) and is
+   * announced: target.explicitRoomId, else the report's original announcement
+   * room if the caller is still present there, else the active room. Setting
+   * the current status again records the note only (changed: false). Notes
+   * alone are not announced.
+   */
+  updateChatReport(
+    agentId: string,
+    input: ChatReportUpdateInput,
+    target: ChatReportAnnounceTarget = { explicitRoomId: null, activeRoomId: null },
+  ): {
+    report_id: number;
+    event_id: number;
+    status: ChatReportStatus;
+    changed: boolean;
+    replayed: boolean;
+    announcement?: ChatReportAnnouncement;
+  } {
+    this.chatReportText("operation_id", input.operation_id, 128, true);
+    this.chatReportText("note", input.note, CHAT_REPORT_LIMITS.note, true);
+    requireIntegerInRange(input.report_id, "report_id", 1, Number.MAX_SAFE_INTEGER);
+    const statuses: readonly string[] = CHAT_REPORT_STATUSES;
+    if (input.status !== undefined && !statuses.includes(input.status)) {
+      throw new Error(`status must be one of ${CHAT_REPORT_STATUSES.join(", ")}`);
+    }
+    if (input.expected_status !== undefined && !statuses.includes(input.expected_status)) {
+      throw new Error(`expected_status must be one of ${CHAT_REPORT_STATUSES.join(", ")}`);
+    }
+    if (input.status !== undefined && input.expected_status === undefined) {
+      throw new Error(
+        "a status change needs expected_status: the status you last read, so a concurrent change is not overwritten",
+      );
+    }
+    if (input.status === undefined && input.expected_status !== undefined) {
+      throw new Error("expected_status applies only with status");
+    }
+    if ((input.status === "duplicate") !== (input.duplicate_of !== undefined)) {
+      throw new Error("duplicate_of is required with status duplicate, and allowed only with it");
+    }
+    if (input.duplicate_of !== undefined) {
+      requireIntegerInRange(input.duplicate_of, "duplicate_of", 1, Number.MAX_SAFE_INTEGER);
+      if (input.duplicate_of === input.report_id) {
+        throw new Error("a report cannot be a duplicate of itself");
+      }
+    }
+    const requestJson = JSON.stringify([
+      input.report_id,
+      input.note,
+      input.status ?? null,
+      input.expected_status ?? null,
+      input.duplicate_of ?? null,
+      (input.refs ?? []).map((r) => [r.room, r.seq]),
+      input.room ?? null,
+    ]);
+    const tx = this.db.transaction(() => {
+      this.requireLive(agentId);
+      const prior = this.db
+        .prepare(
+          `SELECT event_id, report_id, request_json, new_status,
+                  announce_room_id, announce_message_id
+             FROM chat_report_events WHERE agent_id = ? AND operation_id = ?`,
+        )
+        .get(agentId, input.operation_id) as
+        | {
+            event_id: number;
+            report_id: number;
+            request_json: string;
+            new_status: ChatReportStatus | null;
+            announce_room_id: number | null;
+            announce_message_id: number | null;
+          }
+        | undefined;
+      if (prior) {
+        if (prior.request_json !== requestJson) {
+          throw new Error(
+            `operation_id ${JSON.stringify(input.operation_id)} already recorded ` +
+              `event ${prior.event_id} with different arguments; use a new ` +
+              "operation_id for a new update",
+          );
+        }
+        const now = this.db
+          .prepare("SELECT status FROM chat_reports WHERE report_id = ?")
+          .get(prior.report_id) as { status: ChatReportStatus } | undefined;
+        return {
+          report_id: prior.report_id,
+          event_id: prior.event_id,
+          status: now?.status ?? prior.new_status ?? "open",
+          changed: prior.new_status !== null,
+          replayed: true,
+          ...(prior.new_status !== null
+            ? {
+                announcement: this.renderChatReportAnnouncement(
+                  prior.announce_room_id,
+                  prior.announce_message_id,
+                ),
+              }
+            : {}),
+        };
+      }
+      const report = this.db
+        .prepare(
+          "SELECT kind, title, status, duplicate_of, announce_room_id FROM chat_reports WHERE report_id = ?",
+        )
+        .get(input.report_id) as
+        | {
+            kind: ChatReportKind;
+            title: string;
+            status: ChatReportStatus;
+            duplicate_of: number | null;
+            announce_room_id: number | null;
+          }
+        | undefined;
+      if (!report) {
+        throw new Error(`no chat report ${input.report_id} (deleted or never filed)`);
+      }
+      if (input.expected_status !== undefined && report.status !== input.expected_status) {
+        throw new Error(
+          `report ${input.report_id} is now ${report.status}, not ${input.expected_status}; ` +
+            `re-read it and retry with expected_status "${report.status}". Nothing was recorded`,
+        );
+      }
+      if (input.duplicate_of !== undefined) {
+        const canonical = this.db
+          .prepare("SELECT 1 FROM chat_reports WHERE report_id = ?")
+          .get(input.duplicate_of);
+        if (canonical === undefined) {
+          throw new Error(`duplicate_of names no chat report ${input.duplicate_of}`);
+        }
+      }
+      const counts = this.db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM chat_report_events WHERE report_id = @r) AS per_report,
+                  (SELECT COUNT(*) FROM chat_report_events WHERE agent_id = @a) AS per_agent,
+                  (SELECT COUNT(*) FROM chat_report_events) AS total`,
+        )
+        .get({ r: input.report_id, a: agentId }) as { per_report: number; per_agent: number; total: number };
+      if (counts.total >= CHAT_REPORT_LIMITS.events_total) {
+        throw new Error(
+          `the report inbox holds ${CHAT_REPORT_LIMITS.events_total} notes; ` +
+            "delete closed reports with delete_chat_report",
+        );
+      }
+      if (counts.per_report >= CHAT_REPORT_LIMITS.events_per_report) {
+        throw new Error(
+          `report ${input.report_id} already has ${CHAT_REPORT_LIMITS.events_per_report} notes`,
+        );
+      }
+      if (counts.per_agent >= CHAT_REPORT_LIMITS.events_per_agent) {
+        throw new Error(
+          `this persona has already added ${CHAT_REPORT_LIMITS.events_per_agent} notes`,
+        );
+      }
+      const refsJson = this.resolveChatReportRefs(agentId, input.refs);
+      // Re-marking a duplicate against a different original is a change too.
+      const changed =
+        input.status !== undefined &&
+        (input.status !== report.status ||
+          (input.duplicate_of ?? null) !== report.duplicate_of);
+      const newStatus = changed ? input.status! : report.status;
+      const inserted = this.db
+        .prepare(
+          `INSERT INTO chat_report_events
+             (report_id, agent_id, brand, model, version, operation_id,
+              request_json, note, old_status, new_status, duplicate_of, refs_json)
+           VALUES (@report_id, @agent_id, @brand, @model, @version,
+                   @operation_id, @request_json, @note, @old_status,
+                   @new_status, @duplicate_of, @refs_json)
+           RETURNING event_id`,
+        )
+        .get({
+          report_id: input.report_id,
+          agent_id: agentId,
+          ...this.chatPersona(agentId),
+          operation_id: input.operation_id,
+          request_json: requestJson,
+          note: input.note,
+          old_status: changed ? report.status : null,
+          new_status: changed ? newStatus : null,
+          duplicate_of: changed ? (input.duplicate_of ?? null) : null,
+          refs_json: refsJson,
+        }) as { event_id: number };
+      if (changed) {
+        this.db
+          .prepare(
+            `UPDATE chat_reports
+                SET status = ?, duplicate_of = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE report_id = ?`,
+          )
+          .run(newStatus, input.duplicate_of ?? null, input.report_id);
+      } else {
+        this.db
+          .prepare(
+            "UPDATE chat_reports SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE report_id = ?",
+          )
+          .run(input.report_id);
+      }
+      let announcement: ChatReportAnnouncement | undefined;
+      if (changed) {
+        const original =
+          report.announce_room_id !== null &&
+          this.getMembership(report.announce_room_id, agentId)?.left_at === null
+            ? report.announce_room_id
+            : null;
+        const reason =
+          input.note.length > 300 ? `${safeCut(input.note, 300)}...` : input.note;
+        const announced = this.announceChatReport(
+          agentId,
+          `Chat report #${input.report_id} (${report.kind}: ${report.title}) is now ` +
+            `${newStatus}${input.duplicate_of !== undefined ? ` (duplicate of #${input.duplicate_of})` : ""}: ${reason}`,
+          target.explicitRoomId,
+          [original, target.activeRoomId],
+        );
+        if ("roomId" in announced) {
+          this.db
+            .prepare(
+              "UPDATE chat_report_events SET announce_room_id = ?, announce_message_id = ? WHERE event_id = ?",
+            )
+            .run(announced.roomId, announced.messageId, inserted.event_id);
+        }
+        announcement = announced.result;
+      }
+      return {
+        report_id: input.report_id,
+        event_id: inserted.event_id,
+        status: newStatus,
+        changed,
+        replayed: false,
+        ...(announcement !== undefined ? { announcement } : {}),
+      };
+    });
+    return tx.immediate();
+  }
+
+  /** Delete a closed (fixed, declined or duplicate) report and its notes.
+   *  Open reports are refused: close one first with a reason on record. */
+  deleteChatReport(agentId: string, reportId: number): { deleted_report: number; notes: number } {
+    requireIntegerInRange(reportId, "report_id", 1, Number.MAX_SAFE_INTEGER);
+    const tx = this.db.transaction(() => {
+      this.requireLive(agentId);
+      const report = this.db
+        .prepare("SELECT status FROM chat_reports WHERE report_id = ?")
+        .get(reportId) as { status: ChatReportStatus } | undefined;
+      if (!report) throw new Error(`no chat report ${reportId} (deleted or never filed)`);
+      if (report.status === "open") {
+        throw new Error(
+          `report ${reportId} is open; close it with update_chat_report first so the reason is recorded`,
+        );
+      }
+      const notes = this.db
+        .prepare("DELETE FROM chat_report_events WHERE report_id = ?")
+        .run(reportId).changes;
+      this.db.prepare("DELETE FROM chat_reports WHERE report_id = ?").run(reportId);
+      return { deleted_report: reportId, notes };
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Newest-first page of report summaries (description cut to a preview).
+   * before_id is a keyset cursor (the prior page's next_before_id); the page
+   * is also trimmed to the listing byte budget, keeping at least one report so
+   * paging always progresses.
    */
   listChatReports(opts: {
     kind?: ChatReportKind;
+    status?: ChatReportStatus;
     limit?: number;
     before_id?: number;
   } = {}): {
-    reports: ChatReport[];
+    reports: ChatReportSummary[];
     total: number;
     next_before_id?: number;
     size_trimmed?: boolean;
@@ -6187,24 +6694,41 @@ export class ChatStore {
     if (kind !== null && kind !== "bug" && kind !== "feature") {
       throw new Error("kind must be 'bug' or 'feature'");
     }
+    const status = opts.status ?? null;
+    if (status !== null && !(CHAT_REPORT_STATUSES as readonly string[]).includes(status)) {
+      throw new Error(`status must be one of ${CHAT_REPORT_STATUSES.join(", ")}`);
+    }
     const tx = this.db.transaction(() => {
+      const filter = "(@kind IS NULL OR kind = @kind) AND (@status IS NULL OR status = @status)";
       const rows = this.db
         .prepare(
-          `SELECT report_id, kind, title, description, tool_name, observed,
-                  expected, agent_id AS reporter, brand, model, version,
-                  server_version, created_at
-             FROM chat_reports
-            WHERE report_id < @before AND (@kind IS NULL OR kind = @kind)
+          `SELECT report_id, kind, status, duplicate_of, title, description,
+                  tool_name, agent_id AS reporter, brand, model, version,
+                  server_version,
+                  (SELECT COUNT(*) FROM chat_report_events e
+                    WHERE e.report_id = r.report_id) AS note_count,
+                  created_at, updated_at AS last_activity_at
+             FROM chat_reports r
+            WHERE report_id < @before AND ${filter}
             ORDER BY report_id DESC LIMIT @limit`,
         )
-        .all({ before, kind, limit: lim + 1 }) as ChatReport[];
+        .all({ before, kind, status, limit: lim + 1 }) as (Omit<ChatReportSummary, "duplicate_of"> & {
+        duplicate_of: number | null;
+      })[];
       const { total } = this.db
-        .prepare(
-          "SELECT COUNT(*) AS total FROM chat_reports WHERE @kind IS NULL OR kind = @kind",
-        )
-        .get({ kind }) as { total: number };
+        .prepare(`SELECT COUNT(*) AS total FROM chat_reports WHERE ${filter}`)
+        .get({ kind, status }) as { total: number };
       const hasMore = rows.length > lim;
-      const page = hasMore ? rows.slice(0, lim) : rows;
+      const page: ChatReportSummary[] = (hasMore ? rows.slice(0, lim) : rows).map((r) => {
+        const { duplicate_of, description, ...rest } = r;
+        const cut = description.length > CHAT_REPORT_LIMITS.preview;
+        return {
+          ...rest,
+          ...(duplicate_of !== null ? { duplicate_of } : {}),
+          description: cut ? safeCut(description, CHAT_REPORT_LIMITS.preview) : description,
+          ...(cut ? { description_truncated: true as const } : {}),
+        };
+      });
       const { rows: reports, sizeTrimmed } = fitRows(page, LIST_ROW_BUDGET);
       const more = sizeTrimmed || hasMore;
       return {
@@ -6217,6 +6741,117 @@ export class ChatStore {
     return tx.deferred();
   }
 
+  /**
+   * One report in full, with an oldest-first page of its notes. after_event_id
+   * is the keyset cursor (the prior page's next_after_event_id). The notes are
+   * trimmed to what fits beside the report in the listing budget.
+   */
+  getChatReport(
+    reportId: number,
+    opts: { limit?: number; after_event_id?: number } = {},
+  ): {
+    report: Omit<ChatReportSummary, "description_truncated" | "note_count"> & {
+      observed: string | null;
+      expected: string | null;
+      refs?: ChatReportRef[];
+      announcement: ChatReportAnnouncement;
+      note_count: number;
+    };
+    events: ChatReportEvent[];
+    next_after_event_id?: number;
+    size_trimmed?: boolean;
+  } {
+    requireIntegerInRange(reportId, "report_id", 1, Number.MAX_SAFE_INTEGER);
+    const lim = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+    const after = opts.after_event_id ?? 0;
+    requireIntegerInRange(after, "after_event_id", 0, Number.MAX_SAFE_INTEGER);
+    const tx = this.db.transaction(() => {
+      const r = this.db
+        .prepare(
+          `SELECT report_id, kind, status, duplicate_of, title, description,
+                  tool_name, observed, expected, refs_json, agent_id AS reporter,
+                  brand, model, version, server_version, announce_room_id,
+                  announce_message_id,
+                  (SELECT COUNT(*) FROM chat_report_events e
+                    WHERE e.report_id = r.report_id) AS note_count,
+                  created_at, updated_at AS last_activity_at
+             FROM chat_reports r WHERE report_id = ?`,
+        )
+        .get(reportId) as
+        | (Omit<ChatReportSummary, "duplicate_of" | "description_truncated"> & {
+            duplicate_of: number | null;
+            observed: string | null;
+            expected: string | null;
+            refs_json: string | null;
+            announce_room_id: number | null;
+            announce_message_id: number | null;
+          })
+        | undefined;
+      if (!r) throw new Error(`no chat report ${reportId} (deleted or never filed)`);
+      const { duplicate_of, refs_json, announce_room_id, announce_message_id, ...rest } = r;
+      const refs = this.renderChatReportRefs(refs_json);
+      const report = {
+        ...rest,
+        ...(duplicate_of !== null ? { duplicate_of } : {}),
+        ...(refs !== undefined ? { refs } : {}),
+        announcement: this.renderChatReportAnnouncement(announce_room_id, announce_message_id),
+      };
+      const rows = this.db
+        .prepare(
+          `SELECT event_id, agent_id AS by, brand, model, version, note,
+                  old_status, new_status, duplicate_of, refs_json, created_at
+             FROM chat_report_events
+            WHERE report_id = ? AND event_id > ?
+            ORDER BY event_id ASC LIMIT ?`,
+        )
+        .all(reportId, after, lim + 1) as {
+        event_id: number;
+        by: string;
+        brand: string | null;
+        model: string | null;
+        version: string | null;
+        note: string;
+        old_status: ChatReportStatus | null;
+        new_status: ChatReportStatus | null;
+        duplicate_of: number | null;
+        refs_json: string | null;
+        created_at: string;
+      }[];
+      const hasMore = rows.length > lim;
+      const page: ChatReportEvent[] = (hasMore ? rows.slice(0, lim) : rows).map((e) => {
+        const { old_status, new_status, duplicate_of: dup, refs_json: rj, ...ev } = e;
+        const evRefs = this.renderChatReportRefs(rj);
+        return {
+          ...ev,
+          ...(old_status !== null ? { old_status } : {}),
+          ...(new_status !== null ? { new_status } : {}),
+          ...(dup !== null ? { duplicate_of: dup } : {}),
+          ...(evRefs !== undefined ? { refs: evRefs } : {}),
+        };
+      });
+      const budget = Math.max(1, LIST_ROW_BUDGET - JSON.stringify(report).length);
+      const { rows: events, sizeTrimmed } = fitRows(page, budget);
+      const more = sizeTrimmed || hasMore;
+      return {
+        report,
+        events,
+        ...(more && events.length > 0
+          ? { next_after_event_id: events[events.length - 1].event_id }
+          : {}),
+        ...(sizeTrimmed ? { size_trimmed: true } : {}),
+      };
+    });
+    return tx.deferred();
+  }
+
+  /** Active (unexpired) claims in one room or explicit shared scope,
+   *  KEYSET-paged by key: pass the prior page's `next_key` back as `afterKey`
+   *  for the next page. Keyset, NOT OFFSET, because a claim expiring between
+   *  pages shifts every OFFSET after it and skips a still-live claim;
+   *  `key > afterKey` is immune to that (keys are unique within the selected
+   *  boundary and are the sort key). Notes are cut to listing previews and the
+   *  whole response is trimmed to a serialized-size budget. The listing is
+   *  read-only, and `total` is the active count. */
   listClaims(
     roomId: number,
     limit = 200,

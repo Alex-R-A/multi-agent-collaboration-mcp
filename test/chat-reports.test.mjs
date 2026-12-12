@@ -1,6 +1,5 @@
-// Bug reports and feature requests about Agent Chat itself: filing through MCP
-// is attributed to the bound persona, retries replay, the inbox lives outside
-// rooms, and field/growth caps hold at the store.
+// Bug reports and feature requests about Agent Chat itself: filing, room
+// notices, notes and status changes, deletion, refs, retries, and the caps.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,13 +15,13 @@ import { mkAgent, mkMember, mkRoom } from "./persona-helpers.mjs";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = join(ROOT, "dist", "index.js");
 const REPORT = "report_chat_bug_or_request_feature";
+const UPDATE = "update_chat_report";
+const DELETE = "delete_chat_report";
 const LIST = "list_chat_bugs_and_feature_requests";
 
-test("MCP: file, replay, conflict, list, page, filter; no room traffic", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-"));
-  const db = join(dir, "chat.db");
-  const client = new Client({ name: "chat-reports-test", version: "1" });
-  try {
+async function seatFactory(db, clients) {
+  return async () => {
+    const client = new Client({ name: "chat-reports-test", version: "1" });
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
@@ -31,6 +30,7 @@ test("MCP: file, replay, conflict, list, page, filter; no room traffic", async (
         stderr: "ignore",
       }),
     );
+    clients.push(client);
     const call = async (name, args = {}) => {
       const result = await client.callTool({ name, arguments: args });
       const text = result.content?.[0]?.text ?? "";
@@ -42,90 +42,206 @@ test("MCP: file, replay, conflict, list, page, filter; no room traffic", async (
       }
       return { ...body, isError: result.isError === true };
     };
+    return { client, call };
+  };
+}
 
-    const names = (await client.listTools()).tools.map((t) => t.name);
-    expect(names).toContain(REPORT);
-    expect(names).toContain(LIST);
+test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-"));
+  const db = join(dir, "chat.db");
+  const clients = [];
+  const seat = await seatFactory(db, clients);
+  const raw = () => new Database(db, { readonly: true });
+  const roomMessages = (name) => {
+    const r = raw();
+    const rows = r
+      .prepare(
+        "SELECT m.seq, m.agent_id, m.body FROM messages m JOIN rooms ro ON ro.id = m.room_id WHERE ro.name = ? ORDER BY m.seq",
+      )
+      .all(name);
+    r.close();
+    return rows;
+  };
+  const reportCount = () => {
+    const r = raw();
+    const c = r.prepare("SELECT COUNT(*) AS c FROM chat_reports").get().c;
+    r.close();
+    return c;
+  };
+  try {
+    const a = await seat();
+    const names = (await a.client.listTools()).tools.map((t) => t.name);
+    for (const n of [REPORT, UPDATE, DELETE, LIST]) expect(names).toContain(n);
 
     const bug = {
       operation_id: randomUUID(),
       kind: "bug",
       title: "catch_up returned a stale page",
-      description: "Called catch_up twice; the second page repeated seq 4.",
+      description: "Called catch_up twice; the second page repeated seq 1.",
       tool_name: "catch_up",
-      observed: "seq 4 twice",
-      expected: "seq 4 once",
+      observed: "seq 1 twice",
+      expected: "seq 1 once",
     };
-    const unbound = await call(REPORT, bug);
+    const unbound = await a.call(REPORT, bug);
     expect(unbound.isError).toBe(true);
     expect(unbound.error).toMatch(/no persona bound/);
 
-    const me = await call("identify_persona", { brand: "fixture", model: "reporter", version: "1" });
-    await call("create_room", { name: "work" });
-    await call("join_room", { room: "work" });
+    const aId = (await a.call("identify_persona", { brand: "fixture", model: "reporter", version: "1" })).agent_id;
+    await a.call("create_room", { name: "work" });
+    await a.call("join_room", { room: "work" });
+    const evidence = await a.call("post_message", { content: "evidence: seq 1 came back twice" });
+    expect(evidence.seq).toBe(1);
 
-    const filed = await call(REPORT, bug);
+    // Filing announces into the active room, as the reporter, and links refs.
+    const filed = await a.call(REPORT, { ...bug, refs: [{ room: "work", seq: 1 }] });
     expect(filed.isError).toBe(false);
-    expect(filed.replayed).toBe(false);
-    expect(filed.kind).toBe("bug");
-    expect(filed.created_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    expect(filed).toMatchObject({ replayed: false, kind: "bug", status: "open" });
+    expect(filed.announcement).toMatchObject({ announced: true, room_name: "work", seq: 2 });
+    const notice = roomMessages("work")[1];
+    expect(notice.agent_id).toBe(aId);
+    expect(notice.body).toContain(`Chat report #${filed.report_id} (bug) filed: ${bug.title}`);
 
-    const retry = await call(REPORT, bug);
-    expect(retry).toMatchObject({ report_id: filed.report_id, replayed: true, created_at: filed.created_at });
-
-    const changed = await call(REPORT, { ...bug, observed: "seq 4 three times" });
-    expect(changed.isError).toBe(true);
+    // A retry replays without posting a second notice.
+    const retry = await a.call(REPORT, { ...bug, refs: [{ room: "work", seq: 1 }] });
+    expect(retry).toMatchObject({ report_id: filed.report_id, replayed: true, announcement: { seq: 2 } });
+    expect(roomMessages("work")).toHaveLength(2);
+    const changed = await a.call(REPORT, { ...bug, observed: "seq 1 three times", refs: [{ room: "work", seq: 1 }] });
     expect(changed.error).toMatch(/different arguments/);
+    // Key order of the request does not matter for the replay check.
+    const reordered = Object.fromEntries(Object.entries({ ...bug, refs: [{ seq: 1, room: "work" }] }).reverse());
+    expect((await a.call(REPORT, reordered)).replayed).toBe(true);
 
-    const feature = await call(REPORT, {
-      operation_id: randomUUID(),
-      kind: "feature",
-      title: "Room templates",
-      description: "Let create_room copy another room's intro.",
-    });
-    expect(feature.report_id).toBeGreaterThan(filed.report_id);
+    // An explicit room must succeed or nothing is filed.
+    const before = reportCount();
+    const badRoom = await a.call(REPORT, { ...bug, operation_id: randomUUID(), room: "nope" });
+    expect(badRoom.error).toMatch(/no room "nope"/);
+    const b = await seat();
+    const bId = (await b.call("identify_persona", { brand: "fixture", model: "fixer", version: "1" })).agent_id;
+    await b.call("create_room", { name: "side" });
+    const notJoined = await a.call(REPORT, { ...bug, operation_id: randomUUID(), room: "side" });
+    expect(notJoined.error).toMatch(/never joined/);
+    const badRef = await a.call(REPORT, { ...bug, operation_id: randomUUID(), refs: [{ room: "work", seq: 99 }] });
+    expect(badRef.error).toMatch(/no message seq 99/);
+    expect(reportCount()).toBe(before);
 
-    const all = await call(LIST);
-    expect(all.total).toBe(2);
-    expect(all.reports.map((r) => r.report_id)).toEqual([feature.report_id, filed.report_id]);
-    expect(all.next_before_id).toBeUndefined();
-    expect(all.reports[1]).toMatchObject({
-      ...Object.fromEntries(Object.entries(bug).filter(([k]) => k !== "operation_id")),
-      reporter: me.agent_id,
-      brand: "fixture",
+    // B joins work, then side, so side is B's active room.
+    await b.call("join_room", { room: "work" });
+    await b.call("join_room", { room: "side" });
+    const listed = await b.call(LIST);
+    expect(listed.reports).toHaveLength(1);
+    expect(listed.reports[0]).toMatchObject({
+      report_id: filed.report_id,
+      status: "open",
+      reporter: aId,
       model: "reporter",
-      version: "1",
+      note_count: 0,
+      description: bug.description,
     });
-    expect(typeof all.reports[1].server_version).toBe("string");
-    expect(all.reports[0]).toMatchObject({ tool_name: null, observed: null, expected: null });
+    expect(listed.reports[0].observed).toBeUndefined();
 
-    const first = await call(LIST, { limit: 1 });
-    expect(first.reports.map((r) => r.report_id)).toEqual([feature.report_id]);
-    expect(first.next_before_id).toBe(feature.report_id);
-    const second = await call(LIST, { limit: 1, before_id: first.next_before_id });
-    expect(second.reports.map((r) => r.report_id)).toEqual([filed.report_id]);
-    expect(second.next_before_id).toBeUndefined();
+    // A note alone posts nothing.
+    const note = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "+1, same on my side" });
+    expect(note).toMatchObject({ changed: false, status: "open", replayed: false });
+    expect(note.announcement).toBeUndefined();
+    expect(roomMessages("work")).toHaveLength(2);
+    expect(roomMessages("side")).toHaveLength(0);
 
-    const bugsOnly = await call(LIST, { kind: "bug" });
-    expect(bugsOnly.total).toBe(1);
-    expect(bugsOnly.reports.map((r) => r.kind)).toEqual(["bug"]);
+    // Status changes need the right expected_status.
+    const fix = { operation_id: randomUUID(), report_id: filed.report_id, note: "fixed in abc123", status: "fixed" };
+    expect((await b.call(UPDATE, fix)).error).toMatch(/needs expected_status/);
+    expect((await b.call(UPDATE, { ...fix, expected_status: "fixed" })).error).toMatch(/is now open, not fixed/);
+    expect((await b.call(LIST, { report_id: filed.report_id })).report.status).toBe("open");
+    // The notice goes to the report's original room (B is present there),
+    // not B's active room.
+    const fixed = await b.call(UPDATE, { ...fix, expected_status: "open" });
+    expect(fixed).toMatchObject({ changed: true, status: "fixed", announcement: { announced: true, room_name: "work" } });
+    expect(roomMessages("side")).toHaveLength(0);
+    const fixNotice = roomMessages("work").at(-1);
+    expect(fixNotice.agent_id).toBe(bId);
+    expect(fixNotice.body).toContain(`Chat report #${filed.report_id} (bug: ${bug.title}) is now fixed: fixed in abc123`);
+    const fixedRetry = await b.call(UPDATE, { ...fix, expected_status: "open" });
+    expect(fixedRetry).toMatchObject({ replayed: true, event_id: fixed.event_id, changed: true });
+    // Same status again: the note only.
+    const again = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "still fixed", status: "fixed", expected_status: "fixed" });
+    expect(again).toMatchObject({ changed: false, status: "fixed" });
+    expect(again.announcement).toBeUndefined();
 
-    const badKind = await call(REPORT, { ...bug, operation_id: randomUUID(), kind: "question" });
-    expect(badKind.isError).toBe(true);
+    // Duplicates.
+    const second = await a.call(REPORT, { operation_id: randomUUID(), kind: "feature", title: "Room templates", description: "Copy another room's intro." });
+    const dup = { operation_id: randomUUID(), report_id: second.report_id, note: "same as the first", expected_status: "open" };
+    expect((await a.call(UPDATE, { ...dup, status: "duplicate" })).error).toMatch(/duplicate_of is required/);
+    expect((await a.call(UPDATE, { ...dup, status: "fixed", duplicate_of: filed.report_id })).error).toMatch(/duplicate_of is required/);
+    expect((await a.call(UPDATE, { ...dup, status: "duplicate", duplicate_of: second.report_id })).error).toMatch(/itself/);
+    expect((await a.call(UPDATE, { ...dup, status: "duplicate", duplicate_of: 999999 })).error).toMatch(/no chat report 999999/);
+    expect((await a.call(UPDATE, { ...dup, status: "duplicate", duplicate_of: filed.report_id })).changed).toBe(true);
+    const reopened = await a.call(UPDATE, { operation_id: randomUUID(), report_id: second.report_id, note: "not a dup after all", status: "open", expected_status: "duplicate" });
+    expect(reopened).toMatchObject({ changed: true, status: "open" });
+    const secondFull = (await a.call(LIST, { report_id: second.report_id })).report;
+    expect(secondFull.duplicate_of).toBeUndefined();
+    await a.call(UPDATE, { ...dup, operation_id: randomUUID(), status: "duplicate", duplicate_of: filed.report_id });
+    // Re-pointing a duplicate at a different original is a change, too.
+    const third = await a.call(REPORT, { operation_id: randomUUID(), kind: "feature", title: "Room copies", description: "Same need." });
+    const repoint = await a.call(UPDATE, { operation_id: randomUUID(), report_id: second.report_id, note: "closer match", status: "duplicate", expected_status: "duplicate", duplicate_of: third.report_id });
+    expect(repoint).toMatchObject({ changed: true, status: "duplicate" });
+    expect((await a.call(LIST, { report_id: second.report_id })).report.duplicate_of).toBe(third.report_id);
+    await a.call(UPDATE, { operation_id: randomUUID(), report_id: third.report_id, note: "done", status: "fixed", expected_status: "open" });
 
-    // Filing posts nothing: no message row exists anywhere, and both
-    // reports are in chat_reports.
-    const raw = new Database(db, { readonly: true });
-    expect(raw.prepare("SELECT COUNT(*) AS c FROM messages").get().c).toBe(0);
-    expect(raw.prepare("SELECT COUNT(*) AS c FROM chat_reports").get().c).toBe(2);
-    raw.close();
+    // Filters and the full view.
+    expect((await a.call(LIST, { status: "duplicate" })).reports.map((r) => r.report_id)).toEqual([second.report_id]);
+    expect((await a.call(LIST, { kind: "bug" })).reports.map((r) => r.report_id)).toEqual([filed.report_id]);
+    expect((await a.call(LIST, { status: "open" })).reports).toEqual([]);
+    const full = await a.call(LIST, { report_id: filed.report_id });
+    expect(full.report).toMatchObject({ observed: bug.observed, expected: bug.expected, note_count: 3, refs: [{ room_id: expect.any(Number), seq: 1 }] });
+    expect(full.report.refs[0].gone).toBeUndefined();
+    expect(full.events.map((e) => [e.by, e.new_status ?? null])).toEqual([[bId, null], [bId, "fixed"], [bId, null]]);
+    expect(full.events[1]).toMatchObject({ old_status: "open", note: "fixed in abc123" });
+    expect((await a.call(LIST, { report_id: filed.report_id, status: "open" })).error).toMatch(/omit kind, status and before_id/);
+    expect((await a.call(LIST, { after_event_id: 1 })).error).toMatch(/pass report_id/);
+    const page = await a.call(LIST, { report_id: filed.report_id, limit: 2 });
+    expect(page.events).toHaveLength(2);
+    const rest = await a.call(LIST, { report_id: filed.report_id, after_event_id: page.next_after_event_id });
+    expect(rest.events.map((e) => e.note)).toEqual(["still fixed"]);
+    expect(rest.next_after_event_id).toBeUndefined();
+
+    // A pruned ref and a pruned notice show as gone.
+    const w = new Database(db);
+    w.prepare("DELETE FROM messages WHERE seq IN (1, 2) AND room_id = (SELECT id FROM rooms WHERE name = 'work')").run();
+    w.close();
+    const afterPrune = (await a.call(LIST, { report_id: filed.report_id })).report;
+    expect(afterPrune.refs[0].gone).toBe(true);
+    expect(afterPrune.announcement).toMatchObject({ announced: true, room_name: "work", seq: null, gone: true });
+
+    // B leaves work: the next status notice falls back to B's active room.
+    await b.call("join_room", { room: "work" });
+    await b.call("leave_room");
+    await b.call("join_room", { room: "side" });
+    const reopen = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "back in 0.19", status: "open", expected_status: "fixed" });
+    expect(reopen.announcement).toMatchObject({ announced: true, room_name: "side" });
+    expect(roomMessages("side").at(-1).body).toContain("is now open: back in 0.19");
+
+    // No active room: filed anyway, with the reason.
+    const c = await seat();
+    await c.call("identify_persona", { brand: "fixture", model: "roomless", version: "1" });
+    const roomless = await c.call(REPORT, { operation_id: randomUUID(), kind: "feature", title: "t", description: "d" });
+    expect(roomless.isError).toBe(false);
+    expect(roomless.announcement).toMatchObject({ announced: false, reason: expect.stringMatching(/no active room/) });
+
+    // Delete: open refused, confirm required, then gone.
+    expect((await a.call(DELETE, { report_id: filed.report_id, confirm: true })).error).toMatch(/is open/);
+    expect((await a.call(DELETE, { report_id: second.report_id, confirm: false })).error).toMatch(/confirm:true/);
+    const deleted = await a.call(DELETE, { report_id: second.report_id, confirm: true });
+    expect(deleted).toMatchObject({ deleted_report: second.report_id, notes: 4 });
+    expect((await a.call(LIST, { report_id: second.report_id })).error).toMatch(/no chat report/);
+    const r = raw();
+    expect(r.prepare("SELECT COUNT(*) AS c FROM chat_report_events WHERE report_id = ?").get(second.report_id).c).toBe(0);
+    r.close();
   } finally {
-    await client.close().catch(() => {});
+    await Promise.allSettled(clients.map((cl) => cl.close()));
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
 
-test("store: content guards, per-persona cap, total cap, retired persona", () => {
+test("store: content guards, caps, retired persona", () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-store-"));
   const path = join(dir, "chat.db");
   const store = new ChatStore(path);
@@ -135,6 +251,8 @@ test("store: content guards, per-persona cap, total cap, retired persona", () =>
     const base = { kind: "bug", title: "t", description: "d" };
     const file = (agent, extra = {}) =>
       store.reportChatIssue(agent, { ...base, operation_id: randomUUID(), ...extra }, "test");
+    const note = (agent, reportId, extra = {}) =>
+      store.updateChatReport(agent, { operation_id: randomUUID(), report_id: reportId, note: "n", ...extra });
 
     expect(() => file(a, { title: "bad\u0000title" })).toThrow(/NUL/);
     expect(() => file(a, { description: "   " })).toThrow(/blank/);
@@ -142,85 +260,105 @@ test("store: content guards, per-persona cap, total cap, retired persona", () =>
     expect(() => file(a, { title: "x".repeat(CHAT_REPORT_LIMITS.title + 1) })).toThrow(/exceeds/);
     expect(() => file(a, { kind: "question" })).toThrow(/kind/);
     expect(() => file(a, { title: "\ud800" })).toThrow();
-    // Boundary: exactly at the cap is accepted.
-    expect(file(a, { title: "x".repeat(CHAT_REPORT_LIMITS.title) }).replayed).toBe(false);
+    expect(() => file(a, { refs: Array.from({ length: CHAT_REPORT_LIMITS.refs + 1 }, () => ({ room: "r", seq: 1 })) })).toThrow(/at most/);
+    const first = file(a, { title: "x".repeat(CHAT_REPORT_LIMITS.title) });
+    expect(first.announcement).toEqual({ announced: false, reason: expect.any(String) });
+    expect(() => note(a, first.report_id, { note: "x".repeat(CHAT_REPORT_LIMITS.note + 1) })).toThrow(/exceeds/);
+    expect(() => note(a, first.report_id, { expected_status: "open" })).toThrow(/only with status/);
+    expect(() => note(a, 999999)).toThrow(/no chat report 999999/);
 
+    // Per-persona report cap; a retry still replays at the cap.
     const op = randomUUID();
     store.reportChatIssue(a, { ...base, operation_id: op }, "test");
     for (let i = 2; i < CHAT_REPORT_LIMITS.per_agent; i++) file(a);
-    expect(store.listChatReports().total).toBe(CHAT_REPORT_LIMITS.per_agent);
     expect(() => file(a)).toThrow(/already filed 50/);
-    // A retry of an existing report still replays at the cap.
     expect(store.reportChatIssue(a, { ...base, operation_id: op }, "test").replayed).toBe(true);
-    // Another persona is not blocked by a's cap, and may reuse a's operation_id.
     const b = mkAgent(store, "fixture-b-000002");
     expect(store.reportChatIssue(b, { ...base, operation_id: op }, "test").replayed).toBe(false);
 
-    // Retired persona cannot file.
-    const retire = new Database(path);
-    retire.prepare("UPDATE agents SET retired_at = datetime('now'), connection_id = NULL WHERE id = ?").run(b);
-    retire.close();
+    // Per-report and per-persona note caps.
+    for (let i = 0; i < CHAT_REPORT_LIMITS.events_per_report; i++) note(a, first.report_id);
+    expect(() => note(b, first.report_id)).toThrow(/already has 200 notes/);
+    const other = file(b);
+    expect(() => note(a, other.report_id)).toThrow(/already added 200 notes/);
+
+    // Retired persona cannot file or note.
+    const w = new Database(path);
+    w.prepare("UPDATE agents SET retired_at = datetime('now'), connection_id = NULL WHERE id = ?").run(b);
+    w.close();
     expect(() => file(b)).toThrow(/retired/);
+    expect(() => note(b, other.report_id)).toThrow(/retired/);
 
-    // Total cap: fill the table directly, then any new report is refused.
-    const raw = new Database(path);
-    const have = raw.prepare("SELECT COUNT(*) AS c FROM chat_reports").get().c;
-    const ins = raw.prepare(
-      `INSERT INTO chat_reports (agent_id, operation_id, kind, title, description, server_version)
-       VALUES ('filler', ?, 'bug', 't', 'd', 'test')`,
+    // Total caps: fill directly, then new reports and notes are refused.
+    const c = mkMember(store, room, "fixture-c-000003");
+    const target = file(c).report_id;
+    const fill = new Database(path);
+    const haveReports = fill.prepare("SELECT COUNT(*) AS c FROM chat_reports").get().c;
+    const insR = fill.prepare(
+      `INSERT INTO chat_reports (agent_id, operation_id, request_json, kind, title, description, server_version)
+       VALUES ('filler', ?, '[]', 'bug', 't', 'd', 'test')`,
     );
-    raw.transaction(() => {
-      for (let i = have; i < CHAT_REPORT_LIMITS.total; i++) ins.run(`fill-${i}`);
+    const haveEvents = fill.prepare("SELECT COUNT(*) AS c FROM chat_report_events").get().c;
+    const insE = fill.prepare(
+      `INSERT INTO chat_report_events (report_id, agent_id, operation_id, request_json, note)
+       VALUES (?, 'filler', ?, '[]', 'n')`,
+    );
+    fill.transaction(() => {
+      for (let i = haveReports; i < CHAT_REPORT_LIMITS.total; i++) insR.run(`fill-${i}`);
+      for (let i = haveEvents; i < CHAT_REPORT_LIMITS.events_total; i++) insE.run(other.report_id, `fill-${i}`);
     })();
-    raw.close();
-    const c = mkAgent(store, "fixture-c-000003");
+    fill.close();
     expect(() => file(c)).toThrow(/inbox is full/);
-
-    // A page of maximum-size reports is trimmed to the byte budget, keeps
-    // progressing, and covers every row exactly once.
-    const big = new Database(path);
-    big.prepare("UPDATE chat_reports SET description = ? WHERE agent_id = 'filler' AND report_id > (SELECT MAX(report_id) - 40 FROM chat_reports)")
-      .run("y".repeat(CHAT_REPORT_LIMITS.description));
-    big.close();
-    const page = store.listChatReports({ limit: 100 });
-    expect(page.size_trimmed).toBe(true);
-    expect(JSON.stringify(page).length).toBeLessThan(100_000);
-    const next = store.listChatReports({ limit: 100, before_id: page.next_before_id });
-    expect(next.reports[0].report_id).toBe(page.next_before_id - 1);
+    expect(() => note(c, target)).toThrow(/holds 100000 notes/);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
 
-test("store: a byte-trimmed page under `limit` still hands back a cursor", () => {
+test("store: byte-trimmed pages under `limit` still hand back cursors", () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-trim-"));
   const store = new ChatStore(join(dir, "chat.db"));
   try {
     const room = mkRoom(store, "r").id;
     const a = mkMember(store, room, "fixture-a-000001");
+    const b = mkMember(store, room, "fixture-b-000002");
+    const big = "y".repeat(CHAT_REPORT_LIMITS.description);
     const ids = [];
     for (let i = 0; i < 20; i++) {
       ids.push(
-        store.reportChatIssue(
-          a,
-          { operation_id: `op-${i}`, kind: "feature", title: `t${i}`, description: "y".repeat(CHAT_REPORT_LIMITS.description) },
-          "test",
-        ).report_id,
+        store.reportChatIssue(a, { operation_id: `op-${i}`, kind: "feature", title: `t${i}`, description: big }, "test").report_id,
       );
     }
-    // 20 rows of ~8 KB exceed the listing budget although limit (100) does not.
-    const seen = [];
-    let before;
-    for (let guard = 0; guard < 25; guard++) {
-      const page = store.listChatReports({ limit: 100, before_id: before });
-      expect(page.reports.length).toBeGreaterThan(0);
-      seen.push(...page.reports.map((r) => r.report_id));
-      if (page.next_before_id === undefined) break;
-      expect(page.size_trimmed).toBe(true);
-      before = page.next_before_id;
+    // The listing previews descriptions, so 20 big reports fit one page.
+    const listed = store.listChatReports({ limit: 100 });
+    expect(listed.reports.map((r) => r.report_id)).toEqual([...ids].reverse());
+    expect(listed.reports[0]).toMatchObject({ description_truncated: true });
+    expect(listed.reports[0].description).toHaveLength(CHAT_REPORT_LIMITS.preview);
+    expect(listed.next_before_id).toBeUndefined();
+
+    // 40 notes of 4 KB beside an 8 KB report exceed the budget although the
+    // limit (200) does not; every note still arrives exactly once.
+    const longNote = "z".repeat(CHAT_REPORT_LIMITS.note);
+    const noteIds = [];
+    for (let i = 0; i < 40; i++) {
+      noteIds.push(
+        store.updateChatReport(i % 2 ? a : b, { operation_id: `n-${i}`, report_id: ids[0], note: longNote }).event_id,
+      );
     }
-    expect(seen).toEqual([...ids].reverse());
+    const seen = [];
+    let after;
+    for (let guard = 0; guard < 45; guard++) {
+      const page = store.getChatReport(ids[0], { limit: 200, after_event_id: after });
+      expect(page.events.length).toBeGreaterThan(0);
+      expect(JSON.stringify(page).length).toBeLessThan(100_000);
+      seen.push(...page.events.map((e) => e.event_id));
+      if (page.next_after_event_id === undefined) break;
+      expect(page.size_trimmed).toBe(true);
+      after = page.next_after_event_id;
+    }
+    expect(seen).toEqual(noteIds);
+    expect(store.getChatReport(ids[0]).report.note_count).toBe(40);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

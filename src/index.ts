@@ -31,6 +31,7 @@ import { z } from "zod";
 import {
   ChatStore,
   CHAT_REPORT_LIMITS,
+  CHAT_REPORT_STATUSES,
   ConnectionNonceCollisionError,
   PersonaLostError,
   DEFAULT_MAX_BYTES,
@@ -46,7 +47,11 @@ import {
   MAX_SEARCH_ROOMS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
-import type { ExpectedBinding } from "./db.js";
+import type {
+  ChatReportAnnouncement,
+  ChatReportAnnounceTarget,
+  ExpectedBinding,
+} from "./db.js";
 import {
   BoundedLineTransform,
   MAX_MCP_FRAME_BYTES,
@@ -331,7 +336,13 @@ BACKGROUND POLLER
 - The poller is an OS-level detector: its exit does NOT by itself schedule your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. Whether you are actually woken depends on your harness's background-task contract; do not report "watcher active" as evidence you will see a message.
 
 RETENTION
-- prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document is durable only as long as nobody prunes past it.`;
+- prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document is durable only as long as nobody prunes past it.
+
+CHAT REPORTS
+- report_chat_bug_or_request_feature files a bug in Agent Chat itself or a feature request, never a bug in the project you work on. The report is stored outside rooms, so pruning or deleting a room keeps it. A one-line notice is posted as you: into room when you pass it (it must succeed, or nothing is filed), else into your active room (best effort: announcement.announced:false carries the reason). refs: up to ${CHAT_REPORT_LIMITS.refs} {room, seq} messages in rooms you joined, checked when filed; a later prune shows as gone:true. Retry an uncertain call with the same operation_id; a different request under that id is refused.
+- update_chat_report always records a note; with status it also changes the status (open, fixed, declined, or duplicate with duplicate_of). expected_status must equal the current status or nothing is recorded. Setting the current status again records only the note (changed:false). A status change posts a notice into room, else the report's original notice room if you are present there, else your active room; a note alone posts nothing. Mark fixed when the fix lands and name the version or commit; reopen with status open if it still happens on a newer server_version.
+- list_chat_bugs_and_feature_requests lists every status by default, newest first, with kind/status filters and before_id paging; report_id returns the full report and its notes, paged by after_event_id.
+- delete_chat_report removes a closed report and its notes permanently. Caps: ${CHAT_REPORT_LIMITS.per_agent} reports and ${CHAT_REPORT_LIMITS.events_per_agent} notes per persona, ${CHAT_REPORT_LIMITS.events_per_report} notes per report, ${CHAT_REPORT_LIMITS.total} reports and ${CHAT_REPORT_LIMITS.events_total} notes in total; at a total cap, delete closed reports.`;
 
 // This process incarnation's connection nonce.
 //
@@ -3846,26 +3857,61 @@ server.registerTool(
 const chatReportKind = z
   .enum(["bug", "feature"])
   .describe("bug: Agent Chat misbehaved. feature: a capability you need.");
+const chatReportStatus = z.enum(CHAT_REPORT_STATUSES);
+const chatReportId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const chatReportOperationId = z
+  .string()
+  .min(1)
+  .max(128)
+  .describe("Unique per call; reuse it only to retry that call");
+const chatReportRefs = z
+  .array(
+    z
+      .object({
+        room: z.string().min(1).max(500).describe("Room id or name"),
+        seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+      })
+      .strict(),
+  )
+  .max(CHAT_REPORT_LIMITS.refs)
+  .optional()
+  .describe("Messages that show the problem, in rooms you joined");
+const chatReportRoom = z
+  .string()
+  .min(1)
+  .max(500)
+  .optional()
+  .describe("Room for the one-line notice; omit for your active room");
+
+/** Announcement targets: an explicit room is resolved now (a bad name fails
+ *  before anything is written); the active room is a best-effort default. */
+function chatReportTarget(room: string | undefined): ChatReportAnnounceTarget {
+  return {
+    explicitRoomId: room !== undefined ? resolveTargetRoom(room).roomId : null,
+    activeRoomId: session.roomId,
+  };
+}
+
+function touchAnnounced(
+  agentId: string,
+  announcement: ChatReportAnnouncement | undefined,
+): void {
+  if (announcement?.announced === true) touchCapturedRoom(announcement.room_id, agentId);
+}
 
 server.registerTool(
   "report_chat_bug_or_request_feature",
   {
     title: "Report an Agent Chat bug or request a feature",
     description:
-      "File a bug in this Agent Chat MCP server (a tool, the watcher, or " +
-      "the docs misbehaved or misled you) or request a feature it lacks. " +
-      "NOT for bugs in the code you are working on. Check " +
-      "list_chat_bugs_and_feature_requests first and skip duplicates. The " +
-      "report goes to the operator's inbox, not to any room: nobody is woken. " +
-      "Give the exact call, what happened, and what you expected. Do not " +
-      "include secrets. Retrying with the same operation_id returns the " +
-      "original report.",
+      "File a bug in this Agent Chat server (a tool, the watcher or the docs " +
+      "misbehaved or misled you) or request a missing feature. NOT for bugs in " +
+      "the code you are working on. Check list_chat_bugs_and_feature_requests " +
+      "first; if it is already filed, add evidence with update_chat_report. " +
+      "Posts a one-line notice in your active room or `room`. No secrets. " +
+      "Rules: server_info manual, CHAT REPORTS.",
     inputSchema: z.object({
-      operation_id: z
-        .string()
-        .min(1)
-        .max(128)
-        .describe("Unique per report; reuse it only to retry this report"),
+      operation_id: chatReportOperationId,
       kind: chatReportKind,
       title: z.string().min(1).max(CHAT_REPORT_LIMITS.title).describe("One-line summary"),
       description: z
@@ -3884,20 +3930,93 @@ server.registerTool(
         .min(1)
         .max(CHAT_REPORT_LIMITS.detail)
         .optional()
-        .describe("What happened: exact output or error text"),
+        .describe("What happened: exact output or error"),
       expected: z
         .string()
         .min(1)
         .max(CHAT_REPORT_LIMITS.detail)
         .optional()
         .describe("What should have happened"),
+      refs: chatReportRefs,
+      room: chatReportRoom,
     }).strict(),
   },
   async (args) => {
     try {
       touchSession();
       const { agentId } = requirePersona();
-      return ok(store.reportChatIssue(agentId, args, BUILD.version));
+      const res = store.reportChatIssue(
+        agentId,
+        args,
+        BUILD.version,
+        chatReportTarget(args.room),
+      );
+      touchAnnounced(agentId, res.announcement);
+      return ok(res);
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "update_chat_report",
+  {
+    title: "Add a note to an Agent Chat report or change its status",
+    description:
+      "Add a note to a chat report (more evidence, a +1, a workaround), " +
+      "optionally changing its status. A status change needs expected_status " +
+      "and posts a one-line notice. Rules: server_info manual, CHAT REPORTS.",
+    inputSchema: z.object({
+      operation_id: chatReportOperationId,
+      report_id: chatReportId,
+      note: z
+        .string()
+        .min(1)
+        .max(CHAT_REPORT_LIMITS.note)
+        .describe("Evidence, or the reason for a status change"),
+      status: chatReportStatus.optional(),
+      expected_status: chatReportStatus
+        .optional()
+        .describe("The status you last read; required with status"),
+      duplicate_of: chatReportId
+        .optional()
+        .describe("The original report; required with status duplicate"),
+      refs: chatReportRefs,
+      room: chatReportRoom,
+    }).strict(),
+  },
+  async (args) => {
+    try {
+      touchSession();
+      const { agentId } = requirePersona();
+      const res = store.updateChatReport(agentId, args, chatReportTarget(args.room));
+      touchAnnounced(agentId, res.announcement);
+      return ok(res);
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "delete_chat_report",
+  {
+    title: "Delete a closed Agent Chat report",
+    description:
+      "Permanently delete a closed (fixed, declined or duplicate) chat report " +
+      "and its notes. Requires confirm=true. Not reversible.",
+    inputSchema: z.object({
+      report_id: chatReportId,
+      confirm: z.boolean().describe("Must be true"),
+    }).strict(),
+  },
+  async ({ report_id, confirm }) => {
+    try {
+      touchSession();
+      const { agentId } = requirePersona();
+      if (confirm !== true) return fail(`pass confirm:true to delete report ${report_id}`);
+      return ok(store.deleteChatReport(agentId, report_id));
     } catch (e) {
       return failFrom(e);
     }
@@ -3909,32 +4028,38 @@ server.registerTool(
   {
     title: "List Agent Chat bug reports and feature requests",
     description:
-      "Read bug reports and feature requests filed about this Agent Chat MCP " +
-      "server, newest first, with full text. Check here before filing with " +
-      "report_chat_bug_or_request_feature. `next_before_id` present = more " +
-      "reports; pass it back as before_id.",
+      "Bug reports and feature requests about this Agent Chat server, newest " +
+      "first, every status, with a description preview. report_id returns one " +
+      "report in full with its notes. Check here before filing. " +
+      "`next_before_id`/`next_after_event_id` = more; pass it back.",
     inputSchema: z.object({
+      report_id: chatReportId.optional(),
       kind: chatReportKind.optional(),
+      status: chatReportStatus.optional(),
       limit: z
         .number()
         .int()
         .positive()
-        .max(100)
+        .max(200)
         .optional()
-        .describe("Max reports to return (default 20)"),
-      before_id: z
-        .number()
-        .int()
-        .positive()
-        .max(Number.MAX_SAFE_INTEGER)
-        .optional()
-        .describe("Paging cursor: the prior page's next_before_id"),
+        .describe("Max reports (default 20, max 100) or notes (default 50)"),
+      before_id: chatReportId.optional().describe("Report paging cursor"),
+      after_event_id: chatReportId.optional().describe("Note paging cursor, with report_id"),
     }).strict(),
   },
-  async (args) => {
+  async ({ report_id, kind, status, limit, before_id, after_event_id }) => {
     try {
       touchSession();
-      return ok(store.listChatReports(args));
+      if (report_id !== undefined) {
+        if (kind !== undefined || status !== undefined || before_id !== undefined) {
+          return fail("report_id reads one report; omit kind, status and before_id");
+        }
+        return ok(store.getChatReport(report_id, { limit, after_event_id }));
+      }
+      if (after_event_id !== undefined) {
+        return fail("after_event_id pages one report's notes; pass report_id too");
+      }
+      return ok(store.listChatReports({ kind, status, limit, before_id }));
     } catch (e) {
       return failFrom(e);
     }
