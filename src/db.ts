@@ -4570,6 +4570,26 @@ export class ChatStore {
     return tx.deferred();
   }
 
+  /** Check new posts without moving the read marker. A missing row ends the
+   * subscription. Advance the scan past broadcasts and other agents' mail too. */
+  directedNotice(roomId: number, binding: ExpectedBinding, after: number) {
+    const { agentId, connectionId } = binding;
+    return this.db.prepare(
+      `SELECT (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room_id = m.room_id) AS latest,
+              EXISTS (
+                SELECT 1 FROM messages g INDEXED BY idx_messages_directed_candidates
+                WHERE g.room_id = m.room_id AND g.seq > max(m.last_read_seq, ?)
+                  AND g.agent_id != m.agent_id
+                  AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+                  AND ${directedAt("g")}
+              ) AS directed
+       FROM memberships m JOIN agents a ON a.id = m.agent_id
+       WHERE m.room_id = ? AND m.agent_id = ? AND m.left_at IS NULL
+         AND a.connection_id = ? AND a.retired_at IS NULL AND a.is_human = 0`,
+    ).get(after, agentId, agentId, roomId, agentId, connectionId) as
+      { latest: number; directed: number } | undefined;
+  }
+
   /** Count of messages newer than the marker that the agent did NOT write. */
   unreadCount(roomId: number, lastReadSeq: number, agentId: string): number {
     const { c } = this.db

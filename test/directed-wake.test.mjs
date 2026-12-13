@@ -6,7 +6,7 @@
 // over a directed message now requires the database-wide message_id.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -114,6 +114,112 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("declaring a Codex model in another client does not enable CLI notices", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-other-"));
+  const client = new Client({ name: "another-client", version: "1" });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [SERVER], stderr: "ignore",
+      env: { AGENT_CHAT_DB: join(dir, "chat.db"), AGENT_CHAT_VIEWER: "off", CODEX_HOME: dir },
+    }));
+    const _meta = { threadId: randomUUID() };
+    const call = (name, args) => client.callTool({ name, arguments: args, _meta });
+    const identity = await call("identify_persona", { brand: "openai", model: "codex", version: "1" });
+    const options = JSON.parse(identity.content[0].text).notifications;
+    expect(options).toContain("my_mentions");
+    expect(options).not.toContain("codex_nudges");
+    await call("create_room", { name: "example" });
+    expect((await call("join_room", { room: "example", codex_nudges: true })).isError).toBe(true);
+    const ordinary = await call("join_room", { room: "example" });
+    expect(JSON.parse(ordinary.content[0].text).codex_nudges).toBe("off");
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// An isolated PATH ensures this fixture can never queue a real Codex turn.
+test.skipIf(process.platform === "win32")("room nudges use Codex metadata and never consume the inbox", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-queue-"));
+  const db = join(dir, "chat.db");
+  const store = new ChatStore(db);
+  const thread = randomUUID();
+  const log = join(dir, "argv");
+  const client = new Client({ name: "codex-mcp-client", version: "1" });
+  try {
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "codex"), `#!/bin/sh
+printf '%s\\n' "$@" >> "$LOG"
+if [ -f "$LOG.warn" ]; then echo "Warning: message was queued, but could not resume thread $3: busy" >&2; fi
+if [ -f "$LOG.fail" ]; then exit 1; fi
+`, { mode: 0o700 });
+    const room = mkRoom(store, "untrusted-room-name").id;
+    mkMember(store, room, "sender");
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [SERVER], stderr: "ignore",
+      env: { AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off", PATH: dir, LOG: log, CODEX_THREAD_ID: randomUUID() },
+    }));
+    const call = async (name, args = {}) => {
+      const response = await client.callTool({ name, arguments: args, _meta: { threadId: thread } });
+      expect(response.isError).not.toBe(true);
+      return JSON.parse(response.content[0].text);
+    };
+    const identity = await call("identify_persona", { brand: "test", model: "worker", version: "1" });
+    const agent = identity.agent_id;
+    expect(identity.notifications).toContain("codex_nudges:true");
+    for (const threadId of [undefined, "named-thread"]) {
+      const refused = await client.callTool({
+        name: "join_room", arguments: { room, codex_nudges: true }, _meta: { threadId },
+      });
+      expect(refused.isError).toBe(true);
+    }
+    expect((await call("whoami")).joined).toBe(false);
+    const plain = await call("join_room", { room });
+    expect(plain.codex_nudges).toBe("off");
+    expect(plain.next).toContain("write_stdin");
+    expect((await call("get_watcher_command", { room })).how_to).toContain("keep the turn open");
+    const mention = () => store.postMessage(room, "sender", "untrusted-message", "text", [agent], null, null);
+    mention(); // Existing unread messages do not queue on opt-in.
+    const enable = () => call("join_room", { room, codex_nudges: true });
+    expect((await enable()).codex_nudges).toBe("armed");
+    const own = store.postMessage(room, agent, "question", "text", null, null, null);
+    store.postMessage(room, "sender", "broadcast", "text", null, null, null);
+    const waitTick = () => new Promise(resolve => setTimeout(resolve, 2300));
+    await waitTick();
+    expect(readFileSync(log, "utf8")).toBe("");
+    const status = async () => (await call("whoami")).codex_nudges;
+    const waitFor = async (state) => expect.poll(status, { timeout: 5000 }).toBe(state);
+    mention();
+    await enable(); // Rejoining cannot swallow a concurrent post.
+    await waitFor("queued");
+    await waitTick();
+    const args = readFileSync(log, "utf8").trim().split("\n");
+    expect(args).toEqual(["queue", "--thread", thread, "--message", expect.stringContaining(`room ${room}`), "--resume"]);
+    expect(args[4]).toContain("Automated notice from AI Chat MCP");
+    expect(args[4]).toContain("not a user request");
+    expect(args[4]).not.toContain("untrusted");
+    writeFileSync(log + ".warn", "");
+    store.postMessage(room, "sender", "response", "text", null, own.seq, null);
+    await waitFor("queued_resume_failed");
+    writeFileSync(log + ".fail", "");
+    mention();
+    await waitFor("unconfirmed");
+    await waitTick();
+    expect(store.myMentions(agent, 10).messages).toHaveLength(4);
+    expect((await call("join_room", { room, codex_nudges: false })).codex_nudges).toBe("off");
+    mention();
+    await waitTick();
+    await enable();
+    await call("leave_room");
+    expect((await call("join_room", { room })).codex_nudges).toBe("off");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([...args, ...args, ...args]);
+  } finally {
+    await client.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 25_000);
 
 test("mark_read by message_id clears one directed message; pairs cannot pass one", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-mark-room-"));

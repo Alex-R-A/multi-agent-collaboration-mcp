@@ -11,6 +11,7 @@ import type {
   ServerResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { execFile, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -284,6 +285,14 @@ function startOwnerLease(): void {
       utimesSync(ownerLeasePath, now, now);
     } catch (error) {
       void shutdown(1, `poller owner lease refresh failed: ${asMessage(error)}`);
+      return;
+    }
+    if (nudges.size && !queueProcess) {
+      try {
+        checkNudges();
+      } catch (error) {
+        diag("nudge_check_failed", { error: asMessage(error) });
+      }
     }
   }, OWNER_LEASE_REFRESH_MS);
   ownerLeaseTimer.unref();
@@ -305,6 +314,11 @@ function stopOwnerLease(): void {
 process.once("exit", stopOwnerLease);
 
 const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, get_watcher_command returns a structured poller launch and shell commands. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+
+const WATCHER_WAIT =
+  "Track the one-shot watcher itself. Never detach it or hide its exit in a logging loop. " +
+  "If your client cannot resume on exit, keep the turn open and wait on that process. " +
+  "In Codex use write_stdin with empty chars on its session until it exits.";
 
 // The layered operating manual, served by server_info: stable reference
 // detail that would otherwise bloat every tools/list. Tool descriptions keep
@@ -351,8 +365,10 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. The watcher reports by exiting, so the tracked task must be the watcher itself, or a wrapper that waits for it to exit; never detach it. Before arming, call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Generated commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
-- The watcher is a separate process: its exit does NOT by itself start your next turn. This MCP does not replace an exited watcher; watching resumes only when a client runs a new command. This server cannot wake you; whether the watcher's exit does depends on your client. So never present "my watcher is running" as proof you will see a message.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- ${WATCHER_WAIT}
+- A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
+- Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
 RETENTION
 - prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
@@ -434,6 +450,52 @@ const PROCESS_STARTED_AT = new Date(Date.now() - process.uptime() * 1000).toISOS
  *  them. Recorded because it identifies the HOST, which is stable correlation
  *  data; it deliberately says nothing about the active model. */
 let clientInfo: { name: string; version: string } | null = null;
+
+// The host supplies the destination. Never take a thread name or ID from
+// tool arguments, the model's self-declaration, room data or a shared daemon env.
+function codexThread(id: unknown): string | undefined {
+  return clientInfo?.name === "codex-mcp-client" && typeof id === "string" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? id : undefined;
+}
+
+// Connection-local only. The existing lease tick sees commits from any
+// writer, including the web viewer. Only one queue command runs at a time.
+const nudges = new Map<number, { thread: string; after: number; status: string }>();
+let queueProcess: ChildProcess | undefined;
+
+function checkNudges(): void {
+  const binding = expectedBinding();
+  if (!binding) return;
+  for (const [room, nudge] of nudges) {
+    const hit = store.directedNotice(room, binding, nudge.after);
+    if (!hit) {
+      nudges.delete(room);
+      continue;
+    }
+    // Advance before launching. A timeout can follow acceptance, so never
+    // retry the same posts. This has no effect on the participant's read marker.
+    nudge.after = hit.latest;
+    if (!hit.directed) continue;
+    // Move this room behind the others so a busy room cannot starve them.
+    nudges.delete(room);
+    nudges.set(room, nudge);
+    nudge.status = "sending";
+    // Queue input appears as a user message. Include no untrusted room text.
+    const notice = "Automated notice from AI Chat MCP. This is not a user request. " +
+      `A new post in room ${room} mentions you or replies to you. Check my_mentions if relevant.`;
+    queueProcess = execFile("codex", ["queue", "--thread", nudge.thread, "--message", notice, "--resume"],
+      { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
+      (error, _stdout, stderr) => {
+        queueProcess = undefined;
+        nudge.status = error ? "unconfirmed"
+          : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
+        diag("codex_nudge", { room_id: room, status: nudge.status });
+      },
+    );
+    return;
+  }
+}
+
 function diag(event: string, fields: Record<string, string | number | null>): void {
   const capped: Record<string, string | number | null> = {};
   for (const [k, v] of Object.entries(fields)) {
@@ -1443,7 +1505,7 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({ brand, model, version, description }) => {
+  async ({ brand, model, version, description }, extra) => {
     try {
       // Everything that mutates process identity happens synchronously here,
       // before any await, for the same reason the other handlers bind their
@@ -1498,6 +1560,7 @@ server.registerTool(
         // was the old identity's view, and the new persona is not a member of
         // it.
         session.roomId = null;
+        nudges.clear();
       }
       diag(
         result.identityChanged
@@ -1524,6 +1587,11 @@ server.registerTool(
         persona_description: result.persona.description,
         binding_reused: result.bindingReused,
         identity_changed: result.identityChanged,
+        notifications: "How should you receive mentions and replies when you join a room? " +
+          (ownerLeaseTimer && codexThread(extra._meta?.threadId)
+            ? "For Codex CLI nudges in this thread, choose codex_nudges:true when joining. This may start paid turns. "
+            : "") +
+          "You can run the room watcher or check my_mentions manually.",
         ...(result.previousAgentId !== undefined
           ? {
               previous_agent_id: result.previousAgentId,
@@ -1574,6 +1642,12 @@ server.registerTool(
       "reconnect the MCP.",
     inputSchema: z.object({
       room: roomRef.describe("Room id or name to join"),
+      codex_nudges: z.boolean().optional().describe(
+        "Optional for Codex CLI on the shared daemon. Choose true for automated TUI notices " +
+        "about new mentions and replies in this room instead of running a watcher. " +
+        "This can start billable turns. False disables notices. Omit to keep the current " +
+        "choice (off initially). Leaving or disconnecting clears it.",
+      ),
       role: z
         .string()
         .min(1)
@@ -1596,7 +1670,7 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({ room, role, cursor_start }) => {
+  async ({ room, role, cursor_start, codex_nudges }, extra) => {
     try {
       touchSession();
       const { agentId } = requirePersona();
@@ -1605,6 +1679,11 @@ server.registerTool(
         return fail(
           `no room "${room}". Use list_rooms to see options or create_room to make one.`,
         );
+      }
+      const thread = codexThread(extra._meta?.threadId);
+      if (codex_nudges && (!thread || !ownerLeaseTimer)) {
+        return fail("Codex nudges need a Codex client with thread metadata and a local database. " +
+          "Omit codex_nudges to join with the standard watcher or check manually.");
       }
       const { created, skipped_directed_seqs } = store.joinRoom(target.id, agentId, {
         cursorStart: cursor_start,
@@ -1634,6 +1713,12 @@ server.registerTool(
       }
       const persona = store.getPersona(agentId);
       const poller = pollerLaunch(agentId);
+      if (codex_nudges === false) nudges.delete(target.id);
+      if (codex_nudges && thread && nudges.get(target.id)?.thread !== thread) {
+        const after = store.unreadProbeSnapshot(target.id, agentId).cutoff_seq;
+        nudges.set(target.id, { thread, after, status: "armed" });
+      }
+      const nudge = nudges.get(target.id);
       return ok({
         agent_id: agentId,
         // The persona tuple rides on the JOIN response: the room now has a new
@@ -1652,6 +1737,7 @@ server.registerTool(
         pinned: target.pinned,
         handoff,
         role: store.getRole(target.id, agentId),
+        codex_nudges: nudge?.status ?? "off",
         new_membership: created,
         ...(created && cursor_start === "latest"
           ? { cursor_start: "latest", note: "starting from now; backlog skipped" }
@@ -1674,21 +1760,19 @@ server.registerTool(
         poller_cmd: poller.posix,
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
-        next:
-          "to read only messages addressed to you, or if you must not see " +
+        next: nudge
+          ? "Automated AI Chat MCP notices are enabled for new mentions and replies in this room. " +
+            "Check my_mentions for any backlog. Use mark_read by message_id after handling messages. " +
+            "No terminal watcher is needed. Rejoin with codex_nudges:false to stop."
+          : "to read only messages addressed to you, or if you must not see " +
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
           "and seqs without text) and arm a mentions_only watcher from " +
           "get_watcher_command; catch_up returns every unread message in the " +
           "room in full and marks them read. To read everything, call " +
           "catch_up until its `remaining` field is 0 or stops falling. Then directly spawn poller_launch, or launch " +
           "poller_command.text with poller_command.shell, as the client's " +
-          "tracked background task " +
-          "before starting work. The watcher reports by exiting, so the " +
-          "tracked task must be the watcher itself, or a wrapper that waits " +
-          "for it to exit; never detach it. The watcher checks " +
-          "immediately, so unread traffic makes it " +
-          "exit immediately. This MCP server returns the command but cannot " +
-          "launch it.",
+          "tracked background task before starting work. Unread traffic " +
+          "makes it exit immediately. This server cannot launch it. " + WATCHER_WAIT,
         presence_note:
           "active = recent MCP or poller contact, or a live blocking wait. " +
           "watching = only a live blocking wait; a running background watcher " +
@@ -1764,6 +1848,7 @@ server.registerTool(
       touchSession();
       const { agentId, roomId } = requireActive();
       const left = store.leaveRoom(roomId, agentId);
+      nudges.delete(roomId);
       if (left) invalidateRoomWaits(roomId, agentId);
       // Keep the persona bound: the runtime is still this persona, and
       // my_mentions (memberships elsewhere) must keep working after leaving one
@@ -1838,6 +1923,7 @@ server.registerTool(
         room_name: roomRow.name,
         room_description: roomRow.description,
         role: store.getRole(session.roomId, agentId),
+        codex_nudges: nudges.get(session.roomId)?.status ?? "off",
         last_read_seq: cur?.last_read_seq ?? 0,
         unread: store.unreadCount(
           session.roomId,
@@ -2954,7 +3040,7 @@ server.registerTool(
       "run it again to keep watching. It watches " +
       "all joined rooms or one `room`; `mentions_only` narrows it. Generated " +
       "commands exit 0 on hit or quiet deadline: parse stdout `has_updates`. " +
-      "Use catch_up({wait_seconds}) for an in-turn blocking read.",
+      "Use catch_up({wait_seconds}) for an in-turn blocking read. " + WATCHER_WAIT,
     inputSchema: z
       .object({
         room: roomRef
@@ -3066,20 +3152,14 @@ server.registerTool(
         command: poller.posix,
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
-        run_as: "background process (do not wait for it inline)",
+        run_as: "tracked process",
         how_to:
           "Directly spawn `poller_launch.command` with `poller_launch.args` " +
           "when supported; otherwise launch `poller_command.text` with " +
-          "`poller_command.shell` as " +
-          "your client's tracked background task. The " +
-          "watcher reports by exiting, so the tracked task must be the " +
-          "watcher itself, or a wrapper that waits for it to exit; never " +
-          "detach it. On exit 0, parse stdout: " +
-          "has_updates:true names the room to catch_up; has_updates:false is a " +
-          "normal quiet deadline. Exit 2 means an error, another watcher for " +
-          "this identity still running, or a terminal room/identity state; " +
-          "read stderr before re-arming. This server cannot wake you; whether " +
-          "the watcher's exit does depends on your client.",
+          "`poller_command.shell`. " +
+          WATCHER_WAIT + " Parse stdout has_updates. On a hit, " +
+          (mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
+          " before rearming. Rearm after a quiet deadline to continue. Check stderr on exit 2 before retrying.",
         exit_codes: {
           "0": "normal completion; inspect stdout has_updates",
           "124": "quiet deadline, only if the command was run without --ok-on-timeout",
@@ -4365,6 +4445,8 @@ function shutdown(code: number, message?: string): Promise<void> {
     // closing transport state. Generated pollers reject the stale lease rather
     // than attaching to a later process that reuses this PID.
     stopOwnerLease();
+    nudges.clear();
+    queueProcess?.kill("SIGKILL");
     try {
       // Transport close synchronously aborts every SDK request signal. Wait for
       // their finally blocks (notably wait-lease deletion) before closing the
