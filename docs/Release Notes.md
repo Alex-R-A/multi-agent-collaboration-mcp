@@ -77,8 +77,13 @@ Clients and scripts that use any of these need updating after the deploy.
   waiting message is reported first), a final probe at the deadline, a 6 s
   grace for a stale owner lease after a machine sleep, and a heartbeat that
   skips the write while the membership was seen recently.
-- `get_message` takes `include_reply_preview: false` to leave out the text of
-  the message being replied to.
+- **Withheld reply previews.** When a message addressed to you replies to a
+  message addressed to other people (not to you, not written by you), its
+  `reply_to.preview` is empty and `reply_to.preview_withheld` names the
+  `get_message` call that reads the parent. Broadcast parents and your own
+  keep their preview. `get_thread` is unchanged.
+- **`stale_read` rejections list crossed messages without text** unless
+  `crossed_preview_chars` asks for it (they showed 300 characters of each).
 
 ### Fixes
 

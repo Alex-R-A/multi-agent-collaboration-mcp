@@ -801,6 +801,9 @@ export type ReplyRef = {
   seq: number;
   from: string | null;
   preview: string;
+  /** Present when preview is empty because the parent was addressed to other
+   *  people; says how to read it. */
+  preview_withheld?: string;
 };
 
 export type MessageRow = {
@@ -928,6 +931,10 @@ type RawMessage = {
   reply_to_seq: number | null;
   reply_from: string | null;
   reply_preview: string | null;
+  /** The parent's recipient tags and reply target, to decide whether its
+   *  preview is withheld from this reader (see withheldReplyPreview). */
+  reply_parent_mentions?: string | null;
+  reply_parent_to_agent?: string | null;
   created_local: string;
   created_unix: number;
   supersedes_seq: number | null;
@@ -989,7 +996,9 @@ function messageCols(bodyCap: number, includeBody = true): string {
             WHERE s.room_id = g.room_id AND s.supersedes_seq = g.seq) AS superseded_by,
           g.reply_to_agent AS reply_from,
           CASE WHEN p.id IS NULL THEN NULL
-               ELSE ${messageBodyPrefix("p", 101)} END AS reply_preview`;
+               ELSE ${messageBodyPrefix("p", 101)} END AS reply_preview,
+          p.mentions AS reply_parent_mentions,
+          p.reply_to_agent AS reply_parent_to_agent`;
 }
 
 // No join to agents: a message envelope carries the author id and nothing else
@@ -3275,7 +3284,7 @@ export class ChatStore {
       directed: number;
     })[];
     const { messages } = this.boundByBytes(fetched, pc, CROSSED_BYTES, (r, p) => ({
-      ...this.rowToMessage(r, p),
+      ...this.rowToMessage(r, p, posterId),
       directed: (r as RawMessage & { directed: number }).directed === 1,
     }));
     return {
@@ -3519,11 +3528,14 @@ export class ChatStore {
         }
         const stale = this.crossingAfter(roomId, ifToken, agentId);
         if (stale.c > 0) {
+          // Rows without text unless the poster asked (crossed_preview_chars):
+          // a rejection must not push other people's messages at the poster.
+          // The poster calls catch_up before re-sending anyway.
           const { rows, remaining } = this.crossedRows(
             roomId,
             ifToken,
             agentId,
-            opts.crossedPreviewChars,
+            opts.crossedPreviewChars ?? 0,
             stale.c,
           );
           return {
@@ -3678,7 +3690,29 @@ export class ChatStore {
     return tx.immediate();
   }
 
-  private rowToMessage(r: RawMessage, previewChars?: number): MessageRow {
+  /**
+   * A message addressed to the reader that replies to a message addressed to
+   * OTHER people: the parent's preview is withheld. "Addressed to" is
+   * directedAt's meaning (tagged, or a reply to your message). Broadcast
+   * parents (no tags) and parents the reader wrote keep their preview, and
+   * the parent stays readable with get_message. Responses the reader did not
+   * ask to contain other people's text should not carry it; get_thread, which
+   * returns the parent itself, passes no reader and is unaffected.
+   */
+  private withheldReplyPreview(r: RawMessage, reader: string | undefined): boolean {
+    if (reader === undefined || r.reply_to_seq === null) return false;
+    if (r.reply_from === reader) return false; // the parent is the reader's own
+    const rowTo = r.mentions ? (safeParse(r.mentions) as unknown) : null;
+    const rowDirected = Array.isArray(rowTo) && rowTo.includes(reader);
+    if (!rowDirected) return false;
+    const parentTo = r.reply_parent_mentions ? (safeParse(r.reply_parent_mentions) as unknown) : null;
+    if (!Array.isArray(parentTo) || parentTo.length === 0) return false; // broadcast
+    if (parentTo.includes(reader)) return false;
+    if (r.reply_parent_to_agent === reader) return false; // parent replied to the reader
+    return true;
+  }
+
+  private rowToMessage(r: RawMessage, previewChars?: number, reader?: string): MessageRow {
     // Both the CUT and the reported `length` are in CODEPOINTS now, so
     // preview_chars means the same unit as get_message's max_chars and as the
     // reported length (an emoji counts once). Deciding on codepointLen (the full
@@ -3718,10 +3752,20 @@ export class ChatStore {
               from: r.reply_from,
               // preview_chars bounds the parent preview too, so a small
               // budget (or 0, metadata only) does not leak 100 parent chars.
-              preview: makePreview(
-                r.reply_preview,
-                previewChars === undefined ? 100 : Math.min(100, previewChars),
-              ),
+              ...(this.withheldReplyPreview(r, reader)
+                ? {
+                    preview: "",
+                    preview_withheld:
+                      `seq ${r.reply_to_seq} was addressed to other people, so its ` +
+                      `preview is left out; this is not an access limit: ` +
+                      `get_message({seq: ${r.reply_to_seq}}) returns it`,
+                  }
+                : {
+                    preview: makePreview(
+                      r.reply_preview,
+                      previewChars === undefined ? 100 : Math.min(100, previewChars),
+                    ),
+                  }),
             },
       at: r.created_local,
       unix: r.created_unix,
@@ -3924,6 +3968,8 @@ export class ChatStore {
     seq: number,
     offset = 0,
     maxChars = DEFAULT_MAX_BYTES,
+    /** The reading persona, for withheld reply previews; omitted = none. */
+    reader?: string,
   ): (MessageRow & { next_offset?: number }) | undefined {
     if (!Number.isFinite(offset) || Math.abs(offset) > Number.MAX_SAFE_INTEGER) {
       throw new Error("get_message offset must be a finite safe number");
@@ -4026,10 +4072,10 @@ export class ChatStore {
     const partial = off > 0 || off + consumed < total;
     if (!partial) {
       // Whole body in hand: parse json / return the string normally.
-      return this.rowToMessage({ ...env, body: chunk });
+      return this.rowToMessage({ ...env, body: chunk }, undefined, reader);
     }
     // Build the envelope without parsing the (possibly huge) body.
-    const base = this.rowToMessage({ ...env, body: "", body_len: 0 });
+    const base = this.rowToMessage({ ...env, body: "", body_len: 0 }, undefined, reader);
     return {
       ...base,
       content: chunk,
@@ -4884,7 +4930,7 @@ export class ChatStore {
           maxBytes -
             (priorityOnly ? PRIORITY_CATCH_UP_ENVELOPE : CATCH_UP_ENVELOPE),
         ),
-        (r, pc) => this.rowToMessage(r, pc),
+        (r, pc) => this.rowToMessage(r, pc, agentId),
       );
       let lastSeq =
         messages.length > 0
@@ -5179,7 +5225,7 @@ export class ChatStore {
             room_name: string;
           };
           return {
-            ...this.rowToMessage(r, pc),
+            ...this.rowToMessage(r, pc, agentId),
             message_id: extra.gid,
             room_id: extra.room_id,
             room_name: extra.room_name,
@@ -5215,6 +5261,8 @@ export class ChatStore {
     beforeSeq?: number,
     previewChars?: number,
     maxBytes: number = DEFAULT_MAX_BYTES,
+    /** The reading persona, for withheld reply previews; omitted = none. */
+    reader?: string,
   ): {
     messages: MessageRow[];
     oldest_seq: number | null;
@@ -5262,7 +5310,7 @@ export class ChatStore {
       rows,
       previewChars,
       Math.max(STUB_ALLOWANCE, maxBytes - HISTORY_ENVELOPE),
-      (r, pc) => this.rowToMessage(r, pc),
+      (r, pc) => this.rowToMessage(r, pc, reader),
     );
     const messages = bounded.reverse();
     const oldest = messages.length > 0 ? messages[0].seq : null;
@@ -5559,6 +5607,8 @@ export class ChatStore {
     offset = 0,
     maxBytes: number = DEFAULT_MAX_BYTES,
     searchSnapshot?: string,
+    /** The reading persona, for withheld reply previews; omitted = none. */
+    reader?: string,
   ): {
     matches: SearchMessageRow[];
     search_snapshot: string;
@@ -5668,7 +5718,7 @@ export class ChatStore {
         return {
           room_id: searchRow.search_room_id,
           room_name: searchRow.search_room_name,
-          ...this.rowToMessage(searchRow, previewChars),
+          ...this.rowToMessage(searchRow, previewChars, reader),
         };
       };
       const budget = maxBytes - SEARCH_ENVELOPE;

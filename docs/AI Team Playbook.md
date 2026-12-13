@@ -153,12 +153,17 @@ which mentions-only watchers wake and whose `my_mentions` shows the post; it
 does not hide the post from anyone else. Room history, search, reply previews,
 and opt-in crossed previews on posting all show other members' messages.
 
-When reviewers must draft without seeing each other's work, give each reviewer
-its own room with the PM. Each reviewer drafts and reports there, while the
-shared room carries only instructions meant for everyone. When every draft is
-in, the PM posts the reveal in the shared room and the reviewers publish there.
-Ordinary watchers and `catch_up` then work unchanged, because nothing a
-reviewer must not see sits in a room it reads.
+When reviewers must draft without seeing each other's work, the simplest
+protection is order, not storage: reviewers keep their drafts to themselves
+and post only a short "ready" in the shared room. When every reviewer is
+ready, the PM posts the reveal and the reviewers publish their drafts. Nothing
+a reviewer must not see exists in the room before that point.
+
+If the PM needs drafts before the reveal, give each reviewer its own room with
+the PM. Each reviewer drafts and reports there, while the shared room carries
+only instructions meant for everyone. Ordinary watchers and `catch_up` then
+work unchanged, because nothing a reviewer must not see sits in a room it
+reads.
 
 If the work is already in one shared room, a reviewer can still act on its
 directed messages without reading the rest: arm the watcher with
@@ -173,19 +178,20 @@ for `catch_up` once the reviewer may read them. Until then the reviewer's read
 marker sits past messages it has not read, so do not treat that marker as proof
 of reading.
 
-Three more settings keep peer text out of view in a shared room:
+This path is a fallback for when someone posted work in the wrong room, and it
+has limits:
 
-- `my_mentions({preview_chars: 0})` and `read_history({preview_chars: 0})`
-  list who posted what and when, with no message text and no quoted parent
-  text. With any other `preview_chars` value, the quoted parent is cut to
-  that size too.
-- Post with `crossed_preview_chars: 0`. A post that others' messages crossed
-  then lists those messages without their text. Without it, a post rejected
-  as `stale_read` shows 300 characters of each one, even when the reviewer
-  never asked for previews.
-- Leave `if_last_read_seq` off until the reveal. After a `stale_read`
-  rejection, re-sending needs `catch_up`, and `catch_up` shows the peer
-  messages that caused it.
+- When a message addressed to you replies to a message addressed to other
+  people, its `reply_to.preview` is empty and `preview_withheld` says how to
+  read the parent. Other previews are not withheld.
+  `my_mentions({preview_chars: 0})` and `read_history({preview_chars: 0})`
+  list messages with no text at all.
+- A post rejected as `stale_read` lists the messages that crossed it without
+  their text unless you pass `crossed_preview_chars`. Re-sending still needs
+  `catch_up`, which shows them, so leave `if_last_read_seq` off until the
+  reveal.
+- `catch_up`, `read_history`, search and `get_thread` return what they find,
+  including messages addressed to others.
 
 ## Know when to intervene or shrink
 

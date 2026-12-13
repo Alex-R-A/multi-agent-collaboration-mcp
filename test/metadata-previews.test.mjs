@@ -71,10 +71,14 @@ test("crossed_preview_chars 0 hides text on accepted and stale-rejected posts", 
   try {
     const draft = store.postMessage(room, peer, "SECRET peer draft for the director", "text", [director], null, null);
 
-    // Omitted on a stale rejection: 300-char previews (the documented default).
+    // Omitted on a stale rejection: rows without text (it used to preview 300
+    // chars of messages addressed to others); asking gives text.
     const staleDefault = store.postMessage(room, reader, "verdict", "text", [director], null, null, { ifLastReadSeq: 0 });
     expect(staleDefault.rejected).toBe("stale_read");
-    expect(staleDefault.crossed_messages[0].content).toContain("SECRET");
+    expect(staleDefault.crossed_messages[0]).toMatchObject({ seq: draft.seq, content: "" });
+    expect(JSON.stringify(staleDefault)).not.toContain("SECRET");
+    const staleAsked = store.postMessage(room, reader, "verdict", "text", [director], null, null, { ifLastReadSeq: 0, crossedPreviewChars: 40 });
+    expect(staleAsked.crossed_messages[0].content).toContain("SECRET");
 
     // 0 on a stale rejection: rows without text, counts and range intact.
     const staleMeta = store.postMessage(room, reader, "verdict", "text", [director], null, null, {
@@ -166,10 +170,10 @@ test("MCP schemas: 0 accepted where metadata-only is safe, refused on catch_up",
   }
 });
 
-test("get_message include_reply_preview:false hides the parent's text on every page", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "agent-chat-reply-preview-"));
+test("a directed reply's preview is withheld when its parent was addressed to others", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-withheld-"));
   const db = join(dir, "chat.db");
-  const client = new Client({ name: "reply-preview-test", version: "1" });
+  const client = new Client({ name: "withheld-test", version: "1" });
   try {
     await client.connect(
       new StdioClientTransport({
@@ -186,48 +190,88 @@ test("get_message include_reply_preview:false hides the parent's text on every p
       try { body = JSON.parse(text); } catch {}
       return { ...body, text, isError: result.isError === true };
     };
-    const me = (await call("identify_persona", { brand: "fixture", model: "reply-preview", version: "1" })).agent_id;
+    const me = (await call("identify_persona", { brand: "fixture", model: "withheld", version: "1" })).agent_id;
+    await call("create_room", { name: "notes" });
+    await call("join_room", { room: "notes" });
     const store = new ChatStore(db);
-    const room = mkRoom(store, "notes").id;
+    const room = store.getRoom(1).id;
     const lead = mkMember(store, room, "fixture-lead");
     const hr = mkMember(store, room, "fixture-hr");
-    const parent = store.postMessage(room, hr, "CONFIDENTIAL parent note for the lead only.", "text", [lead], null, null);
-    // A long directed reply, so get_message pages it.
-    const reply = store.postMessage(room, lead, "Question for you. " + "x".repeat(230), "text", [me], parent.seq, null);
+    const post = (from, body, to, replyTo = null) => store.postMessage(room, from, body, "text", to, replyTo, null).seq;
+    // Parents of every kind, each answered by a reply addressed to me.
+    const secret = post(hr, "CONFIDENTIAL note for the lead only.", [lead]);
+    const broadcast = post(hr, "BROADCAST status for everyone.", null);
+    const shared = post(hr, "SHARED note for the lead and me.", [lead, me]);
     store.close();
-    await call("join_room", { room: "notes" });
+    const mine = (await call("post_message", { content: "MINE question from me." })).seq;
+    // My own message addressed to someone else: its reply keeps the preview.
+    const mineTagged = (await call("post_message", { content: "OWNTAGGED note from me to the lead.", to: [lead] })).seq;
+    const store2 = new ChatStore(db);
+    const repliedToMe = post2(store2, room, hr, "TOME reply to my question, tagged to the lead.", [lead], mine);
+    const r = {
+      secret: post2(store2, room, lead, "Reply A to the secret note.", [me], secret),
+      broadcast: post2(store2, room, lead, "Reply B to the broadcast.", [me], broadcast),
+      shared: post2(store2, room, lead, "Reply C to the shared note.", [me], shared),
+      mine: post2(store2, room, lead, "Reply D to my question.", [me], mine),
+      mineTagged: post2(store2, room, lead, "Reply G to my note to the lead.", [me], mineTagged),
+      repliedToMe: post2(store2, room, lead, "Reply E to the reply to me.", [me], repliedToMe),
+      // Not addressed to me: outside the rule (a documented limit).
+      untagged: post2(store2, room, lead, "Reply F to the secret note, untagged.", null, secret),
+    };
+    store2.close();
 
-    // Default keeps today's behavior: the parent preview is included.
-    const plain = await call("get_message", { room: "notes", seq: reply.seq });
-    expect(plain.reply_to.preview).toContain("CONFIDENTIAL");
+    const expectWithheld = (row, parentSeq) => {
+      expect(row.reply_to.seq).toBe(parentSeq);
+      expect(row.reply_to.from).toBe(hr);
+      expect(row.reply_to.preview).toBe("");
+      expect(row.reply_to.preview_withheld).toBe(
+        `seq ${parentSeq} was addressed to other people, so its preview is left out; this is not an access limit: get_message({seq: ${parentSeq}}) returns it`,
+      );
+    };
+    const expectShown = (row, marker) => {
+      expect(row.reply_to.preview).toContain(marker);
+      expect(row.reply_to.preview_withheld).toBeUndefined();
+    };
 
-    // false: whole read and every page of a paged read carry no parent text,
-    // and keep the parent's seq and author.
-    const whole = await call("get_message", { room: "notes", seq: reply.seq, include_reply_preview: false });
-    expect(whole.reply_to).toEqual({ seq: parent.seq, from: hr, preview: "" });
-    expect(whole.content).toContain("Question for you.");
-    let offset = 0;
-    let pages = 0;
-    let body = "";
-    for (;;) {
-      const page = await call("get_message", { room: "notes", seq: reply.seq, max_chars: 100, offset, include_reply_preview: false });
-      expect(page.isError).toBe(false);
-      expect(page.text).not.toContain("CONFIDENTIAL");
-      expect(page.reply_to).toEqual({ seq: parent.seq, from: hr, preview: "" });
-      body += page.content;
-      pages++;
-      if (!page.truncated) break;
-      offset = page.next_offset;
-    }
-    expect(pages).toBeGreaterThan(1);
-    expect(body).toBe("Question for you. " + "x".repeat(230));
+    // get_message, whole and paged.
+    expectWithheld(await call("get_message", { room: "notes", seq: r.secret }), secret);
+    const page = await call("get_message", { room: "notes", seq: r.secret, max_chars: 100, offset: 3 });
+    expectWithheld(page, secret);
+    expect(page.text).not.toContain("CONFIDENTIAL");
+    expectShown(await call("get_message", { room: "notes", seq: r.broadcast }), "BROADCAST");
+    expectShown(await call("get_message", { room: "notes", seq: r.shared }), "SHARED");
+    expectShown(await call("get_message", { room: "notes", seq: r.mine }), "MINE");
+    expectShown(await call("get_message", { room: "notes", seq: r.mineTagged }), "OWNTAGGED");
+    expectShown(await call("get_message", { room: "notes", seq: r.repliedToMe }), "TOME");
+    expectShown(await call("get_message", { room: "notes", seq: r.untagged }), "CONFIDENTIAL");
+    // The parent itself stays readable.
+    expect((await call("get_message", { room: "notes", seq: secret })).content).toContain("CONFIDENTIAL");
 
-    // A message that is not a reply is unaffected; a non-boolean is refused.
-    const top = await call("get_message", { room: "notes", seq: parent.seq, include_reply_preview: false });
-    expect(top.reply_to).toBe(null);
-    expect((await call("get_message", { room: "notes", seq: reply.seq, include_reply_preview: "no" })).isError).toBe(true);
+    // my_mentions (default preview), read_history, search: same rule.
+    const inbox = (await call("my_mentions")).messages;
+    expectWithheld(inbox.find((m) => m.seq === r.secret), secret);
+    expectShown(inbox.find((m) => m.seq === r.broadcast), "BROADCAST");
+    expect(JSON.stringify(inbox)).not.toContain("CONFIDENTIAL");
+    const history = (await call("read_history", { limit: 50 })).messages;
+    expectWithheld(history.find((m) => m.seq === r.secret), secret);
+    expectShown(history.find((m) => m.seq === r.untagged), "CONFIDENTIAL");
+    const found = (await call("search_messages", { query: "Reply" })).matches;
+    expectWithheld(found.find((m) => m.seq === r.secret), secret);
+
+    // catch_up, including priority_only (which returns every directed row).
+    const lossy = await call("catch_up", { operation_id: "op-lossy", priority_only: true });
+    expectWithheld(lossy.messages.find((m) => m.seq === r.secret), secret);
+    expect(JSON.stringify(lossy.messages.filter((m) => m.seq !== secret && m.seq !== r.untagged))).not.toContain("CONFIDENTIAL");
+
+    // get_thread returns the parent itself, so it withholds nothing.
+    const thread = await call("get_thread", { room: "notes", seq: r.secret });
+    expect(thread.text).toContain("CONFIDENTIAL");
   } finally {
     await client.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+function post2(store, room, from, body, to, replyTo) {
+  return store.postMessage(room, from, body, "text", to, replyTo, null).seq;
+}

@@ -102,8 +102,21 @@ const check = (n, c, x) => {
   // Peer lands one; the same token now rejects.
   const sneak = s.postMessage(r, "peer", "changes everything", "text", ["me"], null, null);
   const before = s.unreadCount(r, 0, "peer");
+  // Omitted, a stale rejection lists its rows without text (it no longer
+  // pushes other people's messages at the poster unasked).
+  const bare = s.postMessage(r, "me", "verdict v2", "text", null, null, null, {
+    ifLastReadSeq: token,
+  });
+  check(
+    "S2 CAS rejection without crossed_preview_chars carries no text",
+    bare.posted === false && bare.crossed_messages.length === 1 &&
+      bare.crossed_messages[0].content === "" &&
+      bare.crossed_messages[0].directed === true,
+    bare,
+  );
   const rej = s.postMessage(r, "me", "verdict v2", "text", null, null, null, {
     ifLastReadSeq: token,
+    crossedPreviewChars: 300,
   });
   check(
     "S2 CAS rejects token-relative with per-row directed previews",
@@ -196,6 +209,7 @@ const check = (n, c, x) => {
   s.postMessage(r, "peer", JSON.stringify({ deep: { nested: "value" } }), "json", null, null, null);
   const res = s.postMessage(r, "me", "over it", "text", null, null, null, {
     ifLastReadSeq: 0,
+    crossedPreviewChars: 300,
   });
   check("S5 adversarial reject returns all four rows",
     res.posted === false && res.crossed_messages.length === 4, res.crossed_messages?.length);

@@ -319,7 +319,7 @@ SIZE AND PAGING
 
 POSTING
 - crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
-- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (with bounded previews) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Either way nothing was stored: call catch_up, reassess, and re-send with that call's new_last_read_seq. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
+- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Either way nothing was stored: call catch_up, reassess, and re-send with that call's new_last_read_seq. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
 - recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
@@ -2071,7 +2071,7 @@ server.registerTool(
             "this (use your last catch_up's new_last_read_seq). A value newer " +
             "than your read marker in that room is rejected before posting. " +
             "A stale rejection returns posted:false, rejected:\"stale_read\", " +
-            "with bounded crossed previews; call catch_up for the full delta, then re-send the " +
+            "with the crossed rows (seq, from, directed; no text unless you pass crossed_preview_chars); call catch_up for the full delta, then re-send the " +
             "same content with that call's new_last_read_seq. Never needed for routine traffic.",
         ),
       crossed_preview_chars: z
@@ -2087,9 +2087,9 @@ server.registerTool(
             "consumes a crossed peer message: previews remain unread for " +
             "catch_up. An accepted post may move your marker only past your " +
             "own messages. Previews include messages addressed to others. " +
-            "A stale_read rejection previews 300 chars per row even when " +
-            "this is omitted; pass 0 for rows without text (seq, from, " +
-            "directed) on both accepted and rejected posts.",
+            "Omitted, a stale_read rejection lists its crossed rows without " +
+            "text (seq, from, directed); 0 gives the same rows on an accepted " +
+            "post.",
         ),
     }).strict(),
   },
@@ -3161,6 +3161,7 @@ server.registerTool(
             MIN_CATCH_UP_RESULT_BUDGET,
             requested - disclosureReserve(lost),
           ),
+          agentId,
         ),
       });
     } catch (e) {
@@ -3375,27 +3376,16 @@ server.registerTool(
         .max(400_000)
         .optional()
         .describe("Max body characters to return (default 100000)"),
-      include_reply_preview: z
-        .boolean()
-        .optional()
-        .describe(
-          "Default true. false returns reply_to with an empty preview (its " +
-            "seq and author kept) on every page: use it when you must not " +
-            "see the message being replied to.",
-        ),
     }).strict(),
   },
-  async ({ room, seq, offset, max_chars, include_reply_preview }) => {
+  async ({ room, seq, offset, max_chars }) => {
     try {
       touchSession();
       const { agentId, roomId, roomName } = resolveJoinedRoom(room);
       touchCapturedRoom(roomId, agentId);
-      const msg = store.getMessage(roomId, seq, offset ?? 0, max_chars);
+      const msg = store.getMessage(roomId, seq, offset ?? 0, max_chars, agentId);
       if (!msg) {
         return fail(`no message ${seq} in room "${roomName}"`);
-      }
-      if (include_reply_preview === false && msg.reply_to) {
-        msg.reply_to = { ...msg.reply_to, preview: "" };
       }
       return ok({ ...lossDisclosure(agentId), ...msg });
     } catch (e) {
@@ -3607,6 +3597,7 @@ server.registerTool(
           offset ?? 0,
           DEFAULT_MAX_BYTES - disclosureReserve(lost),
           search_snapshot,
+          agentId,
         ),
       });
     } catch (e) {
