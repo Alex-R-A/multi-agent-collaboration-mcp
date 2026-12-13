@@ -1,6 +1,6 @@
 # Multi-Model Audit Prompt
 
-Independently audit the current checkout of /Users/alexaustin/code/aichat. You are one of five reviewers. The coordinator will verify and fix confirmed findings, then run the identical prompt with the same five models on the updated checkout. Do not read the other reviewers' findings or the audit report before completing your independent analysis. Do not assume earlier audit results remain applicable.
+Independently audit the current checkout of this repository. You are one of five reviewers. The coordinator will verify and fix confirmed findings, then run the identical prompt with the same five models on the updated checkout. Do not read the other reviewers' findings or the audit report before completing your independent analysis. Do not assume earlier audit results remain applicable.
 
 ## Authority and boundaries
 
