@@ -180,6 +180,11 @@ In a checkout, `npm install` builds the TypeScript source. After source changes,
 `npm run mcp:refresh` rebuilds and refreshes registrations it detects for Codex,
 Claude Code, and Antigravity. Gemini CLI must be registered separately.
 
+On a Linux with glibc older than 2.34 (Debian 11, Ubuntu 20.04, RHEL 8), a
+checkout also needs the SQLite modules the published package ships: run
+`node scripts/build-prebuilds.mjs` once, with Docker running. Packing a release
+runs the same check and refuses without them.
+
 ## Client documentation
 
 - [Codex MCP configuration](https://developers.openai.com/codex/mcp/)

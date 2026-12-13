@@ -87,7 +87,8 @@ export function sqliteBindingPath({
     throw new Error(
       `this Linux has glibc ${glibc}, older than the 2.34 that better-sqlite3's own module needs, ` +
         `and Agent Chat ships no SQLite module for linux-${arch}. Use a Linux with glibc 2.34 or newer, ` +
-        "or an x64 or arm64 machine.",
+        "or an x64 or arm64 machine. In a source checkout, build the modules first with " +
+        "node scripts/build-prebuilds.mjs (needs Docker).",
     );
   }
   const built = readFileSync(versionFile, "utf8").trim();
