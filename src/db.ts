@@ -4590,6 +4590,62 @@ export class ChatStore {
       { latest: number; directed: number } | undefined;
   }
 
+  /** Read the enrollment boundary, membership and matching sender IDs together.
+   * Each subsequent probe visits only the new suffix. Never consume inbox rows. */
+  nudgeMatches(
+    roomId: number,
+    { agentId, connectionId }: ExpectedBinding,
+    senders: readonly string[],
+    replyTo: number | undefined,
+    after?: number,
+  ) {
+    return this.db.transaction(() => {
+      const seat = this.db.prepare(
+        `SELECT m.last_read_seq, (SELECT COALESCE(MAX(seq),0) FROM messages WHERE room_id=m.room_id) AS latest
+         FROM memberships m JOIN agents a ON a.id=m.agent_id
+         WHERE m.room_id=? AND m.agent_id=? AND m.left_at IS NULL AND a.retired_at IS NULL
+           AND a.connection_id=? AND a.is_human=0`,
+      ).get(roomId, agentId, connectionId) as { last_read_seq: number; latest: number } | undefined;
+      if (!seat) return undefined;
+      if (after === undefined) {
+        if (replyTo !== undefined && !this.db.prepare(
+          "SELECT 1 FROM messages WHERE room_id=? AND seq=? AND agent_id=?",
+        ).get(roomId, replyTo, agentId)) {
+          throw new Error("reply_to_seq must name your own retained post in this room.");
+        }
+        if (senders.length) {
+          const absent = this.db.prepare(
+            `SELECT 1 FROM json_each(?) s WHERE NOT EXISTS (
+              SELECT 1 FROM memberships m JOIN agents a ON a.id=m.agent_id
+              WHERE m.room_id=? AND m.agent_id=s.value AND m.left_at IS NULL AND a.retired_at IS NULL
+            ) LIMIT 1`,
+          ).get(JSON.stringify(senders), roomId);
+          if (absent) throw new Error("Select present agent IDs from list_agents in this room.");
+        }
+      }
+      // An exact reply chain may already have started before the caller armed.
+      // Otherwise begin at the read marker, including outstanding mentions.
+      const start = after ?? replyTo ?? seat.last_read_seq;
+      const matches: { agent_id: string; seq: number }[] = [];
+      if (seat.latest > start) {
+        const filter = replyTo === undefined
+          ? `(g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL) AND ${directedAt("g")}`
+          : "g.reply_to_seq=? AND g.reply_to_agent=?";
+        const index = replyTo === undefined ? "idx_messages_directed_candidates" : "idx_messages_reply";
+        const rows = this.db.prepare(
+          `SELECT g.agent_id, ${senders.length ? "MAX(g.seq)" : "g.seq"} AS seq
+           FROM messages g INDEXED BY ${index}
+           WHERE g.room_id=? AND g.seq>? AND g.agent_id<>? AND ${filter}
+           ${senders.length ? "AND g.agent_id IN (SELECT value FROM json_each(?)) GROUP BY g.agent_id" : ""}
+           ORDER BY seq DESC ${senders.length ? "" : "LIMIT 1"}`,
+        ).all(roomId, start, agentId, replyTo ?? agentId, agentId,
+          ...(senders.length ? [JSON.stringify(senders)] : [])) as typeof matches;
+        matches.push(...rows);
+      }
+      return { ...seat, matches };
+    }).deferred();
+  }
+
   /** Count of messages newer than the marker that the agent did NOT write. */
   unreadCount(roomId: number, lastReadSeq: number, agentId: string): number {
     const { c } = this.db

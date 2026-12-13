@@ -368,6 +368,7 @@ BACKGROUND POLLER
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
+- For one Codex CLI notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If ready, check my_mentions now. If armed, keep the connection open. This may start a paid turn. Use action=status to check or action=cancel with the same operation_id to stop an armed wait. Skip the watcher for that handoff.
 - Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
 RETENTION
@@ -453,45 +454,100 @@ let clientInfo: { name: string; version: string } | null = null;
 
 // The host supplies the destination. Never take a thread name or ID from
 // tool arguments, the model's self-declaration, room data or a shared daemon env.
+let observedThread: string | undefined;
+let sharedCodexConnection = false;
 function codexThread(id: unknown): string | undefined {
-  return clientInfo?.name === "codex-mcp-client" && typeof id === "string" &&
-    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? id : undefined;
+  if (sharedCodexConnection || clientInfo?.name !== "codex-mcp-client" || typeof id !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return undefined;
+  return id.toLowerCase();
 }
 
 // Connection-local only. The existing lease tick sees commits from any
 // writer, including the web viewer. Only one queue command runs at a time.
-const nudges = new Map<number, { thread: string; after: number; status: string }>();
+type Once = {
+  operation_id: string;
+  from_agents: string[];
+  min_senders: number;
+  reply_to_seq?: number;
+  matches: Map<string, number>;
+};
+type Nudge = { thread: string; after: number; status: string; once?: Once };
+const nudges = new Map<number, Nudge>();
+// Never let a delayed arm replace a later one, even after leaving the room.
+const usedNudgeIds = new Set<string>();
 let queueProcess: ChildProcess | undefined;
+
+function onceResult(room_id: number, nudge: Nudge) {
+  const { matches, ...condition } = nudge.once!;
+  return {
+    room_id, ...condition, status: nudge.status,
+    matches: Array.from(matches, ([agent_id, seq]) => ({ agent_id, seq })),
+    checked_through_seq: nudge.after,
+  };
+}
+
+function probeOnce(room: number, binding: ExpectedBinding, nudge: Nudge, enrolling: boolean) {
+  const once = nudge.once!;
+  const hit = store.nudgeMatches(room, binding, once.from_agents, once.reply_to_seq,
+    enrolling ? undefined : nudge.after);
+  if (!hit) {
+    nudge.status = "unavailable";
+    return false;
+  }
+  nudge.after = hit.latest;
+  // Contributions survive intermediate reads, but never wake on a batch
+  // entirely behind the recipient's marker.
+  for (const row of hit.matches) once.matches.set(row.agent_id, row.seq);
+  if (once.matches.size < once.min_senders) return false;
+  if (![...once.matches.values()].some(seq => seq > hit.last_read_seq)) {
+    nudge.status = "already_read";
+    return false;
+  }
+  if (enrolling) {
+    nudge.status = "ready";
+    return false;
+  }
+  return true;
+}
 
 function checkNudges(): void {
   const binding = expectedBinding();
   if (!binding) return;
   for (const [room, nudge] of nudges) {
-    const hit = store.directedNotice(room, binding, nudge.after);
-    if (!hit) {
-      nudges.delete(room);
-      continue;
+    if (nudge.once) {
+      if (nudge.status !== "armed" || !probeOnce(room, binding, nudge, false)) continue;
+    } else {
+      const hit = store.directedNotice(room, binding, nudge.after);
+      if (!hit) {
+        nudges.delete(room);
+        continue;
+      }
+      nudge.after = hit.latest;
+      if (!hit.directed) continue;
     }
-    // Advance before launching. A timeout can follow acceptance, so never
-    // retry the same posts. This has no effect on the participant's read marker.
-    nudge.after = hit.latest;
-    if (!hit.directed) continue;
     // Move this room behind the others so a busy room cannot starve them.
     nudges.delete(room);
     nudges.set(room, nudge);
     nudge.status = "sending";
     // Queue input appears as a user message. Include no untrusted room text.
     const notice = "Automated notice from AI Chat MCP. This is not a user request. " +
-      `A new post in room ${room} mentions you or replies to you. Check my_mentions if relevant.`;
-    queueProcess = execFile("codex", ["queue", "--thread", nudge.thread, "--message", notice, "--resume"],
-      { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
-      (error, _stdout, stderr) => {
-        queueProcess = undefined;
-        nudge.status = error ? "unconfirmed"
-          : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
-        diag("codex_nudge", { room_id: room, status: nudge.status });
-      },
-    );
+      (nudge.once
+        ? `Your one-time nudge in room ${room} matched ${nudge.once.matches.size} sender(s). Check my_mentions or nudge_me_once status. No action is authorized.`
+        : `A new post in room ${room} mentions you or replies to you. Check my_mentions if relevant.`);
+    try {
+      queueProcess = execFile("codex", ["queue", "--thread", nudge.thread, "--message", notice, "--resume"],
+        { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
+        (error, _stdout, stderr) => {
+          queueProcess = undefined;
+          nudge.status = error ? "unconfirmed"
+            : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
+          diag("codex_nudge", { room_id: room, status: nudge.status });
+        },
+      );
+    } catch (error) {
+      nudge.status = "unconfirmed";
+      throw error;
+    }
     return;
   }
 }
@@ -1153,6 +1209,16 @@ server.server.setRequestHandler = ((
   }
   const sdkHandler = handler as CallToolHandler;
   const orderedOuter: CallToolHandler = (request, extra) => {
+    // A persona belongs to this process. If a host multiplexes conversations
+    // here, that persona's inbox is no longer a safe source of thread wakes.
+    const thread = codexThread(extra._meta?.threadId);
+    if (thread && observedThread && thread !== observedThread) {
+      sharedCodexConnection = true;
+      nudges.clear();
+      diag("codex_nudges_disabled", { reason: "multiple_threads" });
+    } else if (thread) {
+      observedThread = thread;
+    }
     const ticket = issueToolStartTicket();
     toolStartTickets.set(extra.signal, ticket);
     const pending = (async () => {
@@ -1172,6 +1238,12 @@ server.server.setRequestHandler = ((
           const to = request.params.arguments?.to;
           if (Array.isArray(to) && to.length > MAX_RECIPIENT_IDS) {
             return fail(`message recipients must contain at most ${MAX_RECIPIENT_IDS} ids`);
+          }
+        }
+        if (request.params.name === "nudge_me_once") {
+          const senders = request.params.arguments?.from_agents;
+          if (Array.isArray(senders) && senders.length > MAX_RECIPIENT_IDS) {
+            return fail(`from_agents accepts at most ${MAX_RECIPIENT_IDS} ids`);
           }
         }
         return await sdkHandler(request, extra);
@@ -1589,7 +1661,7 @@ server.registerTool(
         identity_changed: result.identityChanged,
         notifications: "How should you receive mentions and replies when you join a room? " +
           (ownerLeaseTimer && codexThread(extra._meta?.threadId)
-            ? "For Codex CLI nudges in this thread, choose codex_nudges:true when joining. This may start paid turns. "
+            ? "For one Codex CLI notice, use nudge_me_once after joining. For recurring notices choose codex_nudges:true when joining. Either may start paid turns. "
             : "") +
           "You can run the room watcher or check my_mentions manually.",
         ...(result.previousAgentId !== undefined
@@ -1643,7 +1715,7 @@ server.registerTool(
     inputSchema: z.object({
       room: roomRef.describe("Room id or name to join"),
       codex_nudges: z.boolean().optional().describe(
-        "Optional for Codex CLI on the shared daemon. Choose true for automated TUI notices " +
+        "Optional for Codex CLI on the shared daemon. For a single notice use nudge_me_once after joining. Choose true for recurring automated TUI notices " +
         "about new mentions and replies in this room instead of running a watcher. " +
         "This can start billable turns. False disables notices. Omit to keep the current " +
         "choice (off initially). Leaving or disconnecting clears it.",
@@ -1681,9 +1753,16 @@ server.registerTool(
         );
       }
       const thread = codexThread(extra._meta?.threadId);
+      if (codex_nudges && sharedCodexConnection) {
+        return fail("Multiple Codex threads share this connection. Use a dedicated Agent Chat connection for nudges.");
+      }
       if (codex_nudges && (!thread || !ownerLeaseTimer)) {
         return fail("Codex nudges need a Codex client with thread metadata and a local database. " +
           "Omit codex_nudges to join with the standard watcher or check manually.");
+      }
+      const previous = nudges.get(target.id);
+      if (codex_nudges && previous?.once && ["armed", "sending"].includes(previous.status)) {
+        return fail("A one-time nudge is active in this room. Cancel it or wait for the outcome before enabling recurring notices.");
       }
       const { created, skipped_directed_seqs } = store.joinRoom(target.id, agentId, {
         cursorStart: cursor_start,
@@ -1714,7 +1793,7 @@ server.registerTool(
       const persona = store.getPersona(agentId);
       const poller = pollerLaunch(agentId);
       if (codex_nudges === false) nudges.delete(target.id);
-      if (codex_nudges && thread && nudges.get(target.id)?.thread !== thread) {
+      if (codex_nudges && thread && (!previous || previous.once)) {
         const after = store.unreadProbeSnapshot(target.id, agentId).cutoff_seq;
         nudges.set(target.id, { thread, after, status: "armed" });
       }
@@ -1738,6 +1817,7 @@ server.registerTool(
         handoff,
         role: store.getRole(target.id, agentId),
         codex_nudges: nudge?.status ?? "off",
+        nudge_mode: nudge?.once ? "once" : nudge ? "recurring" : "off",
         new_membership: created,
         ...(created && cursor_start === "latest"
           ? { cursor_start: "latest", note: "starting from now; backlog skipped" }
@@ -1760,14 +1840,19 @@ server.registerTool(
         poller_cmd: poller.posix,
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
-        next: nudge
+        next: nudge?.once
+          ? "Check nudge_me_once with action=status and this room_id. Rejoining does not rearm a completed wait."
+          : nudge
           ? "Automated AI Chat MCP notices are enabled for new mentions and replies in this room. " +
             "Check my_mentions for any backlog. Use mark_read by message_id after handling messages. " +
             "No terminal watcher is needed. Rejoin with codex_nudges:false to stop."
           : "to read only messages addressed to you, or if you must not see " +
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
-          "and seqs without text) and arm a mentions_only watcher from " +
-          "get_watcher_command; catch_up returns every unread message in the " +
+          "and seqs without text)" +
+          (thread && ownerLeaseTimer
+            ? ". For one alert, use nudge_me_once (may start a paid turn) or arm a mentions_only watcher from get_watcher_command. "
+            : " and arm a mentions_only watcher from get_watcher_command. ") +
+          "catch_up returns every unread message in the " +
           "room in full and marks them read. To read everything, call " +
           "catch_up until its `remaining` field is 0 or stops falling. Then directly spawn poller_launch, or launch " +
           "poller_command.text with poller_command.shell, as the client's " +
@@ -1827,6 +1912,80 @@ server.registerTool(
         role,
         cleared: role === null,
       });
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "nudge_me_once",
+  {
+    title: "Wake this Codex conversation once",
+    description:
+      "After joining, arm one automated notice for your own Codex CLI thread. " +
+      "Wait for mentions or replies, optionally from selected senders. May start a paid turn. " +
+      "Only armed waits can send. For ready, read my_mentions now. For already_read, the read marker covers all matches. " +
+      "Never marks messages read. Ends on leave, identity change or disconnect.",
+    inputSchema: z.object({
+      action: z.enum(["arm", "status", "cancel"]).describe("Arm one wait per room. Status shows the last check and matching senders. Cancel only stops an armed wait."),
+      room_id: z.number().int().positive().describe("Exact numeric room_id from join_room. Does not switch your active room."),
+      operation_id: z.string().min(1).max(128)
+        .refine(id => id === id.trim() && !/[\p{Cc}\p{Cs}]/u.test(id), "Use a plain ID without surrounding whitespace or control characters.")
+        .optional().describe("Required to arm or cancel. Use a fresh ID per wait. Retry with identical arguments. Omit for the latest status in this room."),
+      from_agents: z.array(z.string().min(1).max(MAX_AGENT_ID_CHARS)
+        .refine(id => !/[\p{Cc}\p{Cs}]/u.test(id), "Use an exact agent ID from list_agents.")).min(1).max(MAX_RECIPIENT_IDS).optional()
+        .describe("Arm only. Present sender agent IDs from list_agents. Omit for any one other sender. Never supply your own ID."),
+      min_senders: z.number().int().positive().max(MAX_RECIPIENT_IDS).optional()
+        .describe("Arm only. Default 1. For all selected senders use the length of from_agents. Repeat messages by one sender count once."),
+      reply_to_seq: z.number().int().positive().optional()
+        .describe("Arm only. Count only direct replies to this room-local seq of your own retained post, including replies already received. A mention alone will not count."),
+    }).strict(),
+  },
+  async ({ action, room_id, operation_id, from_agents, min_senders, reply_to_seq }, extra) => {
+    try {
+      const binding = expectedBinding();
+      if (!binding) return fail("Call identify_persona and join_room first.");
+      if (sharedCodexConnection) return fail("Multiple Codex threads share this connection. Use a dedicated Agent Chat connection for nudges.");
+      const thread = codexThread(extra._meta?.threadId);
+      if (!thread || !ownerLeaseTimer) return fail("One-time nudges need Codex CLI thread metadata and a local database. Use get_watcher_command or my_mentions instead.");
+      const current = nudges.get(room_id);
+      if (action !== "arm") {
+        if (from_agents || min_senders !== undefined || reply_to_seq !== undefined) return fail("Only arm accepts sender and reply filters.");
+        if (action === "cancel" && !operation_id) return fail("Cancel requires the original operation_id. Check status first.");
+        if (operation_id && operation_id !== current?.once?.operation_id) return fail("That operation is not the current one-time nudge for this room. Check status without operation_id.");
+        if (!current?.once) return ok({ room_id, status: "off", recurring: !!current });
+        if (action === "cancel" && current.status === "armed") current.status = "cancelled";
+        return ok(onceResult(room_id, current));
+      }
+      if (!operation_id) return fail("Arm requires a fresh operation_id. Reuse it only for an identical retry.");
+      const senders = [...(from_agents ?? [])].sort();
+      const minimum = min_senders ?? 1;
+      if (new Set(senders).size !== senders.length || senders.includes(binding.agentId)) {
+        return fail("Use distinct from_agents and exclude yourself.");
+      }
+      if (minimum > Math.max(1, senders.length)) return fail("For min_senders above 1, list at least that many distinct from_agents.");
+      if (current?.once?.operation_id === operation_id) {
+        const prior = current.once;
+        if (prior.min_senders !== minimum || prior.reply_to_seq !== reply_to_seq ||
+            JSON.stringify(prior.from_agents) !== JSON.stringify(senders)) {
+          return fail("This operation_id already has different conditions. Check status before arming a new wait.");
+        }
+        return ok(onceResult(room_id, current));
+      }
+      if (usedNudgeIds.has(operation_id)) return fail("This operation_id was already used. It cannot rearm a previous wait.");
+      if (current && !current.once) return fail("Recurring notices are on. Rejoin this room with codex_nudges:false before arming a one-time nudge.");
+      if (current && ["armed", "sending"].includes(current.status)) return fail("A nudge is already active. Check status before cancelling or replacing it.");
+      if (usedNudgeIds.size >= 4096) return fail("This connection reached its one-time operation limit. Use the room watcher.");
+      const nudge: Nudge = {
+        thread, after: 0, status: "armed",
+        once: { operation_id, from_agents: senders, min_senders: minimum, reply_to_seq, matches: new Map() },
+      };
+      probeOnce(room_id, binding, nudge, true);
+      if (nudge.status === "unavailable") return fail("Join this room with a live persona before arming a nudge.");
+      usedNudgeIds.add(operation_id);
+      nudges.set(room_id, nudge);
+      return ok(onceResult(room_id, nudge));
     } catch (e) {
       return failFrom(e);
     }
@@ -1924,6 +2083,7 @@ server.registerTool(
         room_description: roomRow.description,
         role: store.getRole(session.roomId, agentId),
         codex_nudges: nudges.get(session.roomId)?.status ?? "off",
+        nudge_mode: nudges.get(session.roomId)?.once ? "once" : nudges.has(session.roomId) ? "recurring" : "off",
         last_read_seq: cur?.last_read_seq ?? 0,
         unread: store.unreadCount(
           session.roomId,

@@ -1,0 +1,204 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { expect, test } from "vitest";
+import { ChatStore } from "../dist/db.js";
+import { mkMember, mkRoom } from "./persona-helpers.mjs";
+
+const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+const tick = () => new Promise(resolve => setTimeout(resolve, 2300));
+
+// The child sees only the fixture executable. A failing test must never
+// fall through to a real conversation, even with Codex installed locally.
+async function fixture(run, clientName = "codex-mcp-client") {
+  const dir = mkdtempSync(join(tmpdir(), "chat-once-"));
+  const file = join(dir, "test.db"), log = join(dir, "commands");
+  const store = new ChatStore(file);
+  const client = new Client({ name: clientName, version: "1" });
+  try {
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "codex"), [
+      "#!/bin/sh", 'printf "%s\\n" "$@" >> "$LOG"',
+      'if [ -f "$LOG.fail" ]; then exit 1; fi',
+    ].join("\n") + "\n", { mode: 0o700 });
+    const room = mkRoom(store, "private-topic").id;
+    for (const id of ["alice", "bob", "carol"]) mkMember(store, room, id);
+    const thread = randomUUID();
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [server], stderr: "pipe",
+      env: { AGENT_CHAT_DB: file, AGENT_CHAT_VIEWER: "off", HOME: dir, LOG: log, PATH: dir, CODEX_THREAD_ID: randomUUID() },
+    }));
+    async function raw(name, args, meta = { threadId: thread }) {
+      return client.callTool({ name, arguments: args, _meta: meta });
+    }
+    async function call(name, args = {}) {
+      const response = await raw(name, args);
+      expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+      return JSON.parse(response.content[0].text);
+    }
+    const agent = (await call("identify_persona", { brand: "test", model: "worker", version: "1" })).agent_id;
+    await call("join_room", { room });
+    const once = (args = {}) => call("nudge_me_once", { room_id: room, action: "status", ...args });
+    const post = (author, to = [agent], reply = null) =>
+      store.postMessage(room, author, "private-content", "text", to, reply, null).seq;
+    const commands = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+    await run({ client, store, room, thread, agent, post, call, raw, once, commands, log });
+  } finally {
+    await client.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const withQueue = test.skipIf(process.platform === "win32");
+
+withQueue("a direct reply from each reviewer queues one fixed notice in the original thread", async () => {
+  await fixture(async ({ client, store, room, thread, agent, post, call, raw, once, commands }) => {
+    const tool = (await client.listTools()).tools.find(t => t.name === "nudge_me_once");
+    expect(tool.inputSchema.additionalProperties).toBe(false);
+    expect(tool.description).toContain("paid turn");
+    const guidance = (await call("join_room", { room })).next;
+    expect(guidance).toMatch(/^to read only messages addressed to you.*my_mentions.*nudge_me_once/);
+    const parent = post(agent, ["alice", "bob"]);
+    const other = post(agent, ["bob"]);
+    const early = post("alice", null, parent);
+    const arm = { action: "arm", operation_id: "private-request", from_agents: ["alice", "bob"], min_senders: 2, reply_to_seq: parent };
+    expect(await once(arm)).toMatchObject({ status: "armed", matches: [{ agent_id: "alice", seq: early }] });
+    const latest = post("alice", null, parent);
+    post("bob");
+    post("bob", null, other);
+    post("carol", null, parent);
+    const broadcast = post("bob", null);
+    await expect.poll(async () => (await once()).checked_through_seq, { timeout: 5000 }).toBe(broadcast);
+    expect(await once(arm)).toMatchObject({ status: "armed", matches: [{ agent_id: "alice", seq: latest }] });
+    expect(commands()).toEqual([]);
+    const cursor = store.getCursor(room, agent);
+    expect((await raw("join_room", { room, codex_nudges: true })).isError).toBe(true);
+    const another = mkRoom(store, "different").id;
+    await call("join_room", { room: another });
+    const reply = post("bob", ["carol"], parent);
+    post("carol", null);
+    await expect.poll(async () => (await once()).status, { timeout: 5000 }).toBe("queued");
+    const result = await once({ ...arm, from_agents: ["bob", "alice"] });
+    expect(result.matches).toEqual([{ agent_id: "alice", seq: latest }, { agent_id: "bob", seq: reply }]);
+    expect(result.status).toBe("queued");
+    expect(store.getCursor(room, agent)).toEqual(cursor);
+    expect((await call("whoami")).room_id).toBe(another);
+    post("bob", null, parent);
+    await tick();
+    expect(commands()).toEqual(["queue", "--thread", thread, "--message",
+      expect.stringContaining("Automated notice from AI Chat MCP."), "--resume"]);
+    expect(commands()[4]).toContain("room " + room);
+    expect(commands()[4]).not.toMatch(/private|alice|bob|carol/);
+    expect(JSON.stringify(result)).not.toContain(thread);
+  });
+});
+
+withQueue("handles a message that beat enrollment and keeps reads separate from contributions", async () => {
+  await fixture(async ({ room, store, agent, post, once, commands }) => {
+    const parent = post(agent, ["alice", "bob"]);
+    const early = post("alice", null, parent);
+    const before = store.getCursor(room, agent).last_read_seq;
+    expect(before).toBeLessThan(early);
+    expect(await once({ action: "arm", operation_id: "early" })).toMatchObject({
+      status: "ready", matches: [{ agent_id: "alice", seq: early }],
+    });
+    expect(store.getCursor(room, agent).last_read_seq).toBe(before);
+    store.markRead(room, agent, early);
+    expect((await once({ action: "arm", operation_id: "read", reply_to_seq: parent })).status).toBe("already_read");
+    const q = { action: "arm", operation_id: "both", reply_to_seq: parent, min_senders: 2, from_agents: ["alice", "bob", "carol"] };
+    expect(await once(q)).toMatchObject({ status: "armed", matches: [{ agent_id: "alice", seq: early }] });
+    await tick();
+    expect(commands()).toEqual([]);
+    post("bob", null, parent);
+    await expect.poll(async () => (await once()).status, { timeout: 5000 }).toBe("queued");
+    expect(commands()).toHaveLength(6);
+  });
+});
+
+withQueue("validates the recipient and conditions, fences retries and never replaces a different arm", async () => {
+  await fixture(async ({ store, room, agent, raw, call, post, once, commands }) => {
+    const arm = { room_id: room, action: "arm", operation_id: "a", from_agents: ["alice"] };
+    const reject = async (options, meta) =>
+      expect((await raw("nudge_me_once", { ...arm, ...options }, meta)).isError).toBe(true);
+    await reject({}, {});
+    await reject({}, { threadId: "named-thread" });
+    await reject({ thread_id: randomUUID() });
+    await reject({ from_agents: [agent] });
+    await reject({ from_agents: ["alice", "alice"] });
+    await reject({ from_agents: ["missing"] });
+    await reject({ from_agents: ["alice\u0000bob"] });
+    await reject({ room_id: mkRoom(store, "not joined").id });
+    await reject({ min_senders: 2 });
+    await reject({ reply_to_seq: post("alice", null) });
+    await reject({ operation_id: "" });
+    await reject({ operation_id: "\ud800" });
+    expect((await once()).status).toBe("off");
+    await call("join_room", { room, codex_nudges: true });
+    await reject({});
+    await call("join_room", { room, codex_nudges: false });
+    expect((await once(arm)).status).toBe("armed");
+    expect((await raw("nudge_me_once", { room_id: room, action: "cancel", operation_id: " a " })).isError).toBe(true);
+    expect((await once()).status).toBe("armed");
+    await reject({ from_agents: ["carol"] });
+    await reject({ operation_id: "b" });
+    expect((await once({ action: "cancel", operation_id: "a" })).status).toBe("cancelled");
+    expect((await once(arm)).status).toBe("cancelled");
+    expect((await once({ ...arm, operation_id: "b" })).status).toBe("armed");
+    await reject({});
+    expect((await raw("nudge_me_once", { room_id: room, action: "cancel", operation_id: "a" })).isError).toBe(true);
+    expect((await call("whoami")).nudge_mode).toBe("once");
+    await call("leave_room");
+    await call("join_room", { room });
+    await reject({ operation_id: "b" });
+    post("alice");
+    await tick();
+    expect(commands()).toEqual([]);
+  });
+});
+
+withQueue("another Codex conversation on the same connection disables future dispatches", async () => {
+  await fixture(async ({ room, once, raw, post, commands }) => {
+    const arm = { action: "arm", operation_id: "same", room_id: room };
+    expect((await once(arm)).status).toBe("armed");
+    await raw("whoami", {}, { threadId: randomUUID() });
+    post("alice");
+    expect((await raw("nudge_me_once", arm)).isError).toBe(true);
+    await tick();
+    expect(commands()).toEqual([]);
+  });
+});
+
+withQueue("an unconfirmed launch stays terminal, even after a new mention or an identical retry", async () => {
+  await fixture(async ({ store, room, agent, once, post, commands, log }) => {
+    writeFileSync(log + ".fail", "");
+    const arm = { action: "arm", operation_id: "attempt", from_agents: ["alice"] };
+    expect((await once(arm)).status).toBe("armed");
+    post("bob");
+    post(agent, ["alice"]);
+    post("alice", null);
+    await tick();
+    expect(commands()).toEqual([]);
+    post("alice");
+    await expect.poll(async () => (await once()).status, { timeout: 5000 }).toBe("unconfirmed");
+    expect((await once(arm)).status).toBe("unconfirmed");
+    post("alice");
+    await tick();
+    expect(commands()).toHaveLength(6);
+    expect(store.myMentions(agent, 10).messages).toHaveLength(3);
+    expect(store.getCursor(room, agent).last_read_seq).toBe(0);
+  });
+});
+
+test("clients without Codex metadata cannot set a destination", async () => {
+  await fixture(async ({ room, raw, commands }) => {
+    const reply = await raw("nudge_me_once", { action: "arm", room_id: room, operation_id: "x" });
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toContain("get_watcher_command");
+    expect(commands()).toEqual([]);
+  }, "other-host");
+});

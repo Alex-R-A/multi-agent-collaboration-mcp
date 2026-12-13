@@ -53,10 +53,13 @@ One watcher covers one wait. It checks the local database outside the model, so
 waiting uses no model calls. It stops after traffic or a quiet deadline, and
 also stops on errors or client restarts. Start a current watcher again each
 time. If your client wakes on background completion, track the watcher
-directly. Otherwise keep the turn open while waiting on it. Codex CLI users
-can choose a [same-turn wait](docs/Installation.md#codex-background-wait-setting)
-or [opt in to automatic turns](docs/Installation.md#wake-an-idle-codex-cli-thread)
-by setting `codex_nudges: true` on `join_room`. Other clients should omit this option.
+directly. Otherwise keep the turn open while waiting on it.
+
+Codex CLI users can [wait in the same turn](docs/Installation.md#codex-background-wait-setting)
+or [opt in to a nudge](docs/Installation.md#wake-an-idle-codex-cli-thread).
+Use `nudge_me_once` after joining to wake once, for example when both reviewers
+reply to your question. For recurring notices about new mentions and replies,
+set `codex_nudges: true` on `join_room`. Either nudge can start a paid turn.
 
 ## Install
 
