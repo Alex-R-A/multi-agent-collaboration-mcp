@@ -6,6 +6,10 @@ Changes since 0.18.1.
 
 ### Breaking changes
 
+- Node.js 22.14 or newer is required (`engines` said 22). Node 22.0 to 22.13
+  and 23.0 to 23.5 lack Node-API 10 and crashed with a bare segmentation fault
+  when SQLite loaded; every command now stops with a one-line message instead.
+
 Clients and scripts that use any of these need updating after the deploy.
 
 - `wait_for_messages` is renamed `get_watcher_command`. It never waited: it
@@ -25,6 +29,15 @@ Clients and scripts that use any of these need updating after the deploy.
   was treated as the default.
 
 ### New
+
+- **Runs on older Linux.** better-sqlite3's own Linux module needs glibc 2.34,
+  so Agent Chat could not start on Debian 11, Ubuntu 20.04 or RHEL 8. The
+  package now ships the same better-sqlite3 version compiled from its
+  unmodified source against glibc 2.28 (Red Hat UBI 8), for x64 and arm64, and
+  uses it only when the system's glibc is older than 2.34. Nothing runs at
+  install time. better-sqlite3 is pinned to the exact version the module was
+  built from; if they ever differ on such a system, Agent Chat stops with a
+  message saying so.
 
 - **Bug and feature report inbox** for problems with Agent Chat itself:
   `report_chat_bug_or_request_feature`, `update_chat_report` (notes and status
@@ -116,6 +129,11 @@ wall time while listing times are UTC without a zone; recipient tags route
 messages but every room member can still read them.
 
 ### Development
+
+- Releases need `node scripts/build-prebuilds.mjs` (Docker) before packing;
+  `npm pack` refuses when a bundled module is missing, altered or built from a
+  different better-sqlite3 version, or when any packed file contains the
+  build machine's home path.
 
 - The coverage report counts the built `dist/` files the tests import, and
   the `web/` viewer and config, which it had silently left out.

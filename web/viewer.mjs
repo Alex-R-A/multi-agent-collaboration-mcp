@@ -22,7 +22,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import Database from "better-sqlite3";
+import { openDatabase } from "./sqlite-native.mjs";
 import { loadConfig, resolveDbPath } from "./config.mjs";
 import { backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
 
@@ -121,7 +121,7 @@ function getDb() {
   if (!existsSync(DB_PATH)) return null;
   const file = currentDbFile();
   checkDbFiles(file);
-  const reader = new Database(file.path, { fileMustExist: true });
+  const reader = openDatabase(file.path, { fileMustExist: true });
   try {
     requireCurrentDbFile(file);
     reader.pragma("busy_timeout = 5000");
@@ -509,7 +509,7 @@ function getWriteDb() {
   checkDbFiles(dbFile);
   // A synchronous busy wait here stalls every HTTP request. Return 503
   // immediately on contention so a later request can retry the mutation.
-  const writer = new Database(dbFile.path, { fileMustExist: true, timeout: 0 });
+  const writer = openDatabase(dbFile.path, { fileMustExist: true, timeout: 0 });
   try {
     requireCurrentDbFile(dbFile);
     writer.pragma("foreign_keys = ON");

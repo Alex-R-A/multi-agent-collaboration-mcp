@@ -4,6 +4,14 @@
 // so this is for watching when no agent is connected.
 import { existsSync } from "node:fs";
 import { startViewer, viewerDbPath, viewerPort } from "./viewer.mjs";
+import { requireNodeApi } from "./sqlite-native.mjs";
+
+try {
+  requireNodeApi();
+} catch (error) {
+  console.error(`agent-chat viewer: ${error.message}`);
+  process.exit(1);
+}
 
 try {
   const { port } = await startViewer({ port: viewerPort() });

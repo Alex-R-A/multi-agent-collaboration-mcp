@@ -243,3 +243,38 @@ if (stepsPassed) {
 if (existsSync(stagingDist)) {
   rmSync(stagingDist, { recursive: true, force: true });
 }
+
+// Packing only (npm pack / npm publish), after the build above: refuse a
+// package whose bundled SQLite modules are missing, altered or built for a
+// different better-sqlite3, and one that contains this machine's home path
+// (a generated file once published its owner's username and folders).
+if (
+  process.exitCode === undefined &&
+  (process.env.npm_command === "pack" || process.env.npm_command === "publish")
+) {
+  const { checkPrebuilds } = await import("./build-prebuilds.mjs");
+  const problems = checkPrebuilds();
+  const { readdirSync, readFileSync, statSync } = await import("node:fs");
+  const { homedir } = await import("node:os");
+  const { relative } = await import("node:path");
+  const home = homedir();
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const roots = [...manifest.files, "package.json", "README.md"];
+  const walk = (path) =>
+    statSync(path).isDirectory()
+      ? readdirSync(path).flatMap((name) => walk(join(path, name)))
+      : [path];
+  for (const entry of roots) {
+    const path = join(root, entry);
+    if (!existsSync(path)) continue;
+    for (const file of walk(path)) {
+      if (readFileSync(file).includes(home)) {
+        problems.push(`${relative(root, file)} contains this machine's home path`);
+      }
+    }
+  }
+  if (problems.length > 0) {
+    process.stderr.write(`pack refused: ${problems.join("; ")}\n`);
+    process.exitCode = 1;
+  }
+}

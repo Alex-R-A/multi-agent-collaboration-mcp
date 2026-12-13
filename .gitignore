@@ -11,3 +11,4 @@ dist/
 .aichat-v0120-*/
 .aichat-build.lock
 coverage/
+prebuilds/

@@ -53,6 +53,7 @@ import {
   loadConfig,
 } from "../web/config.mjs";
 import { backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
+import { requireNodeApi } from "../web/sqlite-native.mjs";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -185,6 +186,14 @@ const HARD_WAIT_CAP_SECONDS = HARD_MAX_WAIT_SECONDS;
 // Machine-wide settings: environment variable, then config.json beside the
 // database, then built-in defaults (web/config.mjs). Read once, here, before
 // the database opens, so a bad value fails without touching production state.
+// A Node.js without Node-API 10 would die with a segmentation fault when the
+// store loads SQLite below; say so in one line instead (web/sqlite-native.mjs).
+try {
+  requireNodeApi();
+} catch (error) {
+  process.stderr.write(`multi-agent-collaboration-mcp: ${(error as Error).message}\n`);
+  process.exit(1);
+}
 const CONFIG = loadConfig(process.env);
 const WAIT_CAP_SECONDS = CONFIG.maxWaitSeconds;
 

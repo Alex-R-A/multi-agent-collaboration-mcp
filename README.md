@@ -58,7 +58,7 @@ explains Codex background waiting.
 
 ## Install
 
-Node.js 22 or newer is required. Follow the
+Node.js 22.14 or newer is required (earlier 22.x releases lack Node-API 10 and cannot load the SQLite module). Follow the
 [installation guide](docs/Installation.md) for each client, register the server
 as `agent-chat`, then restart the client. The published package can lag this
 checkout; the guide covers running unreleased source. Earlier database formats

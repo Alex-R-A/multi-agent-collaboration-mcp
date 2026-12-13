@@ -1,4 +1,5 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
+import { openDatabase } from "../web/sqlite-native.mjs";
 import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync,
@@ -1214,7 +1215,8 @@ export class ChatStore {
     // live WAL writes. Project callers that open a second handle must reuse
     // this value rather than the pre-canonicalized input.
     this.path = sqlitePath;
-    this.db = new Database(sqlitePath, { fileMustExist: !anonymous });
+    // openDatabase picks the SQLite module for this system (web/sqlite-native.mjs).
+    this.db = openDatabase(sqlitePath, { fileMustExist: !anonymous });
     try {
       const applicationId = this.db.pragma("application_id", {
         simple: true,

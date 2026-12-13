@@ -2,7 +2,8 @@
 // One bounded watcher: hold one SQLite connection and run one indexed LIMIT 1
 // probe after each sleep. No shell loop, subprocesses, temp output, counts, or
 // grouping. A hit identifies one room; catch_up does the actual read.
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
+import { openDatabase } from "../web/sqlite-native.mjs";
 import {
   closeSync,
   constants,
@@ -491,7 +492,7 @@ try {
     );
   }
 
-  database = new Database(path, { fileMustExist: true });
+  database = openDatabase(path, { fileMustExist: true });
   database.pragma("busy_timeout = 2000");
   // A GENERATED runtime watcher -- one this server's get_watcher_command handed
   // out, identified by carrying the paired owner PID and token -- refreshes its

@@ -19,6 +19,7 @@
   "main": "dist/index.js",
   "files": [
     "dist",
+    "prebuilds",
     "docs/AI Team Playbook.md",
     "docs/Installation.md",
     "docs/LLM Assignee Operating Guide.md",
@@ -41,11 +42,11 @@
     "postcoverage:v8": "node scripts/prepare.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.14.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "better-sqlite3": "^13.2.0",
+    "better-sqlite3": "13.2.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

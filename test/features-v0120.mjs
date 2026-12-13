@@ -12,6 +12,7 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -555,6 +556,11 @@ const mcpFixtureRun = (async () => {
   // dist/index.js imports ../web/config.mjs (settings shared with the viewer),
   // as in the repo and the published package, so stage web/ beside it too.
   cpSync(join(ROOT, "web"), join(stageRoot, "web"), { recursive: true });
+  // web/sqlite-native.mjs loads prebuilds/ on a glibc older than 2.34, as the
+  // package ships it beside dist/ and web/.
+  if (existsSync(join(ROOT, "prebuilds"))) {
+    cpSync(join(ROOT, "prebuilds"), join(stageRoot, "prebuilds"), { recursive: true });
+  }
   const child = spawn("node", [join(stageRoot, "dist", "index.js")], {
     env: { ...process.env, AGENT_CHAT_DB: DB },
     stdio: ["pipe", "pipe", "ignore"],

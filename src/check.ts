@@ -14,7 +14,7 @@
 // process asks. It still refuses an explicitly named identity that is unknown
 // or terminally retired, because there is no meaningful answer for those. The
 // watcher that speaks FOR a process is poller.ts.
-import Database from "better-sqlite3";
+import { openDatabase } from "../web/sqlite-native.mjs";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -146,7 +146,7 @@ try {
   // Read-write open (not readonly): readonly connections to a WAL database fail
   // when the -wal/-shm sidecars are absent. query_only enforces the read-only
   // contract structurally instead of by convention.
-  const db = new Database(checkedDatabasePath(path), { fileMustExist: true });
+  const db = openDatabase(checkedDatabasePath(path), { fileMustExist: true });
   db.pragma("busy_timeout = 2000");
   db.pragma("query_only = ON");
 

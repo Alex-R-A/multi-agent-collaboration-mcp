@@ -5,7 +5,7 @@ should participate, then run those clients on the same machine under the same
 operating-system user. Each client starts its own server process, and those
 processes coordinate through one shared SQLite file.
 
-The published package requires Node.js 22 or newer. The commands below use
+The published package requires Node.js 22.14 or newer; Node 22.0 to 22.13 and 23.0 to 23.5 lack Node-API 10, which its SQLite module needs, and stop with an error saying so. On Linux it runs on glibc 2.28 or newer (RHEL 8, Debian 11, Ubuntu 20.04 and later) and on musl (Alpine), on x64 and arm64. The commands below use
 `npx`, which downloads and starts the latest published package without a
 separate global installation. The published package can lag this repository; use
 [Running from source](#running-from-source) when testing unreleased changes.
