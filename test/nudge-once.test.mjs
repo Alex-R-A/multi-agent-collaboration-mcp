@@ -99,14 +99,25 @@ withQueue("a direct reply from each reviewer queues one fixed notice in the orig
 });
 
 withQueue("handles a message that beat enrollment and keeps reads separate from contributions", async () => {
-  await fixture(async ({ room, store, agent, post, once, commands }) => {
+  await fixture(async ({ room, store, agent, post, once, commands, call, client }) => {
+    const { tools } = await client.listTools();
+    const nudge = tools.find(t => t.name === "nudge_me_once");
+    expect(nudge.description).toMatch(/ready.*no notice was queued or will follow/);
+    expect(nudge.description).toContain("get_message({room: room_id, seq: match.seq})");
+    expect(nudge.inputSchema.properties.action.description).toContain("If the ID changed, skip cancellation");
+    expect(tools.find(t => t.name === "my_mentions").description).toContain("Filter each page of results by room_id");
     const parent = post(agent, ["alice", "bob"]);
     const early = post("alice", null, parent);
     const before = store.getCursor(room, agent).last_read_seq;
     expect(before).toBeLessThan(early);
-    expect(await once({ action: "arm", operation_id: "early" })).toMatchObject({
+    const ready = await once({ action: "arm", operation_id: "early" });
+    expect(ready).toMatchObject({
       status: "ready", matches: [{ agent_id: "alice", seq: early }],
     });
+    const message = await call("get_message", { room: ready.room_id, seq: ready.matches[0].seq });
+    expect(message.content).toBe("private-content");
+    const inbox = await call("my_mentions", {});
+    expect(inbox.messages.filter(m => m.room_id === room).map(m => m.seq)).toEqual([early]);
     expect(store.getCursor(room, agent).last_read_seq).toBe(before);
     store.markRead(room, agent, early);
     expect((await once({ action: "arm", operation_id: "read", reply_to_seq: parent })).status).toBe("already_read");
@@ -150,7 +161,10 @@ withQueue("validates the recipient and conditions, fences retries and never repl
     expect((await once(arm)).status).toBe("cancelled");
     expect((await once({ ...arm, operation_id: "b" })).status).toBe("armed");
     await reject({});
-    expect((await raw("nudge_me_once", { room_id: room, action: "cancel", operation_id: "a" })).isError).toBe(true);
+    const stale = await raw("nudge_me_once", { room_id: room, action: "cancel", operation_id: "a" });
+    expect(stale.isError).toBe(true);
+    expect(stale.content[0].text).toContain("Do not cancel a replacement wait");
+    expect(await once()).toMatchObject({ operation_id: "b", status: "armed" });
     expect((await call("whoami")).nudge_mode).toBe("once");
     await call("leave_room");
     await call("join_room", { room });
@@ -194,11 +208,19 @@ withQueue("an unconfirmed launch stays terminal, even after a new mention or an 
   });
 });
 
-test("clients without Codex metadata cannot set a destination", async () => {
-  await fixture(async ({ room, raw, commands }) => {
+test("clients without Codex metadata can get a directed watcher but cannot set a nudge destination", async () => {
+  await fixture(async ({ room, raw, commands, client }) => {
     const reply = await raw("nudge_me_once", { action: "arm", room_id: room, operation_id: "x" });
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toContain("get_watcher_command");
+    const watcher = (await client.listTools()).tools.find(t => t.name === "get_watcher_command");
+    expect(watcher.description).toContain("No Codex thread metadata required");
+    const command = await raw("get_watcher_command", { room, mentions_only: true }, {});
+    expect(command.isError).not.toBe(true);
+    const { args } = JSON.parse(command.content[0].text).poller_launch;
+    expect(args).toContain("--mentions-only");
+    expect(args).toContain("--room");
+    expect(args[args.indexOf("--room") + 1]).toBe(String(room));
     expect(commands()).toEqual([]);
   }, "other-host");
 });

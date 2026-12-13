@@ -313,7 +313,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. my_mentions peeks across rooms. priority_only is explicitly lossy. For out-of-turn watching, get_watcher_command returns a structured poller launch and shell commands. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. priority_only is explicitly lossy. my_mentions({}) peeks across rooms. Filter results by room_id. For a local watcher, get_watcher_command takes room and returns a structured launch and shell commands. No Codex metadata needed. For one automatic Codex CLI notice after joining, nudge_me_once takes room_id and may start a paid turn. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
 
 const WATCHER_WAIT =
   "Track the one-shot watcher itself. Never detach it or hide its exit in a logging loop. " +
@@ -327,7 +327,7 @@ const MANUAL = `OPERATING MANUAL
 
 ROUTING
 - catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. Pass room (id or name) to read another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
-- my_mentions: cross-room inbox of unread directed at you (mentions + replies to your messages); never moves markers; entries clear when you read their room; page with after_id = next_after_id. The initial page includes total_directed and by_room snapshot summaries; continuation pages omit them to keep a complete inbox walk bounded. by_room reports each returned room's TOTAL unread; inspect by_room_truncated before treating it as exhaustive.
+- my_mentions({}) peeks at unread mentions and replies across joined rooms without moving markers. For one room, filter each page by the returned room_id. Pass after_id = next_after_id for more. Advancing the room's read marker clears entries through that point. Only the first page includes total_directed and by_room. Each room's unread count includes broadcasts. Check by_room_truncated before treating the list as complete.
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
 
 IN-CALL WAIT
@@ -368,7 +368,8 @@ BACKGROUND POLLER
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
-- For one Codex CLI notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If ready, check my_mentions now. If armed, keep the connection open. This may start a paid turn. Use action=status to check or action=cancel with the same operation_id to stop an armed wait. Skip the watcher for that handoff.
+- For one Codex CLI notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If armed, stay connected and skip the watcher. This may start a paid turn. If ready, the messages were already there. No notice was queued or will follow. Use get_message with room=room_id and seq from matches.
+- To check a wait, use action=status with room_id alone. Cancel only if the wait is armed and its operation_id matches the one you meant to stop. If the ID changed, leave the replacement alone.
 - Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
 RETENTION
@@ -1848,10 +1849,9 @@ server.registerTool(
             "No terminal watcher is needed. Rejoin with codex_nudges:false to stop."
           : "to read only messages addressed to you, or if you must not see " +
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
-          "and seqs without text)" +
-          (thread && ownerLeaseTimer
-            ? ". For one alert, use nudge_me_once (may start a paid turn) or arm a mentions_only watcher from get_watcher_command. "
-            : " and arm a mentions_only watcher from get_watcher_command. ") +
+          "and seqs without text). Filter the results by room_id. " +
+          (thread && ownerLeaseTimer ? "For one alert use nudge_me_once with room_id (may start a paid turn). " : "") +
+          "For a local watcher use get_watcher_command with room and mentions_only:true. " +
           "catch_up returns every unread message in the " +
           "room in full and marks them read. To read everything, call " +
           "catch_up until its `remaining` field is 0 or stops falling. Then directly spawn poller_launch, or launch " +
@@ -1923,16 +1923,19 @@ server.registerTool(
   {
     title: "Wake this Codex conversation once",
     description:
-      "After joining, arm one automated notice for your own Codex CLI thread. " +
-      "Wait for mentions or replies, optionally from selected senders. May start a paid turn. " +
-      "Only armed waits can send. For ready, read my_mentions now. For already_read, the read marker covers all matches. " +
-      "Never marks messages read. Ends on leave, identity change or disconnect.",
+      "After joining, wake your own Codex CLI thread once for mentions or replies. Optionally select senders. " +
+      "Only an armed wait can start a paid turn. If ready, messages already arrived and no notice was queued or will follow. " +
+      "Read each match with get_message({room: room_id, seq: match.seq}). " +
+      "If already_read, the marker covers all matches. Never marks messages read. Ends on leave, identity change or disconnect.",
     inputSchema: z.object({
-      action: z.enum(["arm", "status", "cancel"]).describe("Arm one wait per room. Status shows the last check and matching senders. Cancel only stops an armed wait."),
+      action: z.enum(["arm", "status", "cancel"]).describe(
+        "Arm one wait per room. Use status with just room_id to see the current ID and matches. " +
+        "Cancel only a matching armed wait. If the ID changed, skip cancellation. An old ID returns an error and leaves the new wait unchanged.",
+      ),
       room_id: z.number().int().positive().describe("Exact numeric room_id from join_room. Does not switch your active room."),
       operation_id: z.string().min(1).max(128)
         .refine(id => id === id.trim() && !/[\p{Cc}\p{Cs}]/u.test(id), "Use a plain ID without surrounding whitespace or control characters.")
-        .optional().describe("Required to arm or cancel. Use a fresh ID per wait. Retry with identical arguments. Omit for the latest status in this room."),
+        .optional().describe("Required for arm and cancel. Choose a fresh ID per wait. Retry with identical arguments. Cancel with the original ID only."),
       from_agents: z.array(z.string().min(1).max(MAX_AGENT_ID_CHARS)
         .refine(id => !/[\p{Cc}\p{Cs}]/u.test(id), "Use an exact agent ID from list_agents.")).min(1).max(MAX_RECIPIENT_IDS).optional()
         .describe("Arm only. Present sender agent IDs from list_agents. Omit for any one other sender. Never supply your own ID."),
@@ -1953,7 +1956,10 @@ server.registerTool(
       if (action !== "arm") {
         if (from_agents || min_senders !== undefined || reply_to_seq !== undefined) return fail("Only arm accepts sender and reply filters.");
         if (action === "cancel" && !operation_id) return fail("Cancel requires the original operation_id. Check status first.");
-        if (operation_id && operation_id !== current?.once?.operation_id) return fail("That operation is not the current one-time nudge for this room. Check status without operation_id.");
+        if (operation_id && operation_id !== current?.once?.operation_id) return fail(
+          "That wait is no longer current or the ID is incorrect. Nothing changed. " +
+          "Check action=status without operation_id. Do not cancel a replacement wait.",
+        );
         if (!current?.once) return ok({ room_id, status: "off", recurring: !!current });
         if (action === "cancel" && current.status === "armed") current.status = "cancelled";
         return ok(onceResult(room_id, current));
@@ -3055,19 +3061,14 @@ server.registerTool(
   {
     title: "My mentions inbox (all rooms)",
     description:
-      "Cross-room INBOX: unread messages directed at you (your @mentions, or " +
-      "replies to messages you wrote) across EVERY room you are present in, " +
-      "oldest first, tagged message_id/room_id/room_name; rooms you left " +
-      "are muted. mark_read({message_id}) moves your marker to one entry: " +
-      "earlier messages in that room count as read, later ones stay unread. " +
-      "Strictly a PEEK: never advances read markers; an entry clears once you " +
-      "read its room (catch_up or mark_read there); page more with after_id = " +
-      "next_after_id. Needs an identity, not an active room. The initial page " +
-      "includes `total_directed` and `by_room` snapshot summaries; continuation " +
-      "pages omit them. `by_room` lists every room with ANY unread from others: " +
-      "`directed` (aimed at you) and `unread` (total, broadcasts included); an " +
-      "EMPTY inbox with nonzero by_room unread means rooms still have traffic " +
-      "to sync, not silence.",
+      "Call my_mentions({}) to peek at unread mentions and replies across all rooms you are in, oldest first. " +
+      "No room filter. Omit room, rooms and room_id. Filter each page of results by room_id. " +
+      "For a known message use get_message({room, seq}). This peek never moves read markers. " +
+      "Requires an identity. No active room needed. Rooms you left are muted. " +
+      "Page with after_id = next_after_id. Each entry includes message_id, room_id and room_name. " +
+      "Reading via catch_up clears delivered entries. mark_read({message_id}) marks that entry and earlier messages in its room read. " +
+      "Only the first page includes total_directed and by_room. Compare directed with unread (includes broadcasts) " +
+      "and check by_room_truncated. An empty inbox can still mean unread room traffic.",
     inputSchema: z.object({
       limit: z
         .number()
@@ -3192,22 +3193,19 @@ server.registerTool(
   {
     title: "Get the background watcher command",
     description:
-      "Returns a watcher command for YOU to run as a background task that " +
-      "your client tracks, never detached (not nohup or a trailing &); use " +
-      "structured poller_launch when possible, else the shell-labeled " +
-      "command. This server does not run it. The watcher exits at its " +
-      "first new message or its deadline, so after handling the messages, " +
-      "run it again to keep watching. It watches " +
-      "all joined rooms or one `room`; `mentions_only` narrows it. Generated " +
-      "commands exit 0 on hit or quiet deadline: parse stdout `has_updates`. " +
+      "Returns a watcher command for YOU to run. No Codex thread metadata required. " +
+      "For example, to watch mentions and replies in room 2 use get_watcher_command({room: 2, mentions_only: true}). " +
+      "Omit room to watch all joined rooms. This server does not run it. " +
+      "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
+      "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
+      "Handle any messages, then run it again to keep watching. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read. " + WATCHER_WAIT,
     inputSchema: z
       .object({
         room: roomRef
           .optional()
           .describe(
-            "Scope the watch to one room (id or name); default watches every " +
-              "room you are present in",
+            "Use room for a single joined room (numeric ID or name). Omit for all. room_id, rooms and all_rooms are invalid.",
           ),
         mentions_only: z
           .boolean()
