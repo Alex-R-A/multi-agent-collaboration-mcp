@@ -1,8 +1,8 @@
 # Release Notes
 
-## Unreleased (planned 0.19.0)
+## 0.19.0
 
-Changes since 0.18.1. The version number is not bumped yet.
+Changes since 0.18.1.
 
 ### Breaking changes
 
