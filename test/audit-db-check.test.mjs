@@ -212,6 +212,48 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a second ChatStore in one process does not drop the first one's -shm locks",
+  () => {
+    // checkedDatabasePath used to open and close the -shm sidecar. POSIX locks
+    // belong to the process, so that close dropped the -shm locks of every
+    // connection this process already had; a fresh reader in another process
+    // then failed with SQLITE_PROTOCOL while a writer here held the lock.
+    const dir = mkdtempSync(join(tmpdir(), "aichat-shm-locks-"));
+    try {
+      const first = new ChatStore(join(dir, "chat.db"));
+      const second = new ChatStore(first.path);
+      const holder = new Database(first.path);
+      holder.exec("BEGIN IMMEDIATE");
+      try {
+        const reader = spawnSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            `import Database from ${JSON.stringify(new URL("../node_modules/better-sqlite3/lib/index.js", import.meta.url).href)};
+             const d = new Database(process.argv[1], { fileMustExist: true });
+             d.pragma("busy_timeout = 2000");
+             process.stdout.write(String(d.prepare("SELECT COUNT(*) AS c FROM rooms").get().c));`,
+            first.path,
+          ],
+          { encoding: "utf8", timeout: 10_000 },
+        );
+        expect(reader.stderr).toBe("");
+        expect(reader.status).toBe(0);
+        expect(reader.stdout).toBe("0");
+      } finally {
+        holder.exec("ROLLBACK");
+        holder.close();
+        second.close();
+        first.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "permission hardening does not drop a live writer's WAL locks",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "aichat-wal-locks-"));

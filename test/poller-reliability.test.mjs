@@ -204,6 +204,23 @@ test("heartbeat: no write attempt while recently seen; one when due; retried und
   expect(c.code).toBe(0);
   expect(attempts(c.stderr)).toBeGreaterThanOrEqual(2);
   expect(c.elapsedMs).toBeLessThan(9_000);
+  // A message waiting while another writer holds the lock (and the heartbeat
+  // is due) is still reported at once. This used to fail with
+  // SQLITE_PROTOCOL: opening a second ChatStore in this process dropped the
+  // first one's -shm locks (see audit-db-check).
+  touch(lease.path);
+  setSeen("2000-01-01 00:00:00");
+  const poster = new ChatStore(db);
+  const peer = poster.listAgents(quiet, 5).agents.find((a) => a.id !== me).id;
+  poster.postMessage(quiet, peer, "waiting under a held lock", "text", null, null, null);
+  poster.close();
+  holder.exec("BEGIN IMMEDIATE");
+  const detected = await run(30).done;
+  holder.exec("ROLLBACK");
+  expect(detected.stderr.replace(/heartbeat-attempt\n/g, "")).toBe("");
+  expect(detected.code).toBe(0);
+  expect(JSON.parse(detected.stdout).has_updates).toBe(true);
+  expect(detected.elapsedMs).toBeLessThan(2_000);
   holder.close();
   raw.close();
 }, 60_000);

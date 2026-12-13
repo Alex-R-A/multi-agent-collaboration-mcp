@@ -1056,6 +1056,7 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
   if (!named.isFile()) throw new Error("database path must be a regular file");
   const uid = process.getuid?.();
   const verifiedFds: number[] = [];
+  let shmToTighten: string | null = null;
   const fd = openSync(filename, CHECK_OPEN_FLAGS);
   verifiedFds.push(fd);
   try {
@@ -1093,6 +1094,18 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
       ) {
         throw new Error(`unsafe SQLite sidecar: ${sidecarPath}`);
       }
+      // NEVER open -shm here. SQLite keeps its POSIX locks on the -shm file,
+      // and those locks belong to the whole process: closing ANY descriptor on
+      // it drops them for every connection this process already has (a second
+      // ChatStore in one process, as tests and scripts do). Another process
+      // then believed the shared memory unused and failed with
+      // SQLITE_PROTOCOL, or could rebuild the index under live readers. The
+      // metadata check above (regular file, one link, owned by us) stands, and
+      // permissions are tightened by path after validation.
+      if (suffix === "-shm") {
+        shmToTighten = sidecarPath;
+        continue;
+      }
       const sidecarFd = openSync(sidecarPath, CHECK_OPEN_FLAGS);
       verifiedFds.push(sidecarFd);
       const openedSidecar = fstatSync(sidecarFd, { bigint: true });
@@ -1112,6 +1125,11 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
     for (const verifiedFd of verifiedFds) {
       try {
         fchmodSync(verifiedFd, 0o600);
+      } catch {}
+    }
+    if (shmToTighten !== null) {
+      try {
+        chmodSync(shmToTighten, 0o600);
       } catch {}
     }
   } finally {

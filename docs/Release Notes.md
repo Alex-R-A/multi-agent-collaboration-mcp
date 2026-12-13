@@ -87,6 +87,14 @@ Clients and scripts that use any of these need updating after the deploy.
 
 ### Fixes
 
+- Opening a second `ChatStore` in a process that already had one dropped the
+  first connection's SQLite locks on the `-shm` file: the database check
+  opened and closed `-shm`, and POSIX locks belong to the whole process.
+  Another process (a starting watcher, for example) then failed with
+  `SQLITE_PROTOCOL` while a writer held the lock. The MCP server, watcher and
+  `check` each open one store and were not affected; tests and scripts that
+  open two were. `-shm` is now checked by its metadata only.
+
 - A numeric `room_id` copied from a result into a `room` argument failed with
   an input error.
 - `viewer_url` could name a port held by an unrelated program or by a viewer

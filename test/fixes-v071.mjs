@@ -362,6 +362,14 @@ if (process.platform !== "win32") {
           if (value === dbPath + "-wal" || value === dbPath + "-shm") return;
           realFchmod(fd, mode);
         };
+        // -shm is tightened by path (opening it would drop this process's
+        // SQLite locks), so record that call too.
+        const realChmod = fs.chmodSync;
+        fs.chmodSync = (path, mode) => {
+          // checkedDatabasePath passes the canonical path (/var -> /private/var).
+          if (String(path).endsWith("/fault.db-shm")) { calls.push(dbPath + "-shm"); return; }
+          return realChmod(path, mode);
+        };
         syncBuiltinESMExports();
         const { ChatStore } = await import(process.env.TEST_DB_MODULE);
         const store = new ChatStore(dbPath);
