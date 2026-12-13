@@ -673,7 +673,11 @@
         border-radius: 6px;
         display: flow-root;
       }
-      .msg:hover, .msg:focus-within { background-color: #ffffff04; }
+      .msg.shaded { background-color: #ffffff0d; }
+      .msg.shaded + .msg.shaded { border-top-left-radius: 0; border-top-right-radius: 0; }
+      .msg.shaded:has(+ .msg.shaded) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+      .msg:hover, .msg:focus-within { background-color: #ffffff07; }
+      .msg.shaded:where(:hover, :focus-within) { background-color: #ffffff14; }
       .msg:not(.grouped)::before {
         content: attr(data-initial);
         position: absolute;
@@ -854,6 +858,7 @@
         background: var(--accent-soft);
         box-shadow: inset 2px 0 var(--accent);
       }
+      .msg.directed.shaded { background-color: #a893ff33; }
       .msg.directed .msg-meta::before {
         content: "To you";
         color: var(--accent);
@@ -931,9 +936,6 @@
       @keyframes wash {
         0% {
           background-color: var(--accent-soft);
-        }
-        100% {
-          background-color: transparent;
         }
       }
 
@@ -1837,7 +1839,15 @@
         return ((h >>> 0) % 12) * 30 + 15;
       }
 
-      function applyHue(node, m) {
+      function applyHue(node, m, previousRow) {
+        // Stripe speaker turns, even when a time gap or reply starts a new header.
+        node.dataset.sender = m.from;
+        if (previousRow) {
+          const sameSpeaker = previousRow.dataset.sender === m.from;
+          const shaded = previousRow.classList.contains("shaded");
+          node.classList.toggle("shaded", sameSpeaker ? shaded : !shaded);
+        }
+
         const h = hue(m.from);
         const name = m.is_human ? m.from.replace(/^human-/, "") : label(m);
         node.dataset.initial = (name || "?").trim().split(/\s+/, 2)
@@ -2748,7 +2758,7 @@
 
       // Build the DOM nodes for one message (day separator included when the
       // calendar day changes against `prev`).
-      function buildMsg(m, prev, fresh) {
+      function buildMsg(m, prev, fresh, previousRow) {
         const nodes = [];
         const d = parseUtc(m.at);
         const prevD = prev ? parseUtc(prev.at) : null;
@@ -2774,7 +2784,7 @@
           (fresh ? " fresh" : "") +
           (directedAtMe(m) ? " directed" : "");
         row.dataset.seq = m.seq;
-        applyHue(row, m);
+        applyHue(row, m, previousRow);
 
         const head = document.createElement("div");
         head.className = "msg-head";
@@ -2875,7 +2885,7 @@
         const frag = document.createDocumentFragment();
         let prev = null;
         for (const m of state.msgs) {
-          for (const n of buildMsg(m, prev, false)) frag.append(n);
+          frag.append(...buildMsg(m, prev, false, frag.lastElementChild));
           prev = m;
         }
         el.msgs.append(frag);
@@ -2934,7 +2944,8 @@
           let prev = state.msgs[state.msgs.length - 1] || null;
           const frag = document.createDocumentFragment();
           for (const m of rows) {
-            for (const n of buildMsg(m, prev, fresh)) frag.append(n);
+            const previousRow = frag.lastElementChild ?? el.msgs.lastElementChild;
+            frag.append(...buildMsg(m, prev, fresh, previousRow));
             state.msgs.push(m);
             prev = m;
           }
@@ -3146,7 +3157,7 @@
       function renderResult(m) {
         const row = document.createElement("article");
         row.className = "msg result";
-        applyHue(row, m);
+        applyHue(row, m, el.results.lastElementChild);
 
         const head = document.createElement("div");
         head.className = "msg-head";
