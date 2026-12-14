@@ -40,7 +40,9 @@ function candidate() {
 test("targeted setup leaves the default viewer enabled and preserves other registrations byte for byte", () => {
   const previous = '"other":{"n":1740000000000000001,"flag":true}';
   writeFileSync(config, '{"mcpServers":{' + previous + '},"setting":1}');
-  run(["setup", "claude"]);
+  const unrelated = join(home, "other-client.json");
+  symlinkSync(join(home, "missing.json"), unrelated);
+  run(["setup", "claude"], { AGENT_CHAT_AGY_CONFIG: unrelated });
   const saved = readFileSync(config, "utf8");
   expect(saved).toContain(previous);
   expect(JSON.parse(saved).mcpServers["agent-chat"]).toEqual({ command: process.execPath, args: [original], env: {} });
@@ -63,12 +65,52 @@ test("setup refuses orphaned recovery files, settings paths and ambiguous releas
     expect(readFileSync(path + suffix, "utf8")).toBe("preserve");
     rmSync(path + suffix);
   }
-  for (const db of [config, join(config, "chat.db"), join(home, ".codex/config.toml"), join(home, ".codex"),
+  const alias = join(home, "alias");
+  symlinkSync(home, alias, "junction");
+  for (const db of [config, join(alias, ".claude.json"), join(config, "chat.db"), join(home, ".codex/config.toml"), join(home, ".codex"),
     join(home, ".config/opencode/opencode.jsonc"), join(home, "config.json"), path + "-wal"]) {
     expect(run(["setup", "claude"], { AGENT_CHAT_DB: db }, 2)).toContain("separate database");
   }
   expect(existsSync(path)).toBe(false);
   expect(existsSync(config)).toBe(false);
+});
+
+test("doctor and backup follow the client's home without turning it into a database override", () => {
+  const clientHome = join(home, "another home");
+  const clientDb = join(clientHome, ".agent-chat-mcp/chat.db");
+  new ChatStore(database).close();
+  new ChatStore(clientDb).close();
+  const id = path => {
+    const db = openDatabase(path, { readonly: true, fileMustExist: true });
+    try { return db.prepare("SELECT database_id FROM database_identity WHERE singleton=1").pluck().get(); }
+    finally { db.close(); }
+  };
+  expect(id(clientDb)).not.toBe(id(database));
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const env = { [homeKey]: clientHome };
+  const save = () => writeFileSync(config, JSON.stringify({ mcpServers: {
+    "agent-chat": { command: process.execPath, args: [original], env },
+  } }));
+  save();
+  const settings = join(clientHome, ".agent-chat-mcp/config.json");
+  writeFileSync(settings, '{"viewer_port":3333}');
+  expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({
+    database: clientDb, database_id: id(clientDb), config_path: settings, viewer_enabled: true, viewer_port: 3333,
+  });
+  const backup = spawnSync(process.execPath, [cli, "backup", "claude"], {
+    env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8", timeout: 20000,
+  });
+  expect(backup.status, backup.stderr).toBe(0);
+  expect(backup.stderr).toContain(`Backed up ${clientDb} (database ${id(clientDb)}, 0 messages)`);
+  const copy = backup.stdout.trim().split("Verified Agent Chat backup: ")[1];
+  expect(backup.stdout.trim()).toBe("Verified Agent Chat backup: " + copy);
+  expect(id(copy)).toBe(id(clientDb));
+  env[homeKey] = "relative";
+  save();
+  expect(run(["backup", "claude"], {}, 2)).toContain(homeKey);
+  env.AGENT_CHAT_DB = database;
+  save();
+  expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({ database_id: id(database), viewer_enabled: false });
 });
 
 test("checks the actual startup settings but keeps backup available when the viewer is misconfigured", () => {
@@ -155,6 +197,29 @@ test("switch and rollback preserve custom settings and messages added after the 
     expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({ messages: 2, viewer_enabled: false });
     expect(store.db.prepare("SELECT body FROM messages ORDER BY id").pluck().all()).toEqual(["in WAL", "after switch"]);
   } finally { store.close(); }
+});
+
+test("refuses a database replacement even when the copy has the same chat identity", () => {
+  run(["setup", "claude"]);
+  new ChatStore(database).close();
+  const before = readFileSync(config, "utf8");
+  const replacement = join(home, "another.db");
+  cpSync(database, replacement);
+  const hook = join(home, "replace.mjs");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const copy = fs.copyFileSync;
+    fs.copyFileSync = (from, to, flags) => {
+      copy(from, to, flags);
+      if (to.includes("agent-chat-probe-")) fs.renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(database)});
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = run(["upgrade", "claude", "--server", candidate()], { NODE_OPTIONS: "--import=" + hook }, 2);
+  expect(existsSync(replacement)).toBe(false);
+  expect(result).toContain("Database replaced during verification");
+  expect(readFileSync(config, "utf8")).toBe(before);
 });
 
 test("a broken release or a layout change cannot alter settings or the original database", () => {

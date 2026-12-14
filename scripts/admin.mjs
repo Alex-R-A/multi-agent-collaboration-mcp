@@ -3,7 +3,7 @@
 // the user's database, remove a registration, or restore data during rollback.
 import { spawnSync } from "node:child_process";
 import {
-  constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -113,6 +113,17 @@ function registration(client) {
   check(db === undefined || (typeof db === "string" && isAbsolute(db) && db.trim() === db),
     "AGENT_CHAT_DB must be an absolute file path.");
   const environment = { ...process.env, ...env, AGENT_CHAT_DB: db };
+  // The server's homedir() sees the client's environment. The admin process
+  // still uses its own home for locating the client settings and saving backups.
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  if (db === undefined && env?.[homeKey] !== undefined) {
+    const savedHome = env[homeKey];
+    check(typeof savedHome === "string" && isAbsolute(savedHome),
+      homeKey + " must be an absolute directory to identify the client's default chat database.");
+    // Only for resolving the database and config.json here. Keep the viewer's
+    // default behavior by leaving the actual registration without a DB override.
+    environment.AGENT_CHAT_DB = join(savedHome, ".agent-chat-mcp", "chat.db");
+  }
   const database = resolveDbPath(environment);
   return { path, before, source, client, key, config, entry, local, node, server, database, override: db, environment, disabled };
 }
@@ -205,9 +216,11 @@ function identity(db) {
   };
 }
 
-async function snapshot(path, save) {
+async function snapshot(path, save, expected) {
   const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   check(before?.isFile() && before.nlink === 1n, "Missing or aliased Agent Chat database: " + path);
+  check(!expected || (expected.dev === before.dev && expected.ino === before.ino),
+    "Database replaced during verification. Settings left unchanged.");
   checkDbFiles({ path, dev: before.dev, ino: before.ino });
   const db = openDatabase(path, { readonly: true, fileMustExist: true });
   try {
@@ -231,8 +244,9 @@ async function snapshot(path, save) {
     check(current?.dev === before.dev && current.ino === before.ino, "Database replaced during backup.");
     const file = join(dir, "chat.db");
     renameSync(partial, file);
+    console.error(`Backed up ${path} (database ${state.id}, ${state.messages} ${state.messages === 1 ? "message" : "messages"}).`);
     console.log("Verified Agent Chat backup: " + file);
-    return { state, file };
+    return { state, file, source: before };
   } finally { db.close(); }
 }
 
@@ -273,6 +287,19 @@ function release(server) {
   return build;
 }
 
+// Compare paths even before the database or client settings have been created.
+function installationPath(path) {
+  let parent = path;
+  const missing = [];
+  while (!existsSync(parent)) {
+    missing.unshift(basename(parent));
+    const next = dirname(parent);
+    check(next !== parent, "Could not resolve installation path: " + path);
+    parent = next;
+  }
+  return join(realpathSync.native(parent), ...missing);
+}
+
 // The first launch can create a database. Recovery files alone are not a fresh installation.
 function checkNewDatabase(path) {
   check(!stat(path), "Database appeared during setup. Retry to verify it before registering.");
@@ -307,8 +334,10 @@ async function main() {
       " and run agent-chat-admin rollback " + client + " --server /working/release/dist/index.js.");
   }
   check(!/-(wal|shm|journal)$/i.test(database), "Choose a separate database file. This name belongs to a SQLite recovery file.");
+  const dbPath = installationPath(database);
   for (const path of [...Object.values(paths), paths.opencode + "c", configPath(item.environment)]) {
-    check(path !== database && !database.startsWith(path + sep) && !path.startsWith(database + sep),
+    const settingsFile = installationPath(path);
+    check(settingsFile !== dbPath && !dbPath.startsWith(settingsFile + sep) && !settingsFile.startsWith(dbPath + sep),
       "Choose a separate database file. The selected path overlaps settings at " + path + ".");
   }
   if (action === "setup" && !stat(database)) checkNewDatabase(database);
@@ -352,10 +381,13 @@ async function main() {
   const backup = server || stat(database) ? await snapshot(database, true) : null;
   await probe(node, target, build, backup);
   if (backup) {
-    const { state } = await snapshot(database, false);
+    const { state } = await snapshot(database, false, backup.source);
     check(state.id === backup.state.id && state.version === backup.state.version && isDeepStrictEqual(state.schema, backup.state.schema),
       "Database changed during verification. Settings left unchanged.");
-  } else checkNewDatabase(database);
+  } else {
+    checkNewDatabase(database);
+    check(installationPath(database) === dbPath, "Database path changed during setup. Settings left unchanged.");
+  }
   publish(item, updated);
   console.log("Configured " + client + " for " + build.commit + " with " + database + "." +
     (item.disabled ? " Agent Chat remains disabled." : " Restart " + client + " and check server_info."));
