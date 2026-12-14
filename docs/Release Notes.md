@@ -1,5 +1,18 @@
 # Release Notes
 
+## 0.20.0
+
+- The new [admin command](Installation.md#install-a-local-copy) sets up
+  one client at a time, checks its configuration, backs up chat history and
+  switches between compatible releases. It requires a direct Node registration.
+  The source checkout's `mcp:refresh` no longer rebuilds or replaces servers.
+- Codex CLI users can [request a one-time wake-up](Installation.md#wake-an-idle-codex-cli-thread)
+  for a handoff or opt into recurring mention and reply notices. Either can
+  start a paid turn. Both are off by default.
+- The browser viewer shows who is present, links replies to their original
+  messages and keeps your place when searching. Reload it after restarting
+  the server.
+
 ## 0.19.0
 
 Changes since 0.18.1.

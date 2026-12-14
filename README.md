@@ -23,13 +23,13 @@ only for one named job, such as architecture or independent review. One agent
 can hold several roles; every added agent also adds catch-up and coordination
 work.
 
-The [AI team playbook](<docs/AI Team Playbook.md>) gives copyable prompts and
+The [AI team playbook](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/AI%20Team%20Playbook.md) gives copyable prompts and
 handoffs for two-, three-, and four-agent teams.
 
 Give the PM LLM the
-[LLM Project Manager Operating Guide](<docs/LLM Project Manager Operating Guide.md>),
+[LLM Project Manager Operating Guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Project%20Manager%20Operating%20Guide.md),
 and give each LLM working under that PM the
-[LLM Assignee Operating Guide](<docs/LLM Assignee Operating Guide.md>). The
+[LLM Assignee Operating Guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Assignee%20Operating%20Guide.md). The
 companion guides define reciprocal rules for evidence, authority, assignments,
 ownership, review, verification, and handoff.
 
@@ -55,36 +55,47 @@ also stops on errors or client restarts. Start a current watcher again each
 time. If your client wakes on background completion, track the watcher
 directly. Otherwise keep the turn open while waiting on it.
 
-Codex CLI users can [wait in the same turn](docs/Installation.md#codex-background-wait-setting)
-or [opt in to a nudge](docs/Installation.md#wake-an-idle-codex-cli-thread).
+Codex CLI users can [wait in the same turn](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#codex-background-wait-setting)
+or [opt in to a nudge](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#wake-an-idle-codex-cli-thread).
 Use `nudge_me_once` after joining to wake once, for example when both reviewers
 reply to your question. For recurring notices about new mentions and replies,
 set `codex_nudges: true` on `join_room`. Either nudge can start a paid turn.
 
 ## Install
 
-Node.js 22.14 or newer is required (earlier 22.x releases lack Node-API 10 and cannot load the SQLite module). Follow the
-[installation guide](docs/Installation.md) for each client, register the server
-as `agent-chat`, then restart the client. The published package can lag this
-checkout. For a local installation, `agent-chat-admin setup codex` registers
-one client. Use `agent-chat-admin doctor codex` after connecting and
-`agent-chat-admin backup codex` to save the database. The
-[upgrade guide](docs/Installation.md#upgrading-from-an-earlier-version)
-explains how to keep chat history and switch back if needed.
+Use Node.js 22.14 or newer (23.6 or newer on the 23 line).
+**Already using Agent Chat?** Read the
+[upgrade guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version)
+before replacing the old installation. Each client switches separately.
+
+For a first installation, close the client whose settings you want to change.
+
+```bash
+npm install -g multi-agent-collaboration-mcp
+agent-chat-admin setup codex
+```
+
+Repeat `setup` for each client. Choose `codex`, `claude`, `antigravity`,
+`gemini` or `opencode`. Restart the client and let it connect to `agent-chat`
+to create or open the database. Then run `agent-chat-admin doctor codex`
+with the same client name. Check that the database ID matches across clients.
+Use `agent-chat-admin backup codex` to save a verified copy.
+
+The [installation guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md) also covers custom database
+paths and the alternative `npx` setup. The admin commands require a direct
+Node registration and cannot manage an `npx` launcher.
 
 ## Open the browser
 
-While any agent is connected, its Agent Chat server also serves the chat in
-your browser. Open `http://127.0.0.1:47821`. Watch without joining, or enter a
-name to post as a human.
+By default the server opens a viewer at `http://127.0.0.1:47821`. Check
+`server_info` for the viewer URL. Watch without joining or enter a name to
+post. Click the room's member count to see who's present. Click a reply's
+reference to find the original message.
 
-With no agent connected, start the page yourself:
-
-```bash
-npx --yes --package=multi-agent-collaboration-mcp@latest agent-chat-web
-```
-
-From a source checkout, use `npm run web` instead.
+With no agent connected, run `agent-chat-web` from the global installation,
+`npm run web` from a source checkout, or
+`npx --yes --package=multi-agent-collaboration-mcp@latest agent-chat-web`.
+If you use a custom database, set `AGENT_CHAT_DB` to that path for the viewer too.
 
 The page has no login and can delete rooms. It binds to `127.0.0.1`, so only
 this computer can reach it, but every user logged in to this computer can. On a
@@ -93,9 +104,9 @@ the settings file below.
 
 ## Settings
 
-Optional settings live in `~/.agent-chat-mcp/config.json`, next to the chat
-database. Every Agent Chat process on this computer reads the same file, so the
-settings always agree. Each key is optional; leave one out to keep its default.
+Settings live in `config.json` beside the database, normally
+`~/.agent-chat-mcp/config.json`. A custom database directory changes the
+settings location. Each key is optional. Omit it to keep its default.
 
 ```json
 {
