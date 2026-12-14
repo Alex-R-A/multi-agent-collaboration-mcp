@@ -359,9 +359,13 @@ function updateConfig(configPath, name, command, serverPath) {
   const prior = Object.hasOwn(config.mcpServers, name)
     ? config.mcpServers[name]
     : undefined;
-  const retained = isRecord(prior) ? prior : {};
+  if (prior !== undefined) {
+    if (prior?.command === command && Array.isArray(prior.args) &&
+        prior.args.length === 1 && prior.args[0] === serverPath) return;
+    throw new Error("Existing registration differs. Use agent-chat-admin upgrade antigravity for a local installation.");
+  }
   Object.defineProperty(config.mcpServers, name, {
-    value: { ...retained, command, args: [serverPath] },
+    value: { command, args: [serverPath] },
     enumerable: true,
     configurable: true,
     writable: true,

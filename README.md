@@ -66,8 +66,11 @@ set `codex_nudges: true` on `join_room`. Either nudge can start a paid turn.
 Node.js 22.14 or newer is required (earlier 22.x releases lack Node-API 10 and cannot load the SQLite module). Follow the
 [installation guide](docs/Installation.md) for each client, register the server
 as `agent-chat`, then restart the client. The published package can lag this
-checkout; the guide covers running unreleased source. Earlier database formats
-are not migrated; the guide also covers the required clean reset.
+checkout. For a local installation, `agent-chat-admin setup codex` registers
+one client. Use `agent-chat-admin doctor codex` after connecting and
+`agent-chat-admin backup codex` to save the database. The
+[upgrade guide](docs/Installation.md#upgrading-from-an-earlier-version)
+explains how to keep chat history and switch back if needed.
 
 ## Open the browser
 

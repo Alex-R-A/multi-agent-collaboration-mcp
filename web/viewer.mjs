@@ -66,8 +66,9 @@ function currentDbFile() {
 }
 
 // Mirror the TypeScript preflight without requiring built output just to
-// start the viewer. SQLite can touch journals even on an invalid open.
-function checkDbFiles(file) {
+// start the viewer. The installer uses the same read-only check because
+// SQLite can touch journals even on an invalid open.
+export function checkDbFiles(file) {
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(file.path, flags);
   try {
@@ -1322,7 +1323,8 @@ async function handleRequest(req, res) {
           error: dbUnavailableError(),
         });
       }
-      return sendJson(res, 200, { database_id: databaseId });
+      // Bump with checkViewerVersion in index.html for incompatible API changes.
+      return sendJson(res, 200, { database_id: databaseId, viewer_api: 1 });
     }
     if (url.pathname === "/api/rooms") {
       // The recurring sidebar page stays capped. An explicit exact-name lookup

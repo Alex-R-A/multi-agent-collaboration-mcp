@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Re-register the freshly built agent-chat MCP server with supported AI CLIs.
-# The npm script runs the build first; this file also validates the artifact so
-# invoking it directly fails clearly instead of installing a broken command.
+# Add missing registrations without rebuilding or replacing an existing server.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,11 +21,11 @@ if [[ ! "$MCP_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$ ]]; then
   exit 2
 fi
 if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
-  echo "refresh-mcp: Node.js was not found; install Node 22+ or set AGENT_CHAT_NODE_BIN" >&2
+  echo "refresh-mcp: Node.js was not found; install Node 22.14+ or set AGENT_CHAT_NODE_BIN" >&2
   exit 2
 fi
-if [[ "$FORCE_REREGISTER" != "0" && "$FORCE_REREGISTER" != "1" ]]; then
-  echo "refresh-mcp: AGENT_CHAT_FORCE_REREGISTER must be 0 or 1" >&2
+if [[ "$FORCE_REREGISTER" != "0" ]]; then
+  echo "refresh-mcp: force removal is disabled. Use agent-chat-admin upgrade CLIENT instead." >&2
   exit 2
 fi
 if [[ ! -f "$SERVER_PATH" ]]; then
@@ -35,26 +33,15 @@ if [[ ! -f "$SERVER_PATH" ]]; then
   exit 2
 fi
 
-node_major="$("$NODE_BIN" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || true)"
-if [[ ! "$node_major" =~ ^[0-9]+$ || "$node_major" -lt 22 ]]; then
-  echo "refresh-mcp: Node 22+ is required (found: $("$NODE_BIN" --version 2>/dev/null || echo unknown))" >&2
+supported="$("$NODE_BIN" -p 'Number(process.versions.node.split(".")[0]) >= 22 && Number(process.versions.napi) >= 10' 2>/dev/null || true)"
+if [[ "$supported" != "true" ]]; then
+  echo "refresh-mcp: Node 22.14+ with Node-API 10 required (found: $("$NODE_BIN" --version 2>/dev/null || echo unknown))" >&2
   exit 2
 fi
 
 refreshed=0
 failed=0
 skipped=0
-
-remove_registration() {
-  local label=$1
-  shift
-  echo "[$label] removing existing '$MCP_NAME' registration..."
-  if ! "$@"; then
-    # Claude exits nonzero when the name is absent. Continue because add is the
-    # authoritative step and will still expose permission/configuration errors.
-    echo "[$label] no removable user registration found; continuing" >&2
-  fi
-}
 
 add_registration() {
   local label=$1
@@ -71,8 +58,7 @@ add_registration() {
 # Both supported CLIs print one command and one args line for stdio servers.
 # Parse those fields and require exact values: a substring check accepts stale
 # targets such as dist/index.js.old or an unrelated extra argument that merely
-# mentions this checkout. Unknown future output formats fail closed and can be
-# replaced explicitly with AGENT_CHAT_FORCE_REREGISTER=1.
+# mentions this checkout. Unknown future output formats fail closed.
 registration_targets_checkout() {
   local registration=$1
   local line
@@ -112,26 +98,20 @@ lookup_registration() {
 }
 
 if command -v codex >/dev/null 2>&1; then
-  if [[ "$FORCE_REREGISTER" == "1" ]]; then
-    remove_registration "Codex" codex mcp remove "$MCP_NAME"
+  lookup_registration "Codex" codex mcp get "$MCP_NAME"
+  if [[ "$registration_state" == "present" ]] &&
+     registration_targets_checkout "$registration_output"; then
+    echo "[Codex] existing '$MCP_NAME' registration already targets this checkout"
+    refreshed=$((refreshed + 1))
+  elif [[ "$registration_state" == "present" ]]; then
+    echo "[Codex] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Use agent-chat-admin upgrade codex for a local installation." >&2
+    failed=$((failed + 1))
+  elif [[ "$registration_state" == "absent" ]]; then
     add_registration "Codex" \
       codex mcp add "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
   else
-    lookup_registration "Codex" codex mcp get "$MCP_NAME"
-    if [[ "$registration_state" == "present" ]] &&
-       registration_targets_checkout "$registration_output"; then
-      echo "[Codex] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
-      refreshed=$((refreshed + 1))
-    elif [[ "$registration_state" == "present" ]]; then
-      echo "[Codex] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
-      failed=$((failed + 1))
-    elif [[ "$registration_state" == "absent" ]]; then
-      add_registration "Codex" \
-        codex mcp add "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
-    else
-      echo "[Codex] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
-      failed=$((failed + 1))
-    fi
+    echo "[Codex] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
+    failed=$((failed + 1))
   fi
 else
   echo "[Codex] skipped: 'codex' is not installed" >&2
@@ -173,29 +153,21 @@ else
 fi
 
 if command -v claude >/dev/null 2>&1; then
-  if [[ "$FORCE_REREGISTER" == "1" ]]; then
-    remove_registration "Claude" \
-      claude mcp remove --scope user "$MCP_NAME"
+  lookup_registration "Claude" claude mcp get "$MCP_NAME"
+  if [[ "$registration_state" == "present" ]] &&
+     registration_targets_checkout "$registration_output"; then
+    echo "[Claude] existing '$MCP_NAME' registration already targets this checkout"
+    refreshed=$((refreshed + 1))
+  elif [[ "$registration_state" == "present" ]]; then
+    echo "[Claude] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Use agent-chat-admin upgrade claude for a local installation." >&2
+    failed=$((failed + 1))
+  elif [[ "$registration_state" == "absent" ]]; then
     add_registration "Claude" \
       claude mcp add --scope user --transport stdio \
         "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
   else
-    lookup_registration "Claude" claude mcp get "$MCP_NAME"
-    if [[ "$registration_state" == "present" ]] &&
-       registration_targets_checkout "$registration_output"; then
-      echo "[Claude] existing '$MCP_NAME' registration already targets this checkout; build refreshed in place"
-      refreshed=$((refreshed + 1))
-    elif [[ "$registration_state" == "present" ]]; then
-      echo "[Claude] existing '$MCP_NAME' registration does not point at $SERVER_PATH; left unchanged. Set AGENT_CHAT_FORCE_REREGISTER=1 to replace it." >&2
-      failed=$((failed + 1))
-    elif [[ "$registration_state" == "absent" ]]; then
-      add_registration "Claude" \
-        claude mcp add --scope user --transport stdio \
-          "$MCP_NAME" -- "$NODE_BIN" "$SERVER_PATH"
-    else
-      echo "[Claude] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
-      failed=$((failed + 1))
-    fi
+    echo "[Claude] failed to inspect '$MCP_NAME' (exit $registration_status); left unchanged" >&2
+    failed=$((failed + 1))
   fi
 else
   echo "[Claude] skipped: 'claude' is not installed" >&2

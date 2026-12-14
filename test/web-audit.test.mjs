@@ -1747,6 +1747,18 @@ afterAll(async () => {
 
 test("viewer context is stable across restart and distinct for a fresh database", async () => {
   const current = await (await fetch(base + "/api/context")).json();
+  expect(current.viewer_api).toBe(1);
+  const banner = { hidden: true };
+  const check = compile("checkViewerVersion", "function checkViewerVersion(", "async function initializeViewer()", {
+    document: { getElementById: (id) => id === "viewer-update" ? banner : null },
+  });
+  check({ database_id: current.database_id });
+  expect(banner.hidden).toBe(false);
+  check(current);
+  expect(banner.hidden).toBe(true);
+  check({ ...current, viewer_api: 2 });
+  expect(banner.hidden).toBe(false);
+  expect(source).toContain("checkViewerVersion(context);");
   expect(current.database_id).toMatch(/^[0-9a-f]{32}$/);
   let sameViewer;
   let otherViewer;

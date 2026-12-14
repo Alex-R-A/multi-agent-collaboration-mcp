@@ -1159,18 +1159,17 @@ exit 33
   const entry = config.mcpServers["agent-chat"];
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   check(
-    "R1 refresh preserves live registrations and custom target fields",
-    refreshed.status === 0 && /codex mcp get agent-chat/.test(calls) &&
+    "R1 refresh refuses to replace a different Antigravity registration",
+    refreshed.status === 1 && /upgrade antigravity/.test(refreshed.stderr) &&
+      /codex mcp get agent-chat/.test(calls) &&
       /claude mcp get agent-chat/.test(calls) && !/mcp remove|mcp add/.test(calls) &&
       entry.env.KEEP_ME === "yes" && entry.timeout === 17 &&
-      entry.command === process.execPath &&
-      entry.args[0] === join(ROOT, "dist", "index.js"),
+      entry.command === "old-node" && entry.args[0] === "old-server",
     { status: refreshed.status, calls, entry, err: refreshed.stderr },
   );
   check(
-    "R1 packaged refresh uses build-if-source prepare instead of unconditional tsc",
-    /node scripts\/prepare\.mjs/.test(pkg.scripts["mcp:refresh"]) &&
-      !/npm run build/.test(pkg.scripts["mcp:refresh"]),
+    "R1 refresh uses existing artifacts without rebuilding a live installation",
+    pkg.scripts["mcp:refresh"] === "bash scripts/refresh-mcp.sh",
     pkg.scripts["mcp:refresh"],
   );
   writeFileSync(logPath, "");
@@ -1195,7 +1194,7 @@ exit 33
   check(
     "R1 refresh rejects an exact-path near miss instead of claiming success",
     mismatched.status === 1 &&
-      /AGENT_CHAT_FORCE_REREGISTER=1/.test(mismatched.stderr) &&
+      /upgrade codex/.test(mismatched.stderr) && /upgrade claude/.test(mismatched.stderr) &&
       !/mcp remove|mcp add/.test(mismatchCalls),
     {
       status: mismatched.status,

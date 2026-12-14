@@ -230,6 +230,18 @@ exit 97
   executable(join(bin, "codex"), client);
   executable(join(bin, "claude"), client);
 
+  const force = refresh(join(dir, "unused.json"), bin, {
+    env: { FAKE_LOG: log, AGENT_CHAT_FORCE_REREGISTER: "1" },
+  });
+  expect(force.status).toBe(2);
+  expect(force.stderr).toContain("upgrade");
+  const old = join(bin, "old-node");
+  executable(old, "#!/bin/sh\nif [ \"$1\" = -p ]; then echo 22; else echo v22.12.0; fi\n");
+  const unsupported = refresh(join(dir, "unused.json"), bin, { env: { FAKE_LOG: log }, nodeBin: old });
+  expect(unsupported.status).toBe(2);
+  expect(unsupported.stderr).toContain("Node-API 10");
+  expect(readFileSync(log, "utf8")).toBe("");
+
   const transient = refresh(join(dir, "unused.json"), bin, {
     env: { FAKE_LOG: log, FAKE_MODE: "transient" },
   });

@@ -545,7 +545,7 @@
 
       /* ---- room context --------------------------------------------------- */
 
-      #pinned, #handoff, #delete-confirm, #banner {
+      #pinned, #handoff, #delete-confirm, #banner, #viewer-update {
         width: calc(100% - 2 * var(--gutter));
         max-width: var(--measure);
         margin: 8px auto 0;
@@ -690,7 +690,7 @@
 
       /* ---- banner --------------------------------------------------------- */
 
-      #banner {
+      #banner, #viewer-update {
         border: 1px solid rgba(217, 107, 87, 0.4);
         border-radius: 8px;
         background: rgba(217, 107, 87, 0.1);
@@ -1449,6 +1449,7 @@
           </div>
         </div>
         <div id="banner" hidden>Connection lost. Retrying.</div>
+        <div id="viewer-update" role="status" hidden>This page and the running Agent Chat server use different versions. Restart the app serving this page, then reload. Some controls may fail until then.</div>
         <section id="stream-wrap" hidden>
           <div id="search-bar" hidden>
             <span id="search-info" role="status"></span>
@@ -4882,6 +4883,10 @@
         return null;
       }
 
+      function checkViewerVersion(context) {
+        document.getElementById("viewer-update").hidden = context.viewer_api === 1;
+      }
+
       async function initializeViewer() {
         if (viewerInitialized) return true;
         if (initialization) return initialization;
@@ -4889,6 +4894,7 @@
           showPlaceholder("Loading...", "");
           if (!databaseId) {
             const context = await requestJson("/api/context");
+            checkViewerVersion(context);
             if (!context.database_id) {
               showPlaceholder("Waiting for database.", context.error || "");
               return false;

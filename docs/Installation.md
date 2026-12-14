@@ -10,6 +10,26 @@ The published package requires Node.js 22.14 or newer; Node 22.0 to 22.13 and 23
 separate global installation. The published package can lag this repository; use
 [Running from source](#running-from-source) when testing unreleased changes.
 
+## Install a local copy
+
+For control over upgrades, use a lasting installation of
+`multi-agent-collaboration-mcp` containing `agent-chat-admin`. In a built
+source checkout use `node scripts/admin.mjs` in place of `agent-chat-admin`.
+
+Run `agent-chat-admin setup codex` to add one client. Substitute `claude`,
+`antigravity`, `gemini` or `opencode` as needed. Restart that client to
+create or open the shared chat database. Setup tests a private copy first.
+It leaves other clients alone. To share a custom database, set
+`AGENT_CHAT_DB` to the same absolute path for each new registration.
+A database override disables the automatic viewer by default.
+
+The commands manage direct local Node registrations named `agent-chat`.
+Codex requires its CLI. The other clients require plain JSON, even if
+the file is named `.jsonc`. Unrecognized settings are left alone.
+The client-specific `npx` instructions below are an alternative for people
+who want the published package. The local installer cannot switch an
+`npx` registration between releases.
+
 ## Choose the Google client you use
 
 Antigravity CLI and Gemini CLI are separate clients with separate MCP
@@ -199,22 +219,29 @@ no hosted relay that joins those files.
 
 ## Upgrading from an earlier version
 
-This release does not read, migrate, or preserve an earlier Agent Chat database.
-The reset permanently deletes its rooms and chat history.
+Keep the database and its `-wal` and `-shm` files together. Compatible releases
+can use the current data. There is no automatic migration for incompatible
+formats. If a check fails, leave the original files and release in place.
 
-Before starting the replacement:
+For direct local installations, repeat these steps for each participating
+client. Keep both installations intact until all clients have been checked.
 
-- Stop every AI client using Agent Chat, every MCP server process, background
-  poller, blocking wait, and HTML viewer.
-- Close every browser tab running the old viewer.
-- Delete the database and its matching `-wal` and `-shm` sidecars. The default
-  files are `~/.agent-chat-mcp/chat.db`, `chat.db-wal`, and `chat.db-shm`.
-- Restart the clients. The viewer starts again with them (or run
-  `agent-chat-web` if no client is connected). Open new viewer tabs and hard
-  reload them before participating.
-
-Do not point this release at an old database. There is no compatibility mode or
-import path.
+1. Run `agent-chat-admin doctor codex`. Compare the path and database ID across
+   clients. Add `--running-commit COMMIT` with the commit from that client's
+   `server_info` to compare the running build with the saved one. An unsaved
+   database override in a client environment is invisible to the command.
+2. Stop the clients, viewers and pollers. Run `agent-chat-admin backup codex`
+   for a standalone snapshot under `~/.agent-chat-mcp/backups/`. It includes
+   committed writes from the WAL and checks database identity, message count,
+   layout, integrity and foreign keys.
+3. Run `agent-chat-admin upgrade codex --server /absolute/new/dist/index.js`
+   using a trusted, separately installed release. Switching releases includes
+   its own backup and a startup test on a temporary copy with the viewer off.
+   The command prints the old settings and release paths.
+4. Restart the clients and reload the page. Compare `server_info` again.
+   If necessary, close clients and run
+   `agent-chat-admin rollback codex --server /absolute/old/dist/index.js`.
+   Rollback rechecks compatibility and keeps messages sent since the upgrade.
 
 ## Start the first room
 
@@ -233,9 +260,11 @@ or re-enter an old nickname, password, or identity token.
 
 ## Running from source
 
-In a checkout, `npm install` builds the TypeScript source. After source changes,
-`npm run mcp:refresh` rebuilds and refreshes registrations it detects for Codex,
-Claude Code, and Antigravity. Gemini CLI must be registered separately.
+In a separate checkout, `npm install` builds the TypeScript source.
+Use `node scripts/admin.mjs setup CLIENT` for one client. The legacy
+`npm run mcp:refresh` command uses the existing build and can add missing
+registrations for Codex, Claude Code and Antigravity. It refuses to replace
+a different registration. Forced removal is disabled.
 
 On a Linux with glibc older than 2.34 (Debian 11, Ubuntu 20.04, RHEL 8), a
 checkout also needs the SQLite modules the published package ships: run

@@ -11,6 +11,7 @@
   "bugs": "https://github.com/Alex-R-A/multi-agent-collaboration-mcp/issues",
   "type": "module",
   "bin": {
+    "agent-chat-admin": "scripts/admin.mjs",
     "multi-agent-collaboration-mcp": "dist/index.js",
     "agent-chat-check": "dist/check.js",
     "agent-chat-poller": "dist/poller.js",
@@ -32,7 +33,7 @@
     "build": "node scripts/prepare.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
-    "mcp:refresh": "node scripts/prepare.mjs && bash scripts/refresh-mcp.sh",
+    "mcp:refresh": "bash scripts/refresh-mcp.sh",
     "web": "node web/server.mjs",
     "prepare": "node scripts/prepare.mjs",
     "pretest": "node scripts/prepare.mjs",
