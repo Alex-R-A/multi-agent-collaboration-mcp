@@ -865,6 +865,52 @@ test("stream resizing follows the exact live end and jumping from search restore
   expect(state.newCount).toBe(0);
 });
 
+test("refining a search keeps the original message in view on return, even after rewrapping", async () => {
+  const state = { current: { id: 7 }, searchSeq: 0, follow: false };
+  const stream = { scrollTop: 325, getBoundingClientRect: () => ({ top: 60 }) };
+  let rowTop = 300;
+  const row = {
+    dataset: { seq: "21" },
+    getBoundingClientRect() {
+      const top = 60 + rowTop - stream.scrollTop;
+      return { top, bottom: top + 40, height: 40 };
+    },
+  };
+  const el = {
+    stream, search: { value: "first" }, placeholder: { hidden: true },
+    msgs: {
+      children: [{ dataset: {} }, row],
+      querySelector: (selector) => selector === '[data-seq="21"]' ? row : null,
+    },
+    searchBar: {}, results: {}, markall: {}, older: {}, searchInfo: {},
+  };
+  const response = deferred();
+  const { enterSearch, exitSearch } = compile(
+    "{ enterSearch, exitSearch }", "function readingPosition(", "// ---- participation", {
+      state, el, sameView: () => true, flat: (s) => s,
+      requestJson: () => response.promise,
+      hidePlaceholder() {}, updateOlderButton() {}, computeGap() {}, loadNew() {},
+      scrollBottom() { stream.scrollTop = 2000; },
+    },
+  );
+  const pending = enterSearch();
+  el.search.value = "other";
+  response.resolve({ matches: [] });
+  await pending;
+  expect(el.msgs.hidden).toBeUndefined();
+  await enterSearch();
+  expect(el.msgs.hidden).toBe(true);
+  expect(stream.scrollTop).toBe(0);
+  rowTop = 640;
+  el.search.value = "refined";
+  await enterSearch();
+  exitSearch();
+  expect(el.msgs.hidden).toBe(false);
+  expect(el.search.value).toBe("");
+  expect(stream.scrollTop).toBe(665);
+  expect(state.searchOrigin).toBeNull();
+});
+
 test("search excerpts show late matches in context and leave complex query interpretation to search", () => {
   const render = compile("renderExcerpt", "function renderExcerpt(", "function renderResult(", {
     flat: compile("flat", "function flat(", "function label(", {}),
@@ -1058,6 +1104,22 @@ test("saved rooms are resolved outside the capped sidebar without retaining dele
   expect(initialization).toContain("const room = await resolveSavedRoom();");
 });
 
+test("room filters expose late description matches and preserve partial words and literal punctuation", () => {
+  const showMatch = compile("showRoomMatch", "function showRoomMatch(", "function renderRooms(", {
+    flat: compile("flat", "function flat(", "function label(", {}),
+    document: { createElement: (tag) => ({ tag }) },
+  });
+  const parts = [];
+  const node = { append: (...values) => parts.push(...values) };
+  showMatch(node, "long description ".repeat(10) + "Snapshotting " + "after ".repeat(12), "snapshot", true);
+  expect(parts[0]).toMatch(/^\.\.\..{0,22}$/);
+  expect(parts[1]).toEqual({ tag: "mark", textContent: "Snapshot" });
+  expect(parts[2]).toMatch(/^ting after .*\.\.\.$/);
+  parts.length = 0;
+  showMatch(node, "Weekly [API] review", "[api]", false);
+  expect(parts).toEqual(["Weekly ", { tag: "mark", textContent: "[API]" }, " review"]);
+});
+
 test("room filter exact lookups cancel and ignore stale responses", async () => {
   const state = {
     rooms: [],
@@ -1066,7 +1128,7 @@ test("room filter exact lookups cancel and ignore stale responses", async () => 
     roomFilterPending: false,
     roomFilterFailed: false,
   };
-  const el = { filter: { value: "" } };
+  const el = { filter: { value: "" }, rooms: { scrollTop: 240 } };
   const scheduled = [];
   const delays = [];
   const requests = [];
@@ -1100,6 +1162,7 @@ test("room filter exact lookups cancel and ignore stale responses", async () => 
 
   el.filter.value = "buried room's canonical";
   filterRooms();
+  expect(el.rooms.scrollTop).toBe(0);
   expect(state).toMatchObject({
     roomFilterQuery: "buried room's canonical",
     roomFilterPending: true,

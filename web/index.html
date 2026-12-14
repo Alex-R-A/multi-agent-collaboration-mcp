@@ -298,6 +298,17 @@
         text-overflow: ellipsis;
       }
       .room-card:not(.attention-card) .meta { margin-left: 16px; }
+      .room-card.name-hit .name { -webkit-line-clamp: unset; }
+      .room-card.description-hit {
+        grid-template-areas: "name name name" "desc desc desc" "meta . age";
+      }
+      .room-card.description-hit .desc {
+        white-space: normal;
+        line-height: 1.35;
+        margin: 2px 0 0 16px;
+        padding: 0;
+        border: 0;
+      }
       .room-card .activity {
         position: absolute;
         bottom: 13px;
@@ -1027,14 +1038,12 @@
 
       #search-bar {
         display: flex;
+        flex: none;
         align-items: center;
-        gap: 14px;
-        margin-block: 5px 10px;
-        border: 1px solid var(--accent-line);
-        border-radius: 8px;
-        background: var(--accent-soft);
-        padding: 8px 12px;
-        font-size: 11.5px;
+        gap: 12px;
+        border-bottom: 1px solid var(--accent-line);
+        padding: 4px 0;
+        font-size: 12px;
         color: var(--text-dim);
       }
       #search-info {
@@ -1045,6 +1054,12 @@
       #search-back {
         margin-left: auto;
         flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 7px;
+        border-radius: 5px;
+        background: var(--accent-soft);
         font-size: 12px;
         font-weight: 550;
         color: var(--accent);
@@ -1057,7 +1072,7 @@
         cursor: pointer;
       }
       .result .go { color: var(--accent); }
-      .result mark {
+      .room-card mark, .result mark {
         background: #ffcd762a;
         color: #ffdc9e;
         border-radius: 2px;
@@ -1435,11 +1450,14 @@
         </div>
         <div id="banner" hidden>Connection lost. Retrying.</div>
         <section id="stream-wrap" hidden>
+          <div id="search-bar" hidden>
+            <span id="search-info" role="status"></span>
+            <button id="search-back">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+              Back to chat
+            </button>
+          </div>
           <div id="stream">
-            <div id="search-bar" hidden>
-              <span id="search-info" role="status"></span>
-              <button id="search-back">Back to chat</button>
-            </div>
             <div id="results" hidden></div>
             <button id="older" hidden>Load earlier messages</button>
             <button id="markall" hidden>Mark all as read</button>
@@ -1602,6 +1620,7 @@
         // initial semantics (older-button, empty placeholder, no animations).
         pendingInitial: false,
         searchMode: false, // search results are displayed instead of the tail
+        searchOrigin: null,
         // Server-side read marker for the joined identity in the current room
         // (-1 = unknown/not fetched yet) and whether the rendered window has a
         // GAP of unfetched messages between the marker and its oldest row.
@@ -2137,6 +2156,28 @@
 
       let firstRoomsRender = true;
 
+      function showRoomMatch(node, text, q, excerpt) {
+        const folded = text.toLowerCase();
+        const start = folded.indexOf(q);
+        // Lowercasing can change character offsets. Keep the original text intact.
+        if (start < 0 || folded.length !== text.length) {
+          node.textContent = text;
+          return;
+        }
+        let before = text.slice(0, start);
+        let after = text.slice(start + q.length);
+        if (excerpt) {
+          if (before.length > 22) {
+            const tail = before.slice(-22).replace(/^\S{0,12}\s/, "").replace(/^[\uDC00-\uDFFF]/, "");
+            before = "..." + tail;
+          }
+          if (after.length > 32) after = (/^\s/.test(after) ? " " : "") + flat(after, 32);
+        }
+        const mark = document.createElement("mark");
+        mark.textContent = text.slice(start, start + q.length);
+        node.append(before, mark, after);
+      }
+
       function renderRooms() {
         if (state.sidebarMode === "attention") {
           renderAttention();
@@ -2146,6 +2187,8 @@
         const filterText = el.filter.value.trim();
         const q = filterText.toLowerCase();
         const scroll = el.rooms.scrollTop;
+        const focused = document.activeElement;
+        const focusedId = focused?.closest(".room-card")?.dataset.roomId;
         el.rooms.textContent = "";
         const candidates = [...state.rooms];
         if (state.roomFilterQuery === filterText) {
@@ -2155,20 +2198,27 @@
             }
           }
         }
-        // Most recently active first (UTC strings compare lexicographically);
-        // quiet rooms keep id order at the bottom.
-        const sorted = candidates.sort((a, b) => {
+        // Prefer exact names to partial names, then description-only matches.
+        // Within each group show the most recently active rooms first.
+        function rank(room) {
+          if (room.name === filterText) return 0;
+          const name = room.name.toLowerCase();
+          if (name === q) return 1;
+          return name.includes(q) ? 2 : 3;
+        }
+        const shown = candidates.filter(
+          (r) => !q || r.name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q),
+        );
+        shown.sort((a, b) => {
+          if (q) {
+            const diff = rank(a) - rank(b);
+            if (diff) return diff;
+          }
           const A = a.last_activity || "";
           const B = b.last_activity || "";
           if (A !== B) return A < B ? 1 : -1;
           return a.id - b.id;
         });
-        const shown = sorted.filter(
-          (r) =>
-            !q ||
-            r.name.toLowerCase().includes(q) ||
-            (r.description || "").toLowerCase().includes(q),
-        );
         if (candidates.length === 0 && !q) {
           const note = document.createElement("div");
           note.className = "side-note";
@@ -2191,6 +2241,7 @@
         shown.forEach((room, i) => {
           const card = document.createElement("div");
           card.className = "room-card";
+          card.dataset.roomId = room.id;
           if (firstRoomsRender) {
             card.classList.add("card-in");
             card.style.animationDelay = Math.min(i * 30, 300) + "ms";
@@ -2201,7 +2252,13 @@
 
           const name = document.createElement("button");
           name.className = "name";
-          name.textContent = room.name;
+          const nameHit = q && room.name.toLowerCase().includes(q);
+          if (nameHit) {
+            card.classList.add("name-hit");
+            showRoomMatch(name, room.name, q, false);
+          } else {
+            name.textContent = room.name;
+          }
           name.title = room.name;
           card.append(name);
 
@@ -2228,7 +2285,12 @@
           if (room.description) {
             const desc = document.createElement("div");
             desc.className = "desc";
-            desc.textContent = room.description;
+            if (q && !nameHit) {
+              card.classList.add("description-hit");
+              showRoomMatch(desc, room.description, q, true);
+            } else {
+              desc.textContent = room.description;
+            }
             desc.title = room.description;
             card.append(desc);
           }
@@ -2246,6 +2308,10 @@
 
           card.addEventListener("click", () => openRoom(room));
           el.rooms.append(card);
+          if (card.dataset.roomId === focusedId) {
+            const button = focused.classList.contains("meta") ? meta : name;
+            button.focus({ preventScroll: true });
+          }
         });
         firstRoomsRender = false;
         el.rooms.scrollTop = scroll;
@@ -2263,6 +2329,7 @@
         roomFilterController = null;
 
         const query = el.filter.value.trim();
+        el.rooms.scrollTop = 0;
         const generation = ++roomFilterGeneration;
         const needsLookup =
           query.length > 0 && !state.rooms.some((room) => room.name === query);
@@ -3539,6 +3606,23 @@
         return row;
       }
 
+      // Remember the first visible message across refinements. A pixel offset
+      // alone points to a different message if the conversation rewraps.
+      function readingPosition() {
+        const stream = el.stream;
+        const top = stream.scrollTop;
+        if (!el.placeholder.hidden) return { top, placeholder: true };
+        if (state.follow && !state.historicalWindow &&
+            stream.scrollHeight - stream.clientHeight - top <= 1) return null;
+        const edge = stream.getBoundingClientRect().top;
+        for (const row of el.msgs.children) {
+          if (!row.dataset.seq) continue;
+          const box = row.getBoundingClientRect();
+          if (box.bottom > edge) return { top, seq: row.dataset.seq, offset: box.top - edge };
+        }
+        return { top };
+      }
+
       async function enterSearch() {
         const room = state.current;
         const epoch = state.roomEpoch;
@@ -3564,7 +3648,8 @@
         } finally {
           if (state.searchController === controller) state.searchController = null;
         }
-        if (!sameView(room, epoch) || mySeq !== state.searchSeq) return;
+        if (!sameView(room, epoch) || mySeq !== state.searchSeq || q !== el.search.value.trim()) return;
+        if (!state.searchMode) state.searchOrigin = readingPosition();
         state.searchMode = true;
         el.msgs.hidden = true;
         el.older.hidden = true;
@@ -3587,14 +3672,14 @@
         } else {
           const summary = count + (count === 1 ? " result" : " results") + " for " + query;
           el.searchInfo.textContent = data.trimmed
-            ? "Showing " + summary + ". More matches available. Narrow your search."
-            : summary + (count > 1 ? " by relevance" : "");
+            ? "Top " + summary + ". Try a narrower search."
+            : summary + (count > 1 ? ", sorted by relevance" : "");
         }
         for (const m of data.matches) el.results.append(renderResult(m, q));
         el.stream.scrollTop = 0;
       }
 
-      function exitSearch(scrollToBottom = true) {
+      function exitSearch(restorePosition = true) {
         const wasSearching = state.searchMode;
         // Invalidate any search still in flight: without this, a delayed
         // response re-opens search mode over the freshly restored stream.
@@ -3615,11 +3700,27 @@
         updateOlderButton();
         computeGap(); // restore the markall button hidden by enterSearch
         if (!wasSearching) return;
-        loadNew(false); // catch up on the tail that was paused during search
-        if (scrollToBottom) {
-          state.follow = true;
-          requestAnimationFrame(scrollBottom);
+        const origin = state.searchOrigin;
+        state.searchOrigin = null;
+        if (origin?.placeholder && !state.msgs.length) el.placeholder.hidden = false;
+        if (restorePosition) {
+          el.search.value = "";
+          if (!origin) {
+            scrollBottom();
+          } else {
+            const row = origin.seq && el.msgs.querySelector(`[data-seq="${origin.seq}"]`);
+            const stream = el.stream;
+            if (row) {
+              const box = row.getBoundingClientRect();
+              // The original offset can now be taller than the entire message.
+              const offset = box.height + origin.offset > 0 ? origin.offset : 0;
+              stream.scrollTop += box.top - stream.getBoundingClientRect().top - offset;
+            } else {
+              stream.scrollTop = origin.top;
+            }
+          }
         }
+        loadNew(false); // catch up on the tail that was paused during search
       }
 
       // ---- participation ------------------------------------------------------
@@ -4095,7 +4196,7 @@
             }
           }
           if (sameView(room, epoch) && identity() === agentId) {
-            if (state.searchMode) exitSearch();
+            if (state.searchMode) exitSearch(false);
             refreshFromTail = state.historicalWindow;
             state.historicalWindow = false;
             state.follow = true;
@@ -4432,6 +4533,7 @@
         el.mobileRoom.open = false;
         el.roomContext.scrollTop = 0;
         state.searchMode = false;
+        state.searchOrigin = null;
         el.search.value = "";
         el.searchBar.hidden = true;
         el.results.hidden = true;
@@ -4629,7 +4731,11 @@
           renderComposer();
         }
       });
+      el.search.addEventListener("input", () => {
+        if (!el.search.value.trim() && (state.searchMode || state.searchController)) exitSearch();
+      });
       el.search.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") {
           e.preventDefault();
           enterSearch();
