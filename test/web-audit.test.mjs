@@ -300,6 +300,7 @@ function makeSendHarness(postJson) {
     send: { disabled: false },
     composeError: { textContent: "" },
     msgs: {}, older: {}, streamWrap: {}, pinned: {}, search: {}, searchBar: {},
+    mobileRoom: {}, handoffDetails: {}, roomContext: {},
     results: {}, deleteConfirm: {},
   };
   const loads = [];
@@ -490,7 +491,13 @@ test("room switching preserves each draft's reply and successful offscreen sends
   const response = deferred();
   const h = makeSendHarness(() => response.promise);
   const sending = h.sendMessage();
+  h.el.mobileRoom.open = true;
+  h.el.handoffDetails.open = true;
+  h.el.roomContext.scrollTop = 90;
   h.openRoom({ id: 2 });
+  expect(h.el.mobileRoom.open).toBe(false);
+  expect(h.el.handoffDetails.open).toBe(false);
+  expect(h.el.roomContext.scrollTop).toBe(0);
   h.el.composeText.value = "Other room draft";
   h.state.replyTo = { seq: 9, label: "other room reply" };
   response.resolve({ seq: 8 });
@@ -811,6 +818,53 @@ test("older history completion leaves search controls hidden", async () => {
   expect(gapChecks).toBe(0);
 });
 
+test("stream resizing follows the exact live end and jumping from search restores chat first", () => {
+  const state = { follow: true, newCount: 0, searchMode: false, historicalWindow: false };
+  const events = [];
+  let resize, scroll, jump;
+  const stream = {
+    offsetWidth: 800, clientHeight: 400, scrollTop: 600, scrollHeight: 1000,
+    addEventListener: (_, listener) => { scroll = listener; },
+  };
+  const el = { stream, jump: { addEventListener: (_, listener) => { jump = listener; } } };
+  const bindings = {
+    state, el,
+    ResizeObserver: class {
+      constructor(listener) { resize = listener; }
+      observe() {}
+    },
+    nearBottom: compile("nearBottom", "function nearBottom(", "function scrollBottom(", { el }),
+    scrollBottom() {
+      events.push(state.searchMode ? "scroll search" : "scroll chat");
+      stream.scrollTop = stream.scrollHeight - stream.clientHeight;
+    },
+    exitSearch() { events.push("exit"); state.searchMode = false; },
+    noteSeen() {}, maybeMarkRead() {}, updateJump() {},
+  };
+  Function(...Object.keys(bindings), section("let previousStreamHeight", "el.older.addEventListener("))(
+    ...Object.values(bindings),
+  );
+  resize();
+  stream.offsetWidth = 400;
+  stream.scrollHeight = 1600;
+  resize();
+  expect(stream.scrollTop).toBe(1200);
+  stream.scrollTop -= 35;
+  scroll();
+  expect(state.follow).toBe(true);
+  stream.offsetWidth = 360;
+  stream.scrollHeight = 1800;
+  resize();
+  expect(stream.scrollTop).toBe(1165);
+  state.searchMode = true;
+  state.newCount = 1;
+  state.follow = false;
+  events.length = 0;
+  jump();
+  expect(events).toEqual(["exit", "scroll chat"]);
+  expect(state.newCount).toBe(0);
+});
+
 test("search excerpts show late matches in context and leave complex query interpretation to search", () => {
   const render = compile("renderExcerpt", "function renderExcerpt(", "function renderResult(", {
     flat: compile("flat", "function flat(", "function label(", {}),
@@ -855,6 +909,8 @@ test("a search reply link opens the original author and sequence instead of the 
   expect(links[0].textContent).toContain("#7 by reviewer-2");
   events.click({ stopPropagation: () => actions.push(["stop"]) });
   expect(actions).toEqual([["stop"], ["exit", false], ["jump", 7]]);
+  append(head, { seq: 16, from: "reviewer-2", reply_to_seq: 7, reply_to_agent: "reviewer-2" });
+  expect(links[1].textContent).toBe("Self-reply to #7");
 });
 
 test("a newer already-visible reply jump supersedes an in-flight history jump", async () => {
@@ -1244,10 +1300,13 @@ test("room head renders handoff provenance, missing sources, and source jumps", 
     roomDesc: node(),
     roomStats: node(),
     mobileTitle: node(),
+    mobileDescription: node(),
     pinned: node(),
     pinnedPreview: node(),
     pinnedBody: node(),
     handoff: node(),
+    handoffDetails: node(),
+    handoffPreview: node(),
     handoffInfo: node(),
     handoffOpen: node(),
   };
@@ -1258,12 +1317,15 @@ test("room head renders handoff provenance, missing sources, and source jumps", 
     { state, el, flat: (value) => value },
   );
   renderRoomHead();
+  expect(el.mobileDescription.textContent).toBe("full description");
   expect(el.handoff.hidden).toBe(false);
+  expect(el.handoffPreview.textContent).toBe("source-agent (retired)");
   expect(el.handoffInfo.textContent).toContain("Message #17 from source-agent (retired)");
   expect(el.handoffInfo.textContent).toContain("Selected by selector-agent");
   expect(el.handoffInfo.textContent).toContain("revision 4");
   expect(el.handoffOpen).toMatchObject({
     disabled: false,
+    textContent: "View #17",
     title: "Open message #17",
   });
 
@@ -1272,6 +1334,8 @@ test("room head renders handoff provenance, missing sources, and source jumps", 
   state.current.handoff.source.author_missing = true;
   renderRoomHead();
   expect(el.handoffInfo.textContent).toContain("author record missing");
+  expect(el.handoffPreview.textContent).toBe("source-agent (author record missing)");
+  expect(el.handoffOpen.textContent).toBe("#17 unavailable");
   expect(el.handoffInfo.textContent).toContain("Source is no longer available");
   expect(el.handoffOpen.disabled).toBe(true);
 
@@ -1296,7 +1360,9 @@ test("room head renders handoff provenance, missing sources, and source jumps", 
   expect(jumps).toEqual([17]);
 
   state.current.handoff.source = null;
+  el.handoffDetails.open = true;
   renderRoomHead();
+  expect(el.handoffDetails.open).toBe(false);
   expect(el.handoff.hidden).toBe(true);
   expect(el.handoffOpen.disabled).toBe(true);
 });

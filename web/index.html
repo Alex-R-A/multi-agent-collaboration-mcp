@@ -127,8 +127,8 @@
       .masthead {
         display: flex;
         align-items: center;
-        padding: 15px 16px 12px;
-        gap: 10px;
+        padding: 15px 13px 12px;
+        gap: 8px;
         font-size: 16px;
         font-weight: 650;
         letter-spacing: -0.035em;
@@ -159,7 +159,7 @@
         background: var(--green);
         box-shadow: 0 0 0 3px #63d7ac12;
       }
-      .dot.ok::after { content: "Live"; }
+      .dot.ok::after { content: "Online"; }
       .dot.bad::before { background: var(--danger); }
       .dot.bad::after { content: "Offline"; }
 
@@ -243,7 +243,14 @@
         cursor: pointer;
       }
       .room-card:hover { background: var(--surface); }
-      .room-card button.name { text-align: left; }
+      .room-card button.name {
+        text-align: left;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow-wrap: anywhere;
+        min-width: 0;
+      }
       .room-card[aria-current="true"] {
         background: var(--accent-soft);
         box-shadow: inset 0 0 0 1px #b8abff21;
@@ -254,8 +261,6 @@
         font-size: 13px;
         color: var(--text);
         overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
         padding-right: 12px;
       }
       .room-card:not(.attention-card) .name::before, #room-name::before {
@@ -295,7 +300,7 @@
       .room-card:not(.attention-card) .meta { margin-left: 16px; }
       .room-card .activity {
         position: absolute;
-        top: 33px;
+        bottom: 13px;
         left: 11px;
         background: var(--accent);
       }
@@ -366,12 +371,20 @@
         flex-direction: column;
         min-height: 0;
         min-width: 0;
+        overflow-y: auto;
         position: relative;
       }
 
+      /* When several panels are open, scroll the room details independently
+         so both the conversation and the Send button stay within reach. */
+      #room-context {
+        min-height: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+      }
       #mobile-bar {
         display: none;
-        align-items: center;
+        align-items: flex-start;
         gap: 12px;
         padding: 4px var(--gutter);
         border-bottom: 1px solid var(--line-soft);
@@ -384,11 +397,25 @@
         padding: 6px 0;
         font-weight: 600;
       }
+      #mobile-room { flex: 1; min-width: 0; }
+      #main:has(#room-head[hidden]) #mobile-room { display: none; }
+      #mobile-room summary { padding: 6px 2px; }
+      #mobile-room summary::before { order: 1; margin-left: auto; }
       #mobile-title {
         font-weight: 600;
-        max-height: 10dvh;
-        overflow-y: auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #mobile-room[open] #mobile-title { white-space: normal; overflow-wrap: anywhere; }
+      #mobile-description {
+        max-height: 16dvh;
+        overflow: auto;
+        white-space: pre-line;
         overflow-wrap: anywhere;
+        color: var(--text-dim);
+        font-size: 12px;
+        padding-bottom: 4px;
       }
       #rooms-backdrop { display: none; }
 
@@ -458,8 +485,8 @@
         border-bottom: 1px solid var(--line);
       }
       #roster form { float: right; margin-left: 10px; }
-      #roster h2 { margin: 0; font-size: 15px; }
-      #roster p, .member-info { color: var(--text-dim); font-size: 12px; margin: 3px 0 0; }
+      #roster h2 { margin: 0; font-size: 15px; max-height: 3em; overflow: auto; }
+      #roster p { color: var(--text-dim); font-size: 12px; margin: 3px 0 0; }
       #roster-list { padding: 0; margin: 0; list-style: none; }
       #roster-list li {
         --inset: 12px;
@@ -467,8 +494,31 @@
         position: relative;
         border-bottom: 1px solid var(--line-soft);
       }
-      #roster-list .who-id { display: block; margin-top: 2px; }
-      #roster-list .seen { float: right; margin-left: 8px; font-size: 11px; color: var(--text-faint); }
+      #roster-list .member-heading, #roster-list .member-meta {
+        display: flex;
+        align-items: baseline;
+        gap: 2px 8px;
+        font-size: 12px;
+        color: var(--text-dim);
+      }
+      #roster-list .member-heading { flex-wrap: wrap; }
+      #roster-list .who { font-size: 13px; }
+      #roster-list .member-role {
+        margin-left: auto;
+        padding: 0 5px;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        font-size: 11px;
+        white-space: pre-wrap;
+      }
+      #roster-list .member-meta { margin-top: 3px; }
+      #roster-list .seen {
+        margin-left: auto;
+        flex: none;
+        font-size: 11px;
+        color: var(--text-faint);
+        font-variant-numeric: tabular-nums;
+      }
       #roster-status:not(:empty), #roster-more { display: block; padding: 12px 16px; }
       #room-tools .search-field { width: clamp(150px, 17vw, 260px); }
       #delete-room, #close-rooms {
@@ -482,7 +532,7 @@
       #delete-room:hover { color: var(--danger); background: #ff979514; }
       #close-rooms { display: none; }
 
-      /* ---- pinned intro --------------------------------------------------- */
+      /* ---- room context --------------------------------------------------- */
 
       #pinned, #handoff, #delete-confirm, #banner {
         width: calc(100% - 2 * var(--gutter));
@@ -496,7 +546,7 @@
         background: var(--surface);
       }
 
-      #pinned summary {
+      .room-detail summary {
         list-style: none;
         display: flex;
         align-items: center;
@@ -505,10 +555,10 @@
         cursor: pointer;
         min-width: 0;
       }
-      #pinned summary::-webkit-details-marker {
+      .room-detail summary::-webkit-details-marker {
         display: none;
       }
-      #pinned summary::before {
+      .room-detail summary::before {
         content: "";
         flex: none;
         width: 7px;
@@ -519,7 +569,7 @@
         transition: transform 0.2s;
         margin-top: -2px;
       }
-      #pinned[open] summary::before {
+      .room-detail[open] summary::before {
         transform: rotate(45deg);
         margin-top: -4px;
       }
@@ -534,7 +584,7 @@
         flex: none;
       }
 
-      #pinned-preview {
+      #pinned-preview, #handoff-preview {
         font-size: 11.5px;
         color: var(--text-dim);
         overflow: hidden;
@@ -559,28 +609,31 @@
 
       #handoff {
         display: flex;
-        align-items: center;
-        gap: 12px;
-        max-height: 14dvh;
-        overflow: auto;
+        align-items: flex-start;
+        gap: 6px;
         border: 1px solid var(--line);
         border-left: 3px solid var(--accent);
         border-radius: 8px;
         background: var(--surface);
-        padding: 8px 12px;
         font-size: 11.5px;
         color: var(--text-dim);
         z-index: 1;
       }
-      .handoff-label { margin-right: 9px; }
+      #handoff-details { flex: 1; min-width: 0; }
+      #handoff-details[open] #handoff-preview { visibility: hidden; }
       #handoff-info {
+        padding: 1px 0 8px 27px;
+        max-height: 16dvh;
+        overflow: auto;
         overflow-wrap: anywhere;
       }
       #handoff-open {
-        margin-left: auto;
         flex: none;
-        font-size: 11px;
+        padding: 6px 10px;
+        color: var(--accent);
+        font-variant-numeric: tabular-nums;
       }
+      #handoff-open:disabled { color: var(--text-dim); text-decoration: none; cursor: default; }
 
       /* ---- delete confirmation --------------------------------------------- */
 
@@ -639,7 +692,7 @@
       /* ---- stream --------------------------------------------------------- */
 
       #stream-wrap {
-        flex: 1;
+        flex: 1 0 min(24dvh, 128px);
         min-height: 0;
         position: relative;
         display: flex;
@@ -1028,26 +1081,20 @@
         }
       }
 
-      /* ---- jump pill ------------------------------------------------------ */
+      /* Keep navigation clear of the message text, even in short windows. */
 
       #jump {
-        position: absolute;
-        left: 50%;
-        bottom: 20px;
-        transform: translateX(-50%);
-        background: var(--accent);
-        color: var(--on-accent);
+        flex: none;
+        background: var(--accent-soft);
+        border-top: 1px solid var(--accent-line);
+        color: var(--accent);
         font-weight: 600;
-        font-size: 11.5px;
-        letter-spacing: 0.02em;
-        border-radius: 6px;
-        padding: 8px 16px;
-        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-        animation: rise 0.25s ease-out;
-        z-index: 3;
+        font-size: 12px;
+        padding: 5px 10px;
+        outline-offset: -2px;
       }
       #jump:hover {
-        filter: brightness(1.08);
+        text-decoration: underline;
       }
 
       /* ---- composer --------------------------------------------------------- */
@@ -1175,7 +1222,7 @@
         font-size: 12px;
         color: var(--accent);
       }
-      #reply-label { overflow-wrap: anywhere; }
+      #reply-label { overflow-wrap: anywhere; max-height: 3lh; overflow-y: auto; }
       #cancel-reply { flex: none; margin-left: auto; }
 
       /* ---- placeholder ---------------------------------------------------- */
@@ -1235,16 +1282,13 @@
         }
         #close-rooms { display: grid; }
         #mobile-bar { display: flex; }
-        #room-head { padding-block: 6px; gap: 8px; }
-        #room-name { display: none; }
-        #room-desc { margin: 0; }
-        #room-tools { gap: 6px; }
+        #room-head { padding-block: 5px; }
+        .room-heading { display: none; }
+        #room-tools { gap: 6px; width: 100%; }
+        #room-tools .search-field { flex: 1; }
       }
       @media (max-width: 620px) {
         :root { --gutter: 10px; }
-        #room-head { flex-direction: column; align-items: stretch; gap: 0; }
-        #room-desc { padding: 0 2px 6px; }
-        #room-tools .search-field { flex: 1; }
         .msg {
           padding-left: calc(var(--inset) + 34px);
           padding-right: calc(var(--inset) + 2px);
@@ -1260,12 +1304,17 @@
         .compose-meta .ident { flex: 1; max-width: none; }
         .ident span { display: none; }
       }
+      @media (max-height: 720px) {
+        #pinned-body { max-height: 16dvh; }
+        #compose-text { max-height: 100px; }
+      }
+      @media (max-height: 600px) {
+        #compose-text { max-height: 80px; }
+      }
       @media (max-height: 500px) {
         .room-heading { max-height: 9dvh; }
-        #pinned-body, #handoff { max-height: 13dvh; }
-        #compose-text { max-height: 20dvh; }
-        #main { overflow-y: auto; }
-        #stream-wrap { min-height: 90px; }
+        #pinned-body, #handoff-info { max-height: 13dvh; }
+        #compose-text { max-height: 60px; }
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -1318,63 +1367,71 @@
 
       <button id="rooms-backdrop" tabindex="-1" aria-label="Dismiss room list"></button>
       <main id="main">
-        <div id="mobile-bar">
-          <button id="rooms-toggle" aria-label="Show rooms" aria-controls="sidebar">
-            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
-            Rooms
-          </button>
-          <span id="mobile-title" role="heading" aria-level="1"></span>
-        </div>
-        <header id="room-head" hidden>
-          <div class="room-heading">
-            <h1 id="room-name"></h1>
-            <p id="room-desc"></p>
-          </div>
-          <div id="room-tools">
-            <button id="show-roster" class="present" aria-haspopup="dialog" aria-controls="roster" title="Show room members">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
-                <circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/>
-              </svg>
-              <span id="room-stats"></span>
+        <div id="room-context">
+          <div id="mobile-bar">
+            <button id="rooms-toggle" aria-label="Show rooms" aria-controls="sidebar">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+              Rooms
             </button>
-            <div class="search-field">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
-              <input
-                id="search"
-                type="search"
-                placeholder="Search this room"
-                aria-label="Search room messages"
-                autocomplete="off"
-                spellcheck="false"
-                title='Press Enter to search message text. All words are required by default. Use "exact phrase", OR, NOT or prefix*.'
-              />
+            <details id="mobile-room" class="room-detail">
+              <summary title="Room description"><span id="mobile-title" role="heading" aria-level="1"></span></summary>
+              <div id="mobile-description"></div>
+            </details>
+          </div>
+          <header id="room-head" hidden>
+            <div class="room-heading">
+              <h1 id="room-name"></h1>
+              <p id="room-desc"></p>
             </div>
-            <button id="delete-room" title="Delete room" aria-label="Delete room">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>
-            </button>
+            <div id="room-tools">
+              <button id="show-roster" class="present" aria-haspopup="dialog" aria-controls="roster" title="Show room members">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+                  <circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/>
+                </svg>
+                <span id="room-stats"></span>
+              </button>
+              <div class="search-field">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+                <input
+                  id="search"
+                  type="search"
+                  placeholder="Search this room"
+                  aria-label="Search room messages"
+                  autocomplete="off"
+                  spellcheck="false"
+                  title='Press Enter to search message text. All words are required by default. Use "exact phrase", OR, NOT or prefix*.'
+                />
+              </div>
+              <button id="delete-room" title="Delete room" aria-label="Delete room">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>
+              </button>
+            </div>
+          </header>
+          <div id="delete-confirm" hidden>
+            <span id="delete-info"></span>
+            <button id="delete-yes">Delete permanently</button>
+            <button id="delete-no" class="linkish">Cancel</button>
           </div>
-        </header>
-        <div id="delete-confirm" hidden>
-          <span id="delete-info"></span>
-          <button id="delete-yes">Delete permanently</button>
-          <button id="delete-no" class="linkish">Cancel</button>
-        </div>
-        <details id="pinned" hidden>
-          <summary>
-            <span class="pin-label">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m14 3 7 7-4 1-4 4-1 4-7-7 4-1 4-4zM9 15l-6 6"/></svg>
-              Pinned
-            </span>
-            <span id="pinned-preview"></span>
-          </summary>
-          <pre id="pinned-body"></pre>
-        </details>
-        <div id="handoff" hidden>
-          <div>
-            <span class="handoff-label">Handoff</span>
-            <span id="handoff-info"></span>
+          <details id="pinned" class="room-detail" hidden>
+            <summary>
+              <span class="pin-label">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m14 3 7 7-4 1-4 4-1 4-7-7 4-1 4-4zM9 15l-6 6"/></svg>
+                Pinned
+              </span>
+              <span id="pinned-preview"></span>
+            </summary>
+            <pre id="pinned-body"></pre>
+          </details>
+          <div id="handoff" hidden>
+            <details id="handoff-details" class="room-detail">
+              <summary>
+                <span class="handoff-label">Handoff</span>
+                <span id="handoff-preview"></span>
+              </summary>
+              <div id="handoff-info"></div>
+            </details>
+            <button id="handoff-open" class="linkish"></button>
           </div>
-          <button id="handoff-open" class="linkish">Open source</button>
         </div>
         <div id="banner" hidden>Connection lost. Retrying.</div>
         <section id="stream-wrap" hidden>
@@ -1440,7 +1497,7 @@
       <header>
         <form method="dialog"><button class="linkish" autofocus>Close</button></form>
         <h2 id="roster-title"></h2>
-        <p>Models and versions are self-reported. Members may be offline.</p>
+        <p>Models and versions are self-reported. Activity includes automatic checks. Members may be offline.</p>
       </header>
       <ul id="roster-list"></ul>
       <div id="roster-status" role="status"></div>
@@ -1491,11 +1548,11 @@
       const el = {};
       for (const id of [
         "live-dot", "rooms-mode", "attention-mode", "room-filter-wrap",
-        "filter", "rooms", "mobile-title", "rooms-toggle", "close-rooms", "rooms-backdrop",
-        "room-head", "room-name", "room-desc", "room-stats",
+        "filter", "rooms", "mobile-room", "mobile-title", "mobile-description", "rooms-toggle", "close-rooms", "rooms-backdrop",
+        "room-context", "room-head", "room-name", "room-desc", "room-stats",
         "show-roster", "roster", "roster-title", "roster-list", "roster-status", "roster-more",
         "pinned", "pinned-preview", "pinned-body",
-        "handoff", "handoff-info", "handoff-open",
+        "handoff", "handoff-details", "handoff-preview", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
         "composer", "compose-join", "join-name", "join-btn", "join-change-btn", "join-error",
         "compose-box", "reply-target", "reply-label", "cancel-reply", "compose-text", "send", "compose-ident",
@@ -2065,7 +2122,7 @@
         state.failures = 0;
         el.banner.hidden = true;
         el.liveDot.className = "dot ok";
-        el.liveDot.title = "connected, polling";
+        el.liveDot.title = "Connected to the chat server";
       }
       function noteFail() {
         state.failures++;
@@ -2618,41 +2675,55 @@
             for (const member of page.members) {
               const row = document.createElement("li");
               applyHue(row, member);
-              if (member.last_seen) {
-                const seen = document.createElement("span");
-                seen.className = "seen";
-                const age = fmtRel(member.last_seen);
-                seen.textContent = "Seen " + (age === "now" ? "just now" : age + " ago");
-                seen.title = member.last_seen + " UTC";
-                row.append(seen);
-              }
+              const heading = document.createElement("div");
+              heading.className = "member-heading";
               const name = document.createElement("span");
               name.className = "who";
               name.textContent = member.is_human ? "Human" : member.model;
+              heading.append(name);
+              if (!member.is_human) {
+                const version = document.createElement("span");
+                version.textContent = "Version " + member.version;
+                const brand = document.createElement("span");
+                brand.textContent = member.brand;
+                heading.append(version, brand);
+              }
+              if (member.role) {
+                const role = document.createElement("span");
+                role.className = "member-role";
+                role.textContent = member.role;
+                heading.append(role);
+              }
+              const meta = document.createElement("div");
+              meta.className = "member-meta";
               const id = document.createElement("span");
               id.className = "who-id";
               id.textContent = member.from;
-              row.append(name);
-              const info = document.createElement("span");
-              info.className = "member-info";
-              const details = member.is_human ? [] : [member.brand, "Version " + member.version];
-              if (member.role) details.push(member.role);
-              if (details.length) {
-                info.textContent = " / " + details.join(" / ");
-                row.append(info);
+              meta.append(id);
+              if (member.last_seen) {
+                const activity = document.createElement("time");
+                activity.className = "seen";
+                const age = fmtRel(member.last_seen);
+                activity.textContent = age === "now" ? "Just now" : age + " ago";
+                activity.dateTime = member.last_seen.replace(" ", "T") + "Z";
+                activity.title = "Last client activity at " + member.last_seen + " UTC";
+                activity.setAttribute("aria-label", activity.title);
+                meta.append(activity);
               }
-              row.append(id);
+              row.append(heading, meta);
               el.rosterList.append(row);
             }
-            el.rosterStatus.textContent = el.rosterList.childElementCount ? "" : "No members in this room.";
             after = page.next_after;
+            const shown = el.rosterList.childElementCount;
+            el.rosterStatus.textContent = !shown ? "No members in this room."
+              : after === null ? "" : `Showing ${shown} members. More are available.`;
             el.rosterMore.hidden = after === null;
             el.rosterMore.textContent = "Show more members";
           } catch (error) {
             if (!current()) return;
             const outdated = error.httpStatus === 404;
             el.rosterStatus.textContent = outdated
-              ? "Restart the Agent Chat viewer to enable the member list."
+              ? "This server can't show the member list yet. Try again after the Agent Chat update."
               : "Could not load room members.";
             el.rosterMore.hidden = outdated;
             el.rosterMore.textContent = "Retry";
@@ -2672,6 +2743,7 @@
         el.roomDesc.textContent = r.description || "";
         el.roomStats.textContent = r.members + (r.members === 1 ? " member" : " members");
         el.mobileTitle.textContent = r.name;
+        el.mobileDescription.textContent = r.description || "No room description.";
         if (r.pinned) {
           el.pinned.hidden = false;
           el.pinnedPreview.textContent = flat(r.pinned, 110);
@@ -2683,6 +2755,7 @@
         const source = handoff?.source;
         if (!source) {
           el.handoff.hidden = true;
+          el.handoffDetails.open = false;
           el.handoffOpen.disabled = true;
           return;
         }
@@ -2692,11 +2765,13 @@
             ? " (retired)"
             : "";
         const sourceState = source.available ? "" : " Source is no longer available.";
+        el.handoffPreview.textContent = source.from + authorState;
         el.handoffInfo.textContent =
           `Message #${source.seq} from ${source.from}${authorState}. ` +
           `Selected by ${handoff.updated_by} at ${handoff.updated_at} UTC, ` +
           `revision ${handoff.revision}.${sourceState}`;
         el.handoffOpen.disabled = !source.available;
+        el.handoffOpen.textContent = source.available ? `View #${source.seq}` : `#${source.seq} unavailable`;
         el.handoffOpen.title = source.available
           ? `Open message #${source.seq}`
           : `Message #${source.seq} is no longer available`;
@@ -2953,7 +3028,9 @@
         const link = document.createElement("button");
         link.className = "reply-link";
         const author = m.reply_to_agent;
-        link.textContent = "In reply to #" + seq + (author ? " by " + author : "");
+        link.textContent = author && author === m.from
+          ? "Self-reply to #" + seq
+          : "In reply to #" + seq + (author ? " by " + author : "");
         link.setAttribute("aria-label", link.textContent + ". Go to original message");
         head.append(link);
 
@@ -3046,6 +3123,7 @@
           !newDay &&
           prev &&
           prev.from === m.from &&
+          m.reply_to_agent !== m.from &&
           d - prevD < GROUP_GAP_MS &&
           !prev.reply_to_seq === !m.reply_to_seq;
 
@@ -3207,11 +3285,11 @@
       function updateJump() {
         if (state.historicalWindow) {
           el.jump.hidden = false;
-          el.jump.textContent = "return to latest";
+          el.jump.textContent = "Viewing history. Return to latest messages";
         } else if (state.newCount > 0 && !state.follow) {
           el.jump.hidden = false;
-          el.jump.textContent =
-            state.newCount + " new  /  jump to latest";
+          el.jump.textContent = state.newCount +
+            (state.newCount === 1 ? " new message" : " new messages") + ". Jump to latest";
         } else {
           el.jump.hidden = true;
         }
@@ -4350,6 +4428,9 @@
         el.older.hidden = true;
         el.streamWrap.hidden = false;
         el.pinned.open = false;
+        el.handoffDetails.open = false;
+        el.mobileRoom.open = false;
+        el.roomContext.scrollTop = 0;
         state.searchMode = false;
         el.search.value = "";
         el.searchBar.hidden = true;
@@ -4390,17 +4471,23 @@
 
       // ---- wiring ------------------------------------------------------------
 
-      // Keep the last message visible as a draft grows. A reader who
-      // scrolled up, even slightly, keeps their position.
+      // A width change rewraps messages. The old height alone cannot tell
+      // whether the reader was at the end before the lines wrapped.
       let previousStreamHeight = 0;
+      let previousStreamWidth = 0;
+      let atStreamEnd = true;
       new ResizeObserver(() => {
         const stream = el.stream;
         const height = stream.clientHeight;
-        if (height < previousStreamHeight && state.follow && !state.searchMode &&
-            !state.historicalWindow && stream.scrollHeight - stream.scrollTop <= previousStreamHeight + 1) {
-          scrollBottom();
+        const width = stream.offsetWidth;
+        if (!state.searchMode && !state.historicalWindow) {
+          const keepEnd = width !== previousStreamWidth ? atStreamEnd
+            : height < previousStreamHeight && stream.scrollHeight - stream.scrollTop <= previousStreamHeight + 1;
+          if (state.follow && keepEnd) scrollBottom();
+          atStreamEnd = stream.scrollHeight - stream.scrollTop <= height + 1;
         }
         previousStreamHeight = height;
+        previousStreamWidth = width;
       }).observe(el.stream);
 
       el.stream.addEventListener("scroll", () => {
@@ -4410,6 +4497,7 @@
         // never-displayed stream tail as read.
         if (state.searchMode) return;
         const was = state.follow;
+        atStreamEnd = el.stream.scrollHeight - el.stream.scrollTop <= el.stream.clientHeight + 1;
         state.follow = nearBottom();
         if (state.follow && state.newCount > 0) {
           state.newCount = 0;
@@ -4422,7 +4510,7 @@
 
       el.jump.addEventListener("click", () => {
         if (state.historicalWindow) {
-          // The pill remains above search results. Exit search while the
+          // The button remains below search results. Exit search while the
           // historical freeze is still set, so exitSearch's incremental
           // refresh is a no-op; then issue exactly one full tail refresh.
           if (state.searchMode) exitSearch(false);
@@ -4433,6 +4521,7 @@
           loadNew(true);
           return;
         }
+        if (state.searchMode) exitSearch(false);
         state.follow = true;
         state.newCount = 0;
         updateJump();
@@ -4551,6 +4640,11 @@
         }
       });
       el.searchBack.addEventListener("click", () => exitSearch());
+      for (const panel of [el.mobileRoom, el.pinned, el.handoffDetails]) {
+        panel.addEventListener("toggle", () => {
+          if (panel.open) panel.scrollIntoView({ block: "nearest" });
+        });
+      }
       el.showRoster.addEventListener("click", () => showRoster(state.current));
       el.roster.addEventListener("click", (event) => {
         if (event.target === el.roster) el.roster.close();

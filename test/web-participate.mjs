@@ -50,7 +50,7 @@ check(
   "historical viewer snapshots do not poll through the intervening backlog",
   viewerSource.includes("state.historicalWindow = true;") &&
     viewerSource.includes("if (state.historicalWindow && !initial) return;") &&
-    viewerSource.includes('el.jump.textContent = "return to latest";') &&
+    viewerSource.includes('el.jump.textContent = "Viewing history. Return to latest messages";') &&
     /if \(state\.historicalWindow\) \{[\s\S]{0,400}?if \(state\.searchMode\) exitSearch\(false\);\s*state\.historicalWindow = false;[\s\S]{0,300}?loadNew\(true\);/.test(
       viewerSource,
     ),
