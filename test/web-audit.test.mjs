@@ -550,6 +550,7 @@ function makeReadHarness() {
     noOlderHistory: true, gap: false, replyTo: null, draftReplies: {},
   };
   const el = {
+    roster: { open: false },
     markall: {}, older: { classList: { toggle() {} } },
     msgs: { textContent: "" }, composeError: { textContent: "" },
   };
@@ -596,7 +597,7 @@ function makeReadHarness() {
   Function(...Object.keys(markBindings), section('el.markall.addEventListener("click"', 'el.filter.addEventListener("input"'))(
     ...Object.values(markBindings),
   );
-  return { state, replies, calls, acknowledgeTruncated, maybeMarkRead,
+  return { state, roster: el.roster, replies, calls, acknowledgeTruncated, maybeMarkRead,
     markAll: () => markAll(), computeGap, loadNew,
     document: bindings.document,
     setResponse: (next) => { response = next; },
@@ -698,9 +699,10 @@ test("a stale truncated-preview control cannot mark a replacement identity", asy
   expect(h.calls).toEqual([]);
 });
 
-test.each(["hidden", "search", "identity", "not-following", "gap"])("quiet poll retry preserves the %s guard", async (guard) => {
+test.each(["hidden", "search", "roster", "identity", "not-following", "gap"])("quiet poll retry preserves the %s guard", async (guard) => {
   const h = makeReadHarness();
   if (guard === "hidden") h.document.visibilityState = "hidden";
+  if (guard === "roster") h.roster.open = true;
   if (guard === "search") h.state.searchMode = true;
   if (guard === "identity") h.changeIdentity("human-replacement-1");
   if (guard === "not-following") h.state.follow = false;
@@ -809,14 +811,40 @@ test("older history completion leaves search controls hidden", async () => {
   expect(gapChecks).toBe(0);
 });
 
+test("a search reply link opens the original author and sequence instead of the matching row", () => {
+  const events = {};
+  const actions = [];
+  const button = {
+    setAttribute() {},
+    addEventListener(type, listener) { events[type] = listener; },
+  };
+  const append = compile("appendReplyLink", "function appendReplyLink(", "function buildMsg(", {
+    state: { current: { id: 1 }, searchMode: true },
+    document: { createElement: () => button },
+    exitSearch: (scroll) => actions.push(["exit", scroll]),
+    jumpToSeq: (seq) => actions.push(["jump", seq]),
+  });
+  const links = [];
+  const head = { append: (node) => links.push(node) };
+  append(head, { seq: 14 });
+  expect(links).toHaveLength(0);
+  append(head, { seq: 15, reply_to_seq: 7, reply_to_agent: "reviewer-2" });
+  expect(links).toHaveLength(1);
+  expect(links[0].textContent).toContain("#7 by reviewer-2");
+  events.click({ stopPropagation: () => actions.push(["stop"]) });
+  expect(actions).toEqual([["stop"], ["exit", false], ["jump", 7]]);
+});
+
 test("a newer already-visible reply jump supersedes an in-flight history jump", async () => {
   const response = deferred();
   const state = { current: { id: 1 }, roomEpoch: 1, jumpSeq: 0, msgs: [{ seq: 10 }] };
   const scrolled = [];
-  const el = { msgs: { querySelector(selector) {
+  const focused = [];
+  const el = { stream: { clientHeight: 300 }, msgs: { querySelector(selector) {
     const seq = Number(selector.match(/"(\d+)"/)?.[1]);
     return state.msgs.some((row) => row.seq === seq)
-      ? { classList: { add() {}, remove() {} }, scrollIntoView: () => scrolled.push(seq) }
+      ? { classList: { add() {}, remove() {} }, focus: () => focused.push(seq),
+          offsetHeight: 80, scrollIntoView: () => scrolled.push(seq) }
       : null;
   } } };
   const jumpToSeq = compile("jumpToSeq", "async function jumpToSeq(", "function buildMsg(", {
@@ -829,6 +857,7 @@ test("a newer already-visible reply jump supersedes an in-flight history jump", 
   response.resolve({ messages: [{ seq: 4 }] });
   await first;
   expect(scrolled).toEqual([10]);
+  expect(focused).toEqual([10]);
   expect(state.msgs).toEqual([{ seq: 10 }]);
   expect(state.historicalWindow).toBeFalsy();
 });
@@ -1867,6 +1896,34 @@ test("attention endpoint size-trims escape-heavy metadata without losing pages",
     await stopViewer(viewer?.child);
     isolated.close();
   }
+});
+
+test("room members page through joined identities, including silent members and excluding departures", async () => {
+  const room = mkRoom(store, "roster-" + randomUUID());
+  const path = base + "/api/room-members?room=" + room.id;
+  expect(await (await fetch(path)).json()).toEqual({ members: [], next_after: null });
+  const departed = mkMember(store, room.id, "departed-roster");
+  store.leaveRoom(room.id, departed);
+  const expected = Array.from({ length: 100 }, (_, i) =>
+    mkMember(store, room.id, "roster-" + (100 - i), {
+      brand: "Brand", model: "Shared", version: "2.0", role: "Reviewer",
+    }));
+  const human = mkHuman(store, "roster-reader");
+  store.joinRoom(room.id, human);
+  const before = store.getMembership(room.id, human);
+  const first = await (await fetch(path)).json();
+  expect(first.members.map((member) => member.from)).toEqual(expected);
+  expect(first.members[0]).toEqual({
+    from: "roster-100", brand: "Brand", model: "Shared", version: "2.0",
+    role: "Reviewer", is_human: 0, last_seen: expect.any(String),
+  });
+  expect(first.next_after).toBeGreaterThan(0);
+  const next = await (await fetch(path + "&after=" + first.next_after)).json();
+  expect(next.members).toEqual([expect.objectContaining({ from: human, is_human: 1, model: null })]);
+  expect(next.next_after).toBeNull();
+  expect(store.getMembership(room.id, human)).toEqual(before);
+  expect((await fetch(path + "&after=-1")).status).toBe(400);
+  expect((await fetch(base + "/api/room-members?room=0")).status).toBe(400);
 });
 
 test("room detail exposes bounded handoff provenance and survives source pruning", async () => {

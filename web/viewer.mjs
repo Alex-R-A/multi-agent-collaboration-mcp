@@ -343,6 +343,25 @@ function roomExists(roomId) {
   return !!d.prepare("SELECT 1 FROM rooms WHERE id = ?").get(roomId);
 }
 
+// Same membership rule as the room counts. Fetch only on request, in join
+// order like list_agents. A quiet member need never have posted a message.
+function roomMembers(d, roomId, after) {
+  const limit = 100;
+  const rows = d.prepare(
+    `SELECT m.rowid AS cursor, m.agent_id AS "from", a.is_human,
+            a.brand, a.model, a.version, substr(m.role, 1, 200) AS role, m.last_seen
+       FROM memberships m JOIN agents a ON a.id = m.agent_id
+      WHERE m.room_id = ? AND m.left_at IS NULL AND m.rowid > ?
+      ORDER BY m.rowid LIMIT ?`,
+  ).all(roomId, after, limit + 1);
+  const more = rows.length > limit;
+  if (more) rows.pop();
+  return {
+    members: rows.map(({ cursor: _cursor, ...member }) => member),
+    next_after: more ? rows.at(-1).cursor : null,
+  };
+}
+
 // Message columns for the JSON endpoints. Bodies are capped in SQL (substr
 // is codepoint-aware, no surrogate splitting): agents can legally post up to
 // SQLITE_MAX_LENGTH, and one such message must not balloon a page into
@@ -1401,6 +1420,18 @@ async function handleRequest(req, res) {
       const d = getDb();
       if (!d) return sendJson(res, 200, { room: null, error: dbUnavailableError() });
       return sendJson(res, 200, { room: getRoomDetail(roomId) });
+    }
+    if (url.pathname === "/api/room-members") {
+      const roomId = Number(url.searchParams.get("room"));
+      const after = Number(url.searchParams.get("after") ?? 0);
+      if (!Number.isSafeInteger(roomId) || roomId <= 0 ||
+          !Number.isSafeInteger(after) || after < 0) {
+        return sendJson(res, 400, { error: "Expected a positive room id and non-negative after cursor" });
+      }
+      const d = getDb();
+      if (!d) return sendJson(res, 503, { error: dbUnavailableError() });
+      const page = d.transaction(() => roomExists(roomId) ? roomMembers(d, roomId, after) : null)();
+      return sendJson(res, 200, page ?? { error: "Room no longer exists." });
     }
     if (url.pathname === "/api/room-exists") {
       // Deletion confirmation for an open room displaced from the capped room

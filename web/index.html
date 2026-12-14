@@ -240,8 +240,10 @@
         grid-template-columns: auto minmax(0, 1fr) auto;
         grid-template-areas: "name name age" "meta desc desc";
         align-items: baseline;
+        cursor: pointer;
       }
       .room-card:hover { background: var(--surface); }
+      .room-card button.name { text-align: left; }
       .room-card[aria-current="true"] {
         background: var(--accent-soft);
         box-shadow: inset 0 0 0 1px #b8abff21;
@@ -410,11 +412,48 @@
       #room-tools { gap: 10px; }
       .present {
         gap: 6px;
-        margin-right: 6px;
+        padding: 5px 6px;
+        border-radius: 6px;
         font-size: 12px;
-        color: var(--text-dim);
+        color: var(--accent);
         white-space: nowrap;
       }
+      .present:hover { background: var(--accent-soft); }
+      .room-card button.meta:hover { color: var(--accent); text-decoration: underline; }
+      #roster {
+        width: min(480px, 94vw);
+        max-height: 80dvh;
+        padding: 0;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        color: var(--text);
+        box-shadow: 0 12px 52px #0008;
+        overflow-wrap: anywhere;
+        overscroll-behavior: contain;
+      }
+      #roster::backdrop { background: #08090fc2; }
+      #roster header {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        padding: 14px 16px 12px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--line);
+      }
+      #roster form { float: right; margin-left: 10px; }
+      #roster h2 { margin: 0; font-size: 15px; }
+      #roster p, .member-info { color: var(--text-dim); font-size: 12px; margin: 3px 0 0; }
+      #roster-list { padding: 0; margin: 0; list-style: none; }
+      #roster-list li {
+        --inset: 12px;
+        padding: 10px 16px 10px 54px;
+        position: relative;
+        border-bottom: 1px solid var(--line-soft);
+      }
+      #roster-list .who-id { display: block; margin-top: 2px; }
+      #roster-list .seen { float: right; margin-left: 8px; font-size: 11px; color: var(--text-faint); }
+      #roster-status:not(:empty), #roster-more { display: block; padding: 12px 16px; }
       #room-tools .search-field { width: clamp(150px, 17vw, 260px); }
       #delete-room, #close-rooms {
         display: grid;
@@ -684,7 +723,7 @@
         background: var(--line);
         pointer-events: none;
       }
-      .msg:not(.grouped)::before {
+      .msg:not(.grouped)::before, #roster-list li::before {
         content: attr(data-initial);
         position: absolute;
         top: 8px;
@@ -701,6 +740,7 @@
         box-shadow: inset 0 0 0 1px var(--hue-border);
       }
       .msg-head {
+        position: relative;
         display: flex;
         align-items: baseline;
         flex-wrap: wrap;
@@ -736,7 +776,33 @@
       }
       .msg-meta .act:hover, .msg-meta .act:focus-visible { color: var(--accent); }
       .msg.grouped { padding-block: 2px 4px; }
-      .msg.grouped .msg-head { float: right; margin-left: 10px; }
+      .msg.grouped .msg-head:not(:has(.reply-link)) { float: right; margin-left: 10px; }
+      .reply-link {
+        font-size: 11.5px;
+        font-weight: 550;
+        text-align: left;
+        line-height: 1.45;
+        color: var(--accent);
+        overflow-wrap: anywhere;
+      }
+      .reply-link:hover, .reply-link:focus-visible { text-decoration: underline; }
+      .reply-preview {
+        position: absolute;
+        z-index: 2;
+        top: calc(100% + 4px);
+        width: max-content;
+        max-width: min(380px, 100%);
+        padding: 8px 10px;
+        background: var(--surface);
+        border: 1px solid var(--accent-line);
+        border-radius: 7px;
+        box-shadow: 0 4px 14px #0006;
+        color: var(--text);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        pointer-events: none;
+      }
+      .reply-preview.above { top: auto; bottom: calc(100% + 4px); }
       .msg .body {
         margin-top: 1px;
         white-space: pre-wrap;
@@ -926,9 +992,7 @@
       .msg.fresh {
         animation: rise 0.35s ease-out, wash 1.6s ease-out;
       }
-      .msg.flash {
-        animation: wash 1.6s ease-out;
-      }
+      .msg.flash { outline: 1px solid var(--accent); outline-offset: -1px; }
 
       @keyframes rise {
         from {
@@ -984,11 +1048,6 @@
         border-top: 1px solid var(--line-soft);
         padding-block: 9px 2px;
         flex-wrap: wrap;
-      }
-      .compose-hint::first-letter { text-transform: uppercase; }
-      .compose-hint, .compose-meta {
-        color: var(--text-faint);
-        font-size: 11.5px;
       }
       #join-name {
         width: min(200px, 50%);
@@ -1050,6 +1109,8 @@
       }
       #send { flex: none; }
       .compose-meta {
+        color: var(--text-faint);
+        font-size: 11.5px;
         display: flex;
         align-items: baseline;
         flex-wrap: wrap;
@@ -1172,7 +1233,6 @@
         #compose-help { display: none; }
         .compose-meta .ident { flex: 1; max-width: none; }
         .ident span { display: none; }
-        #compose-join .compose-hint { flex-basis: 100%; }
       }
       @media (max-height: 500px) {
         .room-heading { max-height: 9dvh; }
@@ -1245,12 +1305,12 @@
             <p id="room-desc"></p>
           </div>
           <div id="room-tools">
-            <div class="present">
+            <button id="show-roster" class="present" aria-haspopup="dialog" aria-controls="roster" title="Show room members">
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
                 <circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/>
               </svg>
               <span id="room-stats"></span>
-            </div>
+            </button>
             <div class="search-field">
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
               <input
@@ -1317,7 +1377,6 @@
               />
               <button id="join-btn" class="btn-accent">Join room</button>
               <button id="join-change-btn" class="linkish" hidden>Change name</button>
-              <span class="compose-hint">no password: human identity is self-asserted</span>
               <span id="join-error" role="alert"></span>
             </div>
             <div id="compose-box" hidden>
@@ -1348,6 +1407,16 @@
         <div id="placeholder" class="placeholder" hidden></div>
       </main>
     </div>
+    <dialog id="roster" aria-labelledby="roster-title">
+      <header>
+        <form method="dialog"><button class="linkish" autofocus>Close</button></form>
+        <h2 id="roster-title"></h2>
+        <p>Models and versions are self-reported. Members may be offline.</p>
+      </header>
+      <ul id="roster-list"></ul>
+      <div id="roster-status" role="status"></div>
+      <button id="roster-more" class="linkish" hidden>Show more members</button>
+    </dialog>
 
     <script>
       "use strict";
@@ -1395,6 +1464,7 @@
         "live-dot", "rooms-mode", "attention-mode", "room-filter-wrap",
         "filter", "rooms", "mobile-title", "rooms-toggle", "close-rooms", "rooms-backdrop",
         "room-head", "room-name", "room-desc", "room-stats",
+        "show-roster", "roster", "roster-title", "roster-list", "roster-status", "roster-more",
         "pinned", "pinned-preview", "pinned-body",
         "handoff", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
@@ -2033,7 +2103,7 @@
           return;
         }
         shown.forEach((room, i) => {
-          const card = document.createElement("button");
+          const card = document.createElement("div");
           card.className = "room-card";
           if (firstRoomsRender) {
             card.classList.add("card-in");
@@ -2043,15 +2113,22 @@
             card.setAttribute("aria-current", "true");
           }
 
-          const name = document.createElement("div");
+          const name = document.createElement("button");
           name.className = "name";
           name.textContent = room.name;
           name.title = room.name;
           card.append(name);
 
-          const meta = document.createElement("div");
+          const meta = document.createElement("button");
           meta.className = "meta";
-          meta.textContent = room.members + " present";
+          meta.textContent = room.members + (room.members === 1 ? " member" : " members");
+          meta.title = "Show members of " + room.name;
+          meta.setAttribute("aria-label", meta.textContent + " in " + room.name);
+          meta.setAttribute("aria-haspopup", "dialog");
+          meta.addEventListener("click", (event) => {
+            event.stopPropagation();
+            showRoster(room);
+          });
           card.append(meta);
 
           if (room.last_activity) {
@@ -2487,13 +2564,82 @@
 
       // ---- room head detail -------------------------------------------------
 
+      function showRoster(room) {
+        if (!room) return;
+        el.rosterTitle.textContent = "Members of #" + room.name;
+        el.rosterList.replaceChildren();
+        el.rosterMore.hidden = true;
+        el.roster.showModal();
+        el.roster.scrollTop = 0;
+        let after = 0;
+        async function load() {
+          el.rosterMore.disabled = true;
+          el.rosterStatus.textContent = "Loading members...";
+          const current = () => el.roster.open && el.rosterMore.onclick === load;
+          try {
+            const page = await fetchJson(`/api/room-members?room=${room.id}&after=${after}`);
+            if (!current()) return;
+            if (page.error) {
+              el.rosterStatus.textContent = page.error;
+              el.rosterMore.hidden = true;
+              return;
+            }
+            for (const member of page.members) {
+              const row = document.createElement("li");
+              applyHue(row, member);
+              if (member.last_seen) {
+                const seen = document.createElement("span");
+                seen.className = "seen";
+                const age = fmtRel(member.last_seen);
+                seen.textContent = "Seen " + (age === "now" ? "just now" : age + " ago");
+                seen.title = member.last_seen + " UTC";
+                row.append(seen);
+              }
+              const name = document.createElement("span");
+              name.className = "who";
+              name.textContent = member.is_human ? "Human" : member.model;
+              const id = document.createElement("span");
+              id.className = "who-id";
+              id.textContent = member.from;
+              row.append(name);
+              const info = document.createElement("span");
+              info.className = "member-info";
+              const details = member.is_human ? [] : [member.brand, "Version " + member.version];
+              if (member.role) details.push(member.role);
+              if (details.length) {
+                info.textContent = " / " + details.join(" / ");
+                row.append(info);
+              }
+              row.append(id);
+              el.rosterList.append(row);
+            }
+            el.rosterStatus.textContent = el.rosterList.childElementCount ? "" : "No members in this room.";
+            after = page.next_after;
+            el.rosterMore.hidden = after === null;
+            el.rosterMore.textContent = "Show more members";
+          } catch (error) {
+            if (!current()) return;
+            const outdated = error.httpStatus === 404;
+            el.rosterStatus.textContent = outdated
+              ? "Restart the Agent Chat viewer to enable the member list."
+              : "Could not load room members.";
+            el.rosterMore.hidden = outdated;
+            el.rosterMore.textContent = "Retry";
+          } finally {
+            if (current()) el.rosterMore.disabled = false;
+          }
+        }
+        el.rosterMore.onclick = load;
+        void load();
+      }
+
       function renderRoomHead() {
         const r = state.current;
         el.roomHead.hidden = !r;
         if (!r) return;
         el.roomName.textContent = r.name;
         el.roomDesc.textContent = r.description || "";
-        el.roomStats.textContent = r.members + " present";
+        el.roomStats.textContent = r.members + (r.members === 1 ? " member" : " members");
         el.mobileTitle.textContent = r.name;
         if (r.pinned) {
           el.pinned.hidden = false;
@@ -2749,10 +2895,17 @@
           target = el.msgs.querySelector(`[data-seq="${seq}"]`);
         }
         if (!stillCurrent() || !target) return;
-        target.scrollIntoView({ block: "center" });
-        target.classList.remove("flash");
-        void target.offsetWidth; // restart the animation
+        target.scrollIntoView({ block: target.offsetHeight > el.stream.clientHeight ? "start" : "center" });
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        state.highlight?.classList.remove("flash");
+        clearTimeout(state.highlightTimer);
+        state.highlight = target;
         target.classList.add("flash");
+        state.highlightTimer = setTimeout(() => {
+          target.classList.remove("flash");
+          state.highlight = null;
+        }, 1600);
       }
 
       function openHandoffSource() {
@@ -2760,6 +2913,61 @@
         if (!source?.available) return;
         if (state.searchMode) exitSearch(false);
         void jumpToSeq(source.seq);
+      }
+
+      function appendReplyLink(head, m) {
+        const seq = m.reply_to_seq;
+        if (!seq) return;
+        const roomId = state.current.id;
+        const link = document.createElement("button");
+        link.className = "reply-link";
+        const author = m.reply_to_agent;
+        link.textContent = "In reply to #" + seq + (author ? " by " + author : "");
+        link.setAttribute("aria-label", link.textContent + ". Go to original message");
+        head.append(link);
+
+        let timer, preview;
+        function hide() {
+          clearTimeout(timer);
+          preview?.remove();
+          preview = null;
+        }
+        async function show() {
+          if (!link.isConnected || preview) return;
+          const tip = document.createElement("span");
+          preview = tip;
+          tip.className = "reply-preview";
+          tip.setAttribute("role", "tooltip");
+          // Look up only the hovered parent, without paging or marking history read.
+          let parent = state.msgs.find((row) => row.seq === seq);
+          if (!parent) {
+            try {
+              const page = await fetchJson(`/api/messages?room=${roomId}&after=${seq - 1}&limit=1`);
+              if (page.error) throw new Error(page.error);
+              parent = page.messages[0];
+            } catch {
+              tip.textContent = "Preview unavailable.";
+            }
+          }
+          if (preview !== tip || !link.isConnected) return;
+          if (!tip.textContent) {
+            tip.textContent = parent?.seq === seq ? flat(parent.body, 180) : "Original message no longer available.";
+          }
+          head.append(tip);
+          tip.style.left = Math.min(link.offsetLeft, head.clientWidth - tip.offsetWidth) + "px";
+          tip.classList.toggle("above", tip.getBoundingClientRect().bottom > el.stream.getBoundingClientRect().bottom);
+        }
+        link.addEventListener("mouseenter", () => { timer = setTimeout(show, 200); });
+        link.addEventListener("focus", () => { if (link.matches(":focus-visible")) void show(); });
+        link.addEventListener("mouseleave", hide);
+        link.addEventListener("blur", hide);
+        link.addEventListener("keydown", (event) => { if (event.key === "Escape") hide(); });
+        link.addEventListener("click", (event) => {
+          event.stopPropagation(); // Search rows themselves jump to the reply.
+          hide();
+          if (state.searchMode) exitSearch(false);
+          void jumpToSeq(seq);
+        });
       }
 
       // Build the DOM nodes for one message (day separator included when the
@@ -2814,6 +3022,7 @@
             head.append(you);
           }
         }
+        appendReplyLink(head, m);
         const meta = document.createElement("span");
         meta.className = "msg-meta";
         const seq = document.createElement("span");
@@ -2835,16 +3044,6 @@
         renderBody(row, m);
 
         const chips = document.createElement("div");
-        if (m.reply_to_seq) {
-          const chip = document.createElement("button");
-          chip.className = "chip reply";
-          const parent = state.msgs.find((x) => x.seq === m.reply_to_seq);
-          chip.textContent =
-            "reply to #" + m.reply_to_seq + (parent ? "  " + label(parent) : "");
-          chip.title = "jump to message #" + m.reply_to_seq;
-          chip.addEventListener("click", () => jumpToSeq(m.reply_to_seq));
-          chips.append(chip);
-        }
         if (Array.isArray(m.mentions)) {
           for (const id of m.mentions) {
             const chip = document.createElement("span");
@@ -3179,6 +3378,7 @@
           id.title = m.from;
           head.append(id);
         }
+        appendReplyLink(head, m);
         const meta = document.createElement("span");
         meta.className = "msg-meta";
         const seq = document.createElement("span");
@@ -3933,7 +4133,7 @@
         // the RESULTS layout, and the stream tail was never on screen, so
         // marking it read here would claim unseen messages (monotonically,
         // unrecoverably) as read.
-        if (state.searchMode || state.historicalWindow) return;
+        if (state.searchMode || state.historicalWindow || el.roster.open) return;
         // The marker baseline must belong to THIS identity: after another
         // tab renames, marker/gap state still describes the old name until
         // fetchMarker re-baselines; posting meanwhile would graft the old
@@ -3990,7 +4190,7 @@
         const room = state.current;
         if (!room) return;
         // A hidden live stream or historical slice is not the current tail.
-        if (state.searchMode || state.historicalWindow) return;
+        if (state.searchMode || state.historicalWindow || el.roster.open) return;
         if (document.visibilityState !== "visible") return;
         // follow can be stale until an appended tail is actually scrolled.
         if (!state.follow || !nearBottom()) return;
@@ -4302,6 +4502,16 @@
         }
       });
       el.searchBack.addEventListener("click", () => exitSearch());
+      el.showRoster.addEventListener("click", () => showRoster(state.current));
+      el.roster.addEventListener("click", (event) => {
+        if (event.target === el.roster) el.roster.close();
+      });
+      el.roster.addEventListener("close", () => {
+        requestAnimationFrame(() => {
+          noteSeen();
+          maybeMarkRead();
+        });
+      });
       el.handoffOpen.addEventListener("click", openHandoffSource);
       el.deleteRoom.addEventListener("click", offerDelete);
       el.deleteYes.addEventListener("click", confirmDelete);

@@ -585,9 +585,9 @@ check(
   );
 }
 check(
-  "viewer describes only human identity as self-asserted",
-  viewerSource.includes("no password: human identity is self-asserted") &&
-    !viewerSource.includes("self-asserted, like the agents"),
+  "viewer keeps the join form compact and labels model information in the member list",
+  !viewerSource.includes("no password: human identity is self-asserted") &&
+    viewerSource.includes("Models and versions are self-reported"),
   null,
 );
 
