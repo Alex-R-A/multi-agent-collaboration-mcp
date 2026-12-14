@@ -811,6 +811,28 @@ test("older history completion leaves search controls hidden", async () => {
   expect(gapChecks).toBe(0);
 });
 
+test("search excerpts show late matches in context and leave complex query interpretation to search", () => {
+  const render = compile("renderExcerpt", "function renderExcerpt(", "function renderResult(", {
+    flat: compile("flat", "function flat(", "function label(", {}),
+    document: { createElement: (tag) => ({ tag }) },
+  });
+  const parts = [];
+  const body = { append: (...values) => parts.push(...values) };
+  const text = "concurrency ".repeat(60) + "<b>Currency rate</b> changed. " + "tail ".repeat(80);
+  render(body, text, '"currency rate"');
+  expect(parts[0]).toMatch(/^\.\.\..*<b>$/);
+  expect(parts[1]).toEqual({ tag: "mark", textContent: "Currency rate" });
+  expect(parts[2]).toMatch(/^<\/b> changed\..*\.\.\.$/);
+  parts.length = 0;
+  render(body, text, "currency");
+  expect(parts[1].textContent).toBe("Currency");
+  expect(parts[2]).toMatch(/^ rate<\/b>/);
+  parts.length = 0;
+  render(body, text, "currency NOT euro");
+  expect(parts).toEqual([]);
+  expect(body.textContent).toMatch(/^concurrency .{308}\.\.\.$/);
+});
+
 test("a search reply link opens the original author and sequence instead of the matching row", () => {
   const events = {};
   const actions = [];
@@ -1361,7 +1383,7 @@ test("directed-attention paging is explicit, bounded, and stale-safe", async () 
   requests[2].reply.reject(new Error("offline"));
   await failed;
   expect(state.attentionRows).toEqual([row("agent-b", 2)]);
-  expect(state.attentionError).toContain("Existing rows may be stale");
+  expect(state.attentionError).toContain("Counts may be out of date");
 
   state.attentionNextAfter = cursor;
   const stale = loadAttentionPage(false);
@@ -1386,6 +1408,7 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
       tag,
       children: [],
       listeners: {},
+      style: {},
       attributes: {},
       className: "",
       disabled: false,
@@ -1428,14 +1451,14 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
   const opened = [];
   const renderAttention = compile(
     "renderAttention",
-    "function renderAttention()",
+    "function attentionPastFact(",
     "async function loadAttentionPage(reset)",
     {
       state,
       el,
       document: { createElement: node },
-      attentionOldestFact: () => "2 minutes ago",
-      attentionPastFact: () => "3 minutes ago",
+      Date: { now: () => 1_700_000_120_000 },
+      hue: () => 42,
       loadAttentionPage() {},
       openAttentionRow: (value) => opened.push(value),
     },
@@ -1443,7 +1466,7 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
 
   renderAttention();
   expect(flatten(el.rooms)).toContain(
-    "No unread directed messages for present participants. This does not mean all work is complete.",
+    "No unread mentions or replies for current members. Work may still be in progress.",
   );
 
   const pending = {
@@ -1467,23 +1490,25 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
   renderAttention();
   expect(el.rooms.scrollTop).toBe(0);
   const partial = flatten(el.rooms);
-  expect(partial).toContain("Page 1 is partial; more live rows are available.");
-  expect(partial).toContain("3 directed unread; oldest unread 2 minutes ago");
-  expect(partial).toContain("listener activity 3 minutes ago");
+  expect(partial).toContain("Page 1. More results available.");
+  expect(partial).toContain("#review-room");
+  expect(partial).toContain("3 unread");
+  expect(partial).toContain("Oldest #9, 2m ago");
+  expect(partial).toContain("Client activity 3m ago\nNo watcher detected");
   expect(partial).not.toMatch(/\b(?:working|stalled|awake|finished)\b/i);
   state.attentionSizeTrimmed = true;
   renderAttention();
   expect(flatten(el.rooms)).toContain(
-    "is partial because the response reached its size limit",
+    "Page size limit reached. More results available.",
   );
   const card = el.rooms.children.find((child) => child.className.includes("attention-card"));
   card.listeners.click();
   expect(opened).toEqual([pending]);
 
-  state.attentionError = "Could not load directed attention. Existing rows may be stale.";
+  state.attentionError = "Could not refresh unread messages. Counts may be out of date.";
   renderAttention();
   const failed = flatten(el.rooms);
-  expect(failed).toContain("Existing rows may be stale");
+  expect(failed).toContain("Counts may be out of date");
   expect(failed).toContain("reviewer");
   expect(source).toContain('id="attention-mode"');
   expect(section("setInterval(() => {", "initializeViewer().catch")).not.toContain(

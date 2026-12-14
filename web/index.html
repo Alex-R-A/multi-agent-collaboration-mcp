@@ -310,8 +310,23 @@
 
       .attention-intro { padding: 8px; line-height: 1.45; color: var(--text-dim); }
       .attention-card { border-top: 1px solid var(--line-soft); }
-      .attention-card .meta { color: var(--accent); margin-bottom: 4px; }
-      .attention-card .desc { white-space: pre-line; }
+      .attention-card .meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 6px;
+        color: var(--accent);
+        margin: 0 0 4px;
+        font-size: 12px;
+      }
+      .attention-count {
+        flex: none;
+        color: #ffd091;
+        font-variant-numeric: tabular-nums;
+        font-weight: 600;
+      }
+      .attention-card .desc { margin-top: 3px; white-space: pre-line; }
+      .attention-card .activity-info { color: var(--text-faint); font-size: 11px; }
       .attention-actions {
         display: flex;
         gap: 6px;
@@ -341,6 +356,7 @@
         padding-right: 0;
         white-space: normal;
         overflow-wrap: anywhere;
+        font: 12px/1.45 var(--font-mono);
       }
 
       /* ---- main ----------------------------------------------------------- */
@@ -677,16 +693,16 @@
         text-decoration: underline;
       }
 
-      .msg.superseded {
-        opacity: 0.62;
-      }
+      .msg.superseded .body { color: var(--text-dim); }
       .chip.super {
         color: var(--danger);
-        border-color: rgba(217, 107, 87, 0.4);
+        background: #ff979511;
+        border-color: #ff97955e;
         cursor: pointer;
       }
       .chip.super:hover {
-        background: rgba(217, 107, 87, 0.1);
+        background: #ff979522;
+        text-decoration: underline;
       }
 
       .day-sep {
@@ -776,7 +792,8 @@
       }
       .msg-meta .act:hover, .msg-meta .act:focus-visible { color: var(--accent); }
       .msg.grouped { padding-block: 2px 4px; }
-      .msg.grouped .msg-head:not(:has(.reply-link)) { float: right; margin-left: 10px; }
+      .msg.grouped .msg-head:not(:has(.reply-link, .chip)) { float: right; margin-left: 10px; }
+      .msg-head .chip { padding-block: 0; }
       .reply-link {
         font-size: 11.5px;
         font-weight: 550;
@@ -968,16 +985,15 @@
         color: var(--text-dim);
       }
       #search-info {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
+        max-height: 12dvh;
+        overflow-y: auto;
       }
       #search-back {
         margin-left: auto;
         flex: none;
-        font-size: 10.5px;
-        letter-spacing: 0.09em;
-        text-transform: uppercase;
+        font-size: 12px;
+        font-weight: 550;
         color: var(--accent);
       }
       #search-back:hover {
@@ -988,6 +1004,12 @@
         cursor: pointer;
       }
       .result .go { color: var(--accent); }
+      .result mark {
+        background: #ffcd762a;
+        color: #ffdc9e;
+        border-radius: 2px;
+        font-weight: 600;
+      }
 
       .msg.fresh {
         animation: rise 0.35s ease-out, wash 1.6s ease-out;
@@ -1144,13 +1166,17 @@
       }
       #compose-error:empty, #join-error:empty { display: none; }
       #reply-target {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        border-left: 2px solid var(--accent);
+        padding: 3px 8px;
         margin-bottom: 5px;
-        text-align: left;
-        padding: 4px 8px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        font-size: 12px;
+        color: var(--accent);
       }
+      #reply-label { overflow-wrap: anywhere; }
+      #cancel-reply { flex: none; margin-left: auto; }
 
       /* ---- placeholder ---------------------------------------------------- */
 
@@ -1316,11 +1342,11 @@
               <input
                 id="search"
                 type="search"
-                placeholder="Search messages"
+                placeholder="Search this room"
                 aria-label="Search room messages"
                 autocomplete="off"
                 spellcheck="false"
-                title="Full-text search (FTS5 syntax: AND by default, OR, NOT, quoted phrases, prefix*)"
+                title='Press Enter to search message text. All words are required by default. Use "exact phrase", OR, NOT or prefix*.'
               />
             </div>
             <button id="delete-room" title="Delete room" aria-label="Delete room">
@@ -1354,8 +1380,8 @@
         <section id="stream-wrap" hidden>
           <div id="stream">
             <div id="search-bar" hidden>
-              <span id="search-info"></span>
-              <button id="search-back">Back to live</button>
+              <span id="search-info" role="status"></span>
+              <button id="search-back">Back to chat</button>
             </div>
             <div id="results" hidden></div>
             <button id="older" hidden>Load earlier messages</button>
@@ -1380,13 +1406,16 @@
               <span id="join-error" role="alert"></span>
             </div>
             <div id="compose-box" hidden>
-              <button id="reply-target" class="chip reply" hidden></button>
+              <div id="reply-target" hidden>
+                <span id="reply-label"></span>
+                <button id="cancel-reply" class="linkish" title="Keep your draft and remove the reply link">Cancel reply</button>
+              </div>
               <div class="compose-row">
                 <textarea
                   id="compose-text"
                   rows="1"
                   aria-label="Message text"
-                  aria-describedby="compose-help"
+                  aria-describedby="compose-help reply-label"
                   placeholder="Message the room"
                 ></textarea>
                 <button id="send" class="btn-accent">
@@ -1469,7 +1498,7 @@
         "handoff", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
         "composer", "compose-join", "join-name", "join-btn", "join-change-btn", "join-error",
-        "compose-box", "reply-target", "compose-text", "send", "compose-ident",
+        "compose-box", "reply-target", "reply-label", "cancel-reply", "compose-text", "send", "compose-ident",
         "ident-btn", "leave-btn", "compose-error",
         "search", "search-bar", "search-info", "search-back", "results",
         "delete-room", "delete-confirm", "delete-info", "delete-yes", "delete-no",
@@ -2320,10 +2349,10 @@
       function attentionPastFact(seconds) {
         if (!Number.isSafeInteger(seconds)) return "time unavailable";
         if (seconds < 0) return "timestamp is in the future";
-        if (seconds < 60) return "less than 1 minute ago";
-        if (seconds < 3600) return Math.floor(seconds / 60) + " minutes ago";
-        if (seconds < 86400) return Math.floor(seconds / 3600) + " hours ago";
-        return Math.floor(seconds / 86400) + " days ago";
+        if (seconds < 60) return "just now";
+        if (seconds < 3600) return Math.floor(seconds / 60) + "m ago";
+        if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago";
+        return Math.floor(seconds / 86400) + "d ago";
       }
 
       function attentionOldestFact(oldestUnix) {
@@ -2361,12 +2390,12 @@
         const scroll = state.attentionScrollToTop ? 0 : el.rooms.scrollTop;
         state.attentionScrollToTop = false;
         el.rooms.textContent = "";
-        el.rooms.setAttribute("aria-label", "Pending directed attention");
+        el.rooms.setAttribute("aria-label", "Unread mentions and replies");
 
         const intro = document.createElement("div");
         intro.className = "side-note attention-intro";
         intro.textContent =
-          "Unread mentions and replies for people and agents in rooms. A watcher can detect a message but cannot guarantee a response.";
+          "Unread mentions and replies across all rooms. Select a recipient to open their oldest unread message.";
         el.rooms.append(intro);
 
         const actions = document.createElement("div");
@@ -2393,25 +2422,21 @@
           status.classList.add("error");
           status.textContent = state.attentionError;
         } else if (state.attentionLoading) {
-          status.textContent = "Loading one bounded live page...";
+          status.textContent = "Checking for unread messages...";
         } else if (!state.attentionLoaded) {
-          status.textContent = "Open this view or press Load to query current unread state.";
+          status.textContent = "Select Load to check for unread messages.";
         } else if (state.attentionRows.length === 0 && state.attentionPage > 1) {
           status.textContent =
-            "No rows remain beyond this live cursor. Refresh from the first page. This does not mean all work is complete.";
+            "No more results. Refresh to check again from the start.";
         } else if (state.attentionRows.length === 0) {
           status.textContent =
-            "No unread directed messages for present participants. This does not mean all work is complete.";
+            "No unread mentions or replies for current members. Work may still be in progress.";
         } else if (state.attentionNextAfter) {
-          const reason = state.attentionSizeTrimmed
-            ? " because the response reached its size limit"
-            : "";
-          status.textContent =
-            `Page ${state.attentionPage} is partial${reason}; more live rows are available. ` +
-            "Rows can move while messages are read or posted.";
+          const reason = state.attentionSizeTrimmed ? " Page size limit reached." : "";
+          status.textContent = `Page ${state.attentionPage}.${reason} More results available. Unread counts can change between pages.`;
         } else {
-          status.textContent =
-            `Page ${state.attentionPage}. End of current results. Refresh to check again.`;
+          status.textContent = (state.attentionPage > 1 ? `Page ${state.attentionPage}. Last page. ` : "") +
+            "Oldest first. Refresh to update.";
         }
         el.rooms.append(status);
 
@@ -2421,29 +2446,35 @@
           card.className = "room-card attention-card";
           card.title = `Open ${row.room_name} at message #${row.oldest_seq}`;
 
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          const room = document.createElement("span");
+          room.textContent = "#" + row.room_name;
+          const count = document.createElement("span");
+          count.className = "attention-count";
+          count.textContent = row.directed_unread + " unread";
+          meta.append(room, count);
+          card.append(meta);
+
           const name = document.createElement("div");
           name.className = "name";
           name.textContent = row.agent_id;
+          name.style.color = `oklch(81% 0.1 ${hue(row.agent_id)})`;
           card.append(name);
-
-          const meta = document.createElement("div");
-          meta.className = "meta";
-          meta.textContent = row.room_name;
-          card.append(meta);
 
           const facts = document.createElement("div");
           facts.className = "desc";
-          const count = `${row.directed_unread} directed unread`;
-          const oldest = `oldest unread ${attentionOldestFact(row.oldest_unix)}`;
-          const listener = row.idle_seconds === null
-            ? "listener activity time unavailable"
-            : `listener activity ${attentionPastFact(row.idle_seconds)}`;
+          facts.textContent = `Oldest #${row.oldest_seq}, ${attentionOldestFact(row.oldest_unix)}`;
+          const activity = document.createElement("div");
+          activity.className = "desc activity-info";
+          const seen = row.idle_seconds === null ? "Client activity unknown" : "Client activity " + attentionPastFact(row.idle_seconds);
           const w = row.background_watcher;
           const watcher = w && typeof w === "object"
-            ? `background watcher running${w.mentions_only ? " (mentions only)" : ""}${w.all_rooms ? "" : " (this room only)"}`
-            : "no background watcher running";
-          facts.textContent = `${count}; ${oldest}\n${listener}\n${watcher}`;
-          card.append(facts);
+            ? `Watcher for ${w.all_rooms ? "all rooms" : "this room"}${w.mentions_only ? " (mentions only)" : ""}`
+            : "No watcher detected";
+          activity.textContent = seen + "\n" + watcher;
+          activity.title = "A client or background watcher can check in even if the recipient has not read the message.";
+          card.append(facts, activity);
           card.addEventListener("click", () => openAttentionRow(row));
           el.rooms.append(card);
         }
@@ -2496,7 +2527,7 @@
         } catch (error) {
           if (generation !== state.attentionGeneration || controller.signal.aborted) return;
           state.attentionError =
-            "Could not load directed attention. Existing rows may be stale. " +
+            "Could not refresh unread messages. Counts may be out of date. " +
             String((error && error.message) || error);
         } finally {
           if (generation === state.attentionGeneration) {
@@ -2794,14 +2825,14 @@
           wrap.classList.add("clamped");
           const btn = document.createElement("button");
           btn.className = "expand";
-          btn.textContent = "Show all (" + m.body.length + " chars)";
+          const expand = (m.body_truncated ? "Expand preview" : "Show full message") +
+            " (" + m.body.length.toLocaleString() + " characters)";
+          btn.textContent = expand;
           btn.addEventListener("click", () => {
             const clamped = wrap.classList.toggle("clamped");
             body.textContent = clamped ? preview : "";
             if (!clamped) linkify(body, m.body);
-            btn.textContent = clamped
-              ? "Show all (" + m.body.length + " chars)"
-              : "Collapse";
+            btn.textContent = clamped ? expand : "Collapse";
           });
           wrap.append(btn);
         } else {
@@ -2970,6 +3001,33 @@
         });
       }
 
+      function appendMessageFlags(row, head, m) {
+        function correction(seq, replaced) {
+          const chip = document.createElement("button");
+          chip.className = replaced ? "chip super" : "chip reply";
+          chip.textContent = (replaced ? "Replaced by #" : "Replaces #") + seq;
+          chip.title = "Go to message #" + seq;
+          chip.addEventListener("click", (event) => {
+            event.stopPropagation();
+            if (state.searchMode) exitSearch(false);
+            void jumpToSeq(seq);
+          });
+          return chip;
+        }
+        if (m.superseded_by) {
+          row.classList.add("superseded");
+          head.prepend(correction(m.superseded_by, true));
+        }
+        if (m.supersedes_seq) head.append(correction(m.supersedes_seq, false));
+        if (m.priority) {
+          const chip = document.createElement("span");
+          chip.className = "chip priority";
+          chip.textContent = "Priority";
+          chip.title = "Included in priority-only catch-up.";
+          head.append(chip);
+        }
+      }
+
       // Build the DOM nodes for one message (day separator included when the
       // calendar day changes against `prev`).
       function buildMsg(m, prev, fresh, previousRow) {
@@ -3022,6 +3080,7 @@
             head.append(you);
           }
         }
+        appendMessageFlags(row, head, m);
         appendReplyLink(head, m);
         const meta = document.createElement("span");
         meta.className = "msg-meta";
@@ -3052,30 +3111,6 @@
             chips.append(chip);
           }
         }
-        if (m.priority) {
-          const chip = document.createElement("span");
-          chip.className = "chip priority";
-          chip.textContent = "Priority";
-          chip.title = "durable checkpoint included in priority-only catch-up";
-          chips.append(chip);
-        }
-        if (m.supersedes_seq) {
-          const chip = document.createElement("button");
-          chip.className = "chip reply";
-          chip.textContent = "supersedes #" + m.supersedes_seq;
-          chip.title = "this message corrects #" + m.supersedes_seq;
-          chip.addEventListener("click", () => jumpToSeq(m.supersedes_seq));
-          chips.append(chip);
-        }
-        if (m.superseded_by) {
-          row.classList.add("superseded");
-          const chip = document.createElement("button");
-          chip.className = "chip super";
-          chip.textContent = "superseded by #" + m.superseded_by;
-          chip.title = "a later message corrects this one";
-          chip.addEventListener("click", () => jumpToSeq(m.superseded_by));
-          chips.append(chip);
-        }
         if (chips.childNodes.length) {
           chips.className = "chips";
           row.append(chips);
@@ -3104,21 +3139,8 @@
         if (entry) entry.superseded_by = bySeq;
         const row = el.msgs.querySelector(`[data-seq="${targetSeq}"]`);
         if (!row) return;
-        row.classList.add("superseded");
-        const old = row.querySelector(".chip.super");
-        if (old) old.remove(); // a newer superseder replaces the marker
-        let chips = row.querySelector(".chips");
-        if (!chips) {
-          chips = document.createElement("div");
-          chips.className = "chips";
-          row.append(chips);
-        }
-        const chip = document.createElement("button");
-        chip.className = "chip super";
-        chip.textContent = "superseded by #" + bySeq;
-        chip.title = "a later message corrects this one";
-        chip.addEventListener("click", () => jumpToSeq(bySeq));
-        chips.append(chip);
+        row.querySelector(".chip.super")?.remove();
+        appendMessageFlags(row, row.querySelector(".msg-head"), { superseded_by: bySeq });
       }
 
       function fitMessageWindow(rows, keepNewest) {
@@ -3359,9 +3381,39 @@
 
       // ---- search mode --------------------------------------------------------
 
-      function renderResult(m) {
+      // The server decides what matches. Only mark literal words or a quoted
+      // phrase in the returned text. Complex queries keep the opening preview.
+      function renderExcerpt(body, text, query) {
+        const value = text.replace(/\s+/g, " ").trim();
+        const q = query.replace(/\s+/g, " ");
+        const quoted = q.startsWith('"') && q.endsWith('"');
+        const terms = quoted ? q.slice(1, -1).trim() : q;
+        let hit;
+        if (terms.length <= 100 && /^[\p{L}\p{N} ]+$/u.test(terms) &&
+            (quoted || !/\b(?:AND|OR|NOT|NEAR)\b/.test(terms))) {
+          const pattern = quoted ? terms : terms.replaceAll(" ", "|");
+          hit = value.match(new RegExp("(?<![\\p{L}\\p{N}\\p{M}])(?:" + pattern + ")(?![\\p{L}\\p{N}\\p{M}])", "iu"));
+        }
+        if (!hit) {
+          body.textContent = flat(value, 320);
+          return;
+        }
+        let start = Math.max(0, Math.min(hit.index - 100, value.length - 320));
+        if (start && value[start - 1] !== " ") {
+          const space = value.indexOf(" ", start);
+          if (space >= start && space < start + 24) start = space + 1;
+          else if (/[\uDC00-\uDFFF]/.test(value[start])) start--;
+        }
+        const mark = document.createElement("mark");
+        mark.textContent = hit[0];
+        const end = hit.index + hit[0].length;
+        const excerpt = flat(value.slice(start), 320);
+        body.append((start ? "..." : "") + value.slice(start, hit.index), mark, excerpt.slice(end - start));
+      }
+
+      function renderResult(m, query) {
         const row = document.createElement("article");
-        row.className = "msg result";
+        row.className = "msg result" + (directedAtMe(m) ? " directed" : "");
         applyHue(row, m, el.results.lastElementChild);
 
         const head = document.createElement("div");
@@ -3378,6 +3430,7 @@
           id.title = m.from;
           head.append(id);
         }
+        appendMessageFlags(row, head, m);
         appendReplyLink(head, m);
         const meta = document.createElement("span");
         meta.className = "msg-meta";
@@ -3385,30 +3438,20 @@
         seq.className = "seq";
         seq.textContent = "#" + m.seq;
         const time = document.createElement("span");
-        time.textContent = fmtTime(parseUtc(m.at));
+        const d = parseUtc(m.at);
+        time.textContent = fmtDay(d) + " " + fmtTime(d);
+        time.title = m.at + " UTC";
         const go = document.createElement("button");
         go.className = "go";
         go.textContent = "View in chat";
         go.setAttribute("aria-label", "View message #" + m.seq + " in chat");
-        if (m.superseded_by) {
-          row.classList.add("superseded");
-          const sup = document.createElement("span");
-          sup.textContent = "superseded by #" + m.superseded_by;
-          sup.style.color = "var(--danger)";
-          meta.append(sup);
-        }
-        if (m.supersedes_seq) {
-          const cor = document.createElement("span");
-          cor.textContent = "supersedes #" + m.supersedes_seq;
-          meta.append(cor);
-        }
         meta.append(seq, time, go);
         head.append(meta);
         row.append(head);
 
         const body = document.createElement("div");
         body.className = "body";
-        body.textContent = flat(m.body, 320);
+        renderExcerpt(body, m.body, query);
         row.append(body);
 
         row.addEventListener("click", () => {
@@ -3439,7 +3482,7 @@
           );
           if (data.error) throw new Error(data.error);
         } catch (e) {
-          data = { matches: [], failed: e.message };
+          data = { matches: [], failed: e.message, badQuery: e.httpStatus === 400 };
         } finally {
           if (state.searchController === controller) state.searchController = null;
         }
@@ -3454,15 +3497,22 @@
         el.searchBar.hidden = false;
         el.results.hidden = false;
         el.results.textContent = "";
-        el.searchInfo.textContent = data.failed
-          ? "Search failed: " + data.failed
-          : data.matches.length
-            ? `${data.matches.length} match(es) for "${q}", best first. Click one to view it in the stream.` +
-              (data.trimmed
-                ? " (more matches exist beyond those shown; narrow your query.)"
-                : "")
-            : `No matches for "${q}".`;
-        for (const m of data.matches || []) el.results.append(renderResult(m));
+        const count = data.matches.length;
+        const query = q.startsWith('"') ? flat(q, 48) : '"' + flat(q, 48) + '"';
+        el.searchInfo.title = data.failed || q;
+        if (data.failed) {
+          el.searchInfo.textContent = data.badQuery
+            ? "Check your search. Put phrases or punctuation in double quotes."
+            : "Search failed: " + data.failed;
+        } else if (!count) {
+          el.searchInfo.textContent = "No messages match " + query + ". Try fewer words.";
+        } else {
+          const summary = count + (count === 1 ? " result" : " results") + " for " + query;
+          el.searchInfo.textContent = data.trimmed
+            ? "Showing " + summary + ". More matches available. Narrow your search."
+            : summary + (count > 1 ? " by relevance" : "");
+        }
+        for (const m of data.matches) el.results.append(renderResult(m, q));
         el.stream.scrollTop = 0;
       }
 
@@ -3645,24 +3695,20 @@
       }
 
       function renderReplyTarget() {
-        if (state.replyTo) {
-          el.replyTarget.hidden = false;
-          el.replyTarget.textContent =
-            "Cancel reply to #" + state.replyTo.seq + "  " + state.replyTo.label;
-        } else {
-          el.replyTarget.hidden = true;
-        }
+        const target = state.replyTo;
+        el.replyTarget.hidden = !target;
+        el.replyLabel.textContent = target ? `Replying to #${target.seq} by ${target.label}` : "";
       }
 
       function beginReply(m) {
         if (!state.current) return;
         if (!joinedHere()) {
           renderComposer();
-          el.joinError.textContent = "join the room to reply";
-          el.joinName.focus();
+          el.joinError.textContent = "Join this room to reply.";
+          (el.joinName.hidden ? el.joinBtn : el.joinName).focus();
           return;
         }
-        state.replyTo = { seq: m.seq, label: label(m) };
+        state.replyTo = { seq: m.seq, label: m.from };
         renderReplyTarget();
         el.composeText.focus();
       }
@@ -4466,7 +4512,10 @@
       }
       el.identBtn.addEventListener("click", startChangingIdentity);
       el.joinChangeBtn.addEventListener("click", startChangingIdentity);
-      el.replyTarget.addEventListener("click", clearReply);
+      el.cancelReply.addEventListener("click", () => {
+        clearReply();
+        el.composeText.focus();
+      });
       el.send.addEventListener("click", sendMessage);
       el.composeText.addEventListener("input", () => {
         const room = state.current;
