@@ -44,13 +44,84 @@ test("targeted setup leaves the default viewer enabled and preserves other regis
   const saved = readFileSync(config, "utf8");
   expect(saved).toContain(previous);
   expect(JSON.parse(saved).mcpServers["agent-chat"]).toEqual({ command: process.execPath, args: [original], env: {} });
-  expect(run(["setup", "claude"])).toContain("Already configured");
+  expect(run(["setup", "claude"])).toContain("First launch creates it");
   expect(readFileSync(config, "utf8")).toBe(saved);
   expect(existsSync(join(home, ".codex"))).toBe(false);
   expect(existsSync(database)).toBe(false);
   expect(run(["backup", "claude"], {}, 2)).toContain("Missing");
   expect(run(["doctor", "claude"], { AGENT_CHAT_DB: join(home, "other.db") }, 2)).toContain("Unset");
   expect(existsSync(database)).toBe(false);
+});
+
+test("setup refuses orphaned recovery files, settings paths and ambiguous release arguments", () => {
+  const path = join(home, "missing.db");
+  expect(run(["setup", "claude", "-h"])).toContain("doctor CLIENT");
+  expect(run(["rollback", "claude", "--server", original, "--server", original], {}, 2)).toContain("only once");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    writeFileSync(path + suffix, "preserve");
+    expect(run(["setup", "claude"], { AGENT_CHAT_DB: path }, 2)).toContain(path + suffix);
+    expect(readFileSync(path + suffix, "utf8")).toBe("preserve");
+    rmSync(path + suffix);
+  }
+  for (const db of [config, join(config, "chat.db"), join(home, ".codex/config.toml"), join(home, ".codex"),
+    join(home, ".config/opencode/opencode.jsonc"), join(home, "config.json"), path + "-wal"]) {
+    expect(run(["setup", "claude"], { AGENT_CHAT_DB: db }, 2)).toContain("separate database");
+  }
+  expect(existsSync(path)).toBe(false);
+  expect(existsSync(config)).toBe(false);
+});
+
+test("checks the actual startup settings but keeps backup available when the viewer is misconfigured", () => {
+  new ChatStore(database).close();
+  const settings = join(home, ".agent-chat-mcp/config.json");
+  writeFileSync(settings, '{"viewer_port":70000}');
+  expect(run(["setup", "claude"], {}, 2)).toContain("viewer_port");
+  expect(existsSync(config)).toBe(false);
+  writeFileSync(settings, '{"viewer_port":65535}');
+  run(["setup", "claude"]);
+  expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({
+    config_path: settings, viewer_enabled: true, viewer_port: 65535, running_commit: null,
+  });
+  const data = JSON.parse(readFileSync(config, "utf8"));
+  const env = data.mcpServers["agent-chat"].env;
+  env.AGENT_CHAT_VIEWER = "off";
+  env.AGENT_CHAT_VIEWER_PORT = "12345";
+  writeFileSync(config, JSON.stringify(data));
+  expect(JSON.parse(run(["doctor", "claude"], { AGENT_CHAT_VIEWER: "on" }))).toMatchObject({
+    viewer_enabled: false, viewer_port: 12345,
+  });
+  env.AGENT_CHAT_VIEWER = false;
+  writeFileSync(config, JSON.stringify(data));
+  expect(run(["doctor", "claude"], {}, 2)).toContain("AGENT_CHAT_VIEWER must be a string");
+  env.AGENT_CHAT_VIEWER = "sometimes";
+  const before = JSON.stringify(data);
+  writeFileSync(config, before);
+  for (const args of [["doctor", "claude"], ["upgrade", "claude", "--server", candidate()]]) {
+    expect(run(args, {}, 2)).toContain("AGENT_CHAT_VIEWER");
+  }
+  expect(run(["backup", "claude"])).toContain("Verified Agent Chat backup");
+  expect(readFileSync(config, "utf8")).toBe(before);
+});
+
+test("disabled registrations stay disabled through backup and release recovery", () => {
+  run(["setup", "opencode"]);
+  new ChatStore(database).close();
+  const path = join(home, ".config/opencode/opencode.jsonc");
+  const data = JSON.parse(readFileSync(path, "utf8"));
+  data.mcp["agent-chat"].enabled = false;
+  const before = JSON.stringify(data);
+  writeFileSync(path, before);
+  for (const action of ["setup", "doctor"]) expect(run([action, "opencode"], {}, 2)).toContain("disabled");
+  expect(run(["backup", "opencode"])).toContain("Verified Agent Chat backup");
+  expect(readFileSync(path, "utf8")).toBe(before);
+  const next = candidate();
+  const output = run(["upgrade", "opencode", "--server", next]);
+  expect(output).toContain("remains disabled");
+  expect(output).not.toContain("Restart");
+  expect(readFileSync(path, "utf8")).toBe(before.replace(original, next));
+  rmSync(next);
+  run(["rollback", "opencode", "--server", original]);
+  expect(readFileSync(path, "utf8")).toBe(before);
 });
 
 test("switch and rollback preserve custom settings and messages added after the first backup", () => {
@@ -81,7 +152,7 @@ test("switch and rollback preserve custom settings and messages added after the 
     send("after switch");
     run(["rollback", "claude", "--server", original]);
     expect(readFileSync(config, "utf8")).toBe(before);
-    expect(run(["doctor", "claude"])).toContain('"messages": 2');
+    expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({ messages: 2, viewer_enabled: false });
     expect(store.db.prepare("SELECT body FROM messages ORDER BY id").pluck().all()).toEqual(["in WAL", "after switch"]);
   } finally { store.close(); }
 });
@@ -94,8 +165,8 @@ test("a broken release or a layout change cannot alter settings or the original 
   const saved = readFileSync(path, "utf8");
   const target = candidate();
   const source = readFileSync(target, "utf8");
-  writeFileSync(target, "process.exit(1);");
-  run(["upgrade", "opencode", "--server", target], {}, 2);
+  writeFileSync(target, 'throw new Error("candidate startup failed");');
+  expect(run(["upgrade", "opencode", "--server", target], {}, 2)).toContain("candidate startup failed");
   expect(readFileSync(path, "utf8")).toBe(saved);
   writeFileSync(target, source + '\nimport { openDatabase as testOpen } from "../web/sqlite-native.mjs";\n' +
     'testOpen(process.env.AGENT_CHAT_DB).exec("CREATE TABLE incompatible (id INTEGER)");\n');

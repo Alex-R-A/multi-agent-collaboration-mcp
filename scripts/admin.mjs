@@ -7,22 +7,26 @@ import {
   readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { resolveDbPath } from "../web/config.mjs";
+import { configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
 import { openDatabase, requireNodeApi } from "../web/sqlite-native.mjs";
 import { checkDbFiles } from "../web/viewer.mjs";
 
-const usage = 'Usage: agent-chat-admin COMMAND CLIENT [options]\n' +
-  '  setup                Register this installation if absent.\n' +
-  '  doctor [--running-commit COMMIT]   Compare with server_info.\n' +
-  '  backup               Verify a standalone SQLite backup.\n' +
-  '  upgrade [--server /release/dist/index.js]\n' +
-  '  rollback --server /old/release/dist/index.js\n' +
-  'Clients: codex, claude, antigravity, gemini, opencode.';
+const usage = `Usage:
+  agent-chat-admin setup CLIENT
+      Register this installation if absent. Restart the client and check server_info.
+  agent-chat-admin doctor CLIENT [--running-commit COMMIT]
+      Check saved settings and the database. Supply the commit from server_info to compare.
+  agent-chat-admin backup CLIENT
+      Save and verify a standalone SQLite backup.
+  agent-chat-admin upgrade CLIENT [--server /release/dist/index.js]
+  agent-chat-admin rollback CLIENT --server /old/release/dist/index.js
+      Switch one client between compatible releases. Keep the current data.
+Clients: codex, claude, antigravity, gemini, opencode.`;
 const name = "agent-chat";
 const home = homedir();
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -31,15 +35,17 @@ function check(valid, message) {
   if (!valid) throw new Error(message);
 }
 
+const paths = {
+  codex: join(process.env.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
+  claude: join(home, ".claude.json"),
+  antigravity: process.env.AGENT_CHAT_AGY_CONFIG ?? join(home, ".gemini/config/mcp_config.json"),
+  gemini: join(home, ".gemini/settings.json"),
+  opencode: join(process.env.XDG_CONFIG_HOME ?? join(home, ".config"), "opencode/opencode.json"),
+};
+
 function settingsPath(client) {
-  const paths = {
-    codex: join(process.env.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
-    claude: join(home, ".claude.json"),
-    antigravity: process.env.AGENT_CHAT_AGY_CONFIG ?? join(home, ".gemini/config/mcp_config.json"),
-    gemini: join(home, ".gemini/settings.json"),
-  };
   if (client === "opencode") {
-    const base = join(process.env.XDG_CONFIG_HOME ?? join(home, ".config"), "opencode/opencode.json");
+    const base = paths.opencode;
     check(!stat(base) || !stat(base + "c"), "Found both OpenCode config files. Resolve the ambiguity first.");
     return stat(base) ? base : base + "c";
   }
@@ -60,7 +66,7 @@ function codexEntry(source) {
     check(result.status === 0, "Codex could not verify config.toml. Check the Codex CLI and settings.");
     const parsed = JSON.parse(result.stdout);
     check(parsed.name === name && parsed.transport?.type === "stdio", "Expected a direct Codex stdio server.");
-    return parsed.transport;
+    return parsed;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -74,13 +80,17 @@ function registration(client) {
   check(Buffer.from(source).equals(bytes), "Invalid UTF-8. Settings left unchanged.");
   const local = client === "opencode";
   const key = local ? "mcp" : "mcpServers";
-  let config, entry;
-  if (client === "codex") entry = codexEntry(source);
-  else {
+  let config, entry, disabled;
+  if (client === "codex") {
+    const saved = codexEntry(source);
+    entry = saved?.transport;
+    disabled = saved?.enabled === false;
+  } else {
     try { config = before ? JSON.parse(source) : {}; }
     catch { throw new Error("Expected plain JSON without comments or trailing commas. Left unchanged: " + path); }
     check(object(config) && (!Object.hasOwn(config, key) || object(config[key])), "Unsupported settings layout.");
     entry = config[key]?.[name];
+    disabled = entry?.enabled === false || entry?.disabled === true;
   }
   let node = process.execPath, server, env;
   if (entry !== undefined) {
@@ -102,8 +112,9 @@ function registration(client) {
     "This registration has no saved database override. Unset AGENT_CHAT_DB to inspect the default, or verify the client environment separately.");
   check(db === undefined || (typeof db === "string" && isAbsolute(db) && db.trim() === db),
     "AGENT_CHAT_DB must be an absolute file path.");
-  const database = resolveDbPath({ AGENT_CHAT_DB: db });
-  return { path, before, source, client, key, config, entry, local, node, server, database, override: db };
+  const environment = { ...process.env, ...env, AGENT_CHAT_DB: db };
+  const database = resolveDbPath(environment);
+  return { path, before, source, client, key, config, entry, local, node, server, database, override: db, environment, disabled };
 }
 
 function proposed(item, target) {
@@ -136,9 +147,10 @@ function proposed(item, target) {
       JSON.stringify(container[field]) + comma + "\n" + source.slice(at);
   }
   if (client === "codex") {
-    const parsed = codexEntry(source);
-    check(server ? isDeepStrictEqual(parsed, entry) :
-      parsed?.command === node && isDeepStrictEqual(parsed.args, [target]) && parsed.env?.AGENT_CHAT_DB === item.override,
+    const saved = codexEntry(source);
+    const parsed = saved?.transport;
+    check((saved?.enabled === false) === item.disabled && (server ? isDeepStrictEqual(parsed, entry) :
+      parsed?.command === node && isDeepStrictEqual(parsed.args, [target]) && parsed.env?.AGENT_CHAT_DB === item.override),
       "Codex did not read back the intended settings.");
   } else check(isDeepStrictEqual(JSON.parse(source), config), "Unexpected change to other settings.");
   return source;
@@ -230,9 +242,16 @@ async function probe(node, target, build, backup) {
   const client = new Client({ name: "agent-chat-admin", version: "1" });
   try {
     if (backup) copyFileSync(backup.file, db, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-    await client.connect(new StdioClientTransport({
-      command: node, args: [target], env: { AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off", HOME: dir },
-    }), { timeout: 15000 });
+    const transport = new StdioClientTransport({
+      command: node, args: [target], stderr: "pipe", env: { AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off", HOME: dir },
+    });
+    let diagnostics = "";
+    transport.stderr.on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-4096); });
+    try { await client.connect(transport, { timeout: 15000 }); }
+    catch (error) {
+      const reason = /^\w*Error: (.+)$/m.exec(diagnostics)?.[1] ?? error.message;
+      throw new Error("Could not start " + target + " on the test database. Settings unchanged. " + reason.slice(0, 500));
+    }
     const result = await client.callTool({ name: "server_info", arguments: {} }, undefined, { timeout: 15000 });
     const info = JSON.parse(result.content[0].text);
     check(!result.isError && info.name === "agent-chat-mcp" && info.commit === build.commit &&
@@ -254,12 +273,23 @@ function release(server) {
   return build;
 }
 
+// The first launch can create a database. Recovery files alone are not a fresh installation.
+function checkNewDatabase(path) {
+  check(!stat(path), "Database appeared during setup. Retry to verify it before registering.");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    check(!stat(path + suffix), "Missing database but found " + path + suffix +
+      ". Keep the files together and verify the database path before setup.");
+  }
+}
+
 async function main() {
   requireNodeApi();
-  const { values, positionals: [action, client, ...extra] } = parseArgs({
-    allowPositionals: true, options: { server: { type: "string" }, "running-commit": { type: "string" }, help: { type: "boolean" } },
+  const { tokens, values, positionals: [action, client, ...extra] } = parseArgs({
+    tokens: true, allowPositionals: true,
+    options: { server: { type: "string" }, "running-commit": { type: "string" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(usage);
+  check(tokens.filter(token => token.kind === "option").length === Object.keys(values).length, "Specify each option only once.\n" + usage);
   check(["setup", "doctor", "backup", "upgrade", "rollback"].includes(action) && !extra.length &&
     (values.server === undefined || ["upgrade", "rollback"].includes(action)) &&
     (values["running-commit"] === undefined || (action === "doctor" && values["running-commit"])) &&
@@ -268,6 +298,25 @@ async function main() {
   const { node, server, database } = item;
   check(server || action === "setup", "No Agent Chat registration for " + client + ". Use setup first.");
   if (action === "backup") return snapshot(database, true);
+  if (item.disabled) {
+    check(action !== "setup" && action !== "doctor", "Agent Chat is disabled in " + item.path + ". Enable it there if intended. Settings unchanged.");
+    console.error("Agent Chat will stay disabled in " + client + ".");
+  }
+  if (server && action !== "rollback" && !stat(server)) {
+    throw new Error("Missing registered server at " + server + ". Keep the settings. Close " + client +
+      " and run agent-chat-admin rollback " + client + " --server /working/release/dist/index.js.");
+  }
+  check(!/-(wal|shm|journal)$/i.test(database), "Choose a separate database file. This name belongs to a SQLite recovery file.");
+  for (const path of [...Object.values(paths), paths.opencode + "c", configPath(item.environment)]) {
+    check(path !== database && !database.startsWith(path + sep) && !path.startsWith(database + sep),
+      "Choose a separate database file. The selected path overlaps settings at " + path + ".");
+  }
+  if (action === "setup" && !stat(database)) checkNewDatabase(database);
+  // The isolated probe deliberately disables the viewer and cannot see these settings.
+  for (const key of ["AGENT_CHAT_VIEWER", "AGENT_CHAT_VIEWER_PORT", "AGENT_CHAT_MAX_WAIT_SECONDS"]) {
+    check(item.environment[key] === undefined || typeof item.environment[key] === "string", key + " must be a string in " + item.path);
+  }
+  const settings = loadConfig(item.environment);
   const runtime = spawnSync(node, ["-p", "process.versions.napi"], { timeout: 5000, encoding: "utf8" });
   check(runtime.status === 0 && Number(runtime.stdout) >= 10, "Configured Node is missing or lacks Node-API 10: " + node);
   if (action === "doctor") {
@@ -275,17 +324,23 @@ async function main() {
     const { state } = await snapshot(database, false);
     const running = values["running-commit"];
     console.log(JSON.stringify({ client, node, server, database, database_source: item.override ? "saved" : "default",
+      config_path: settings.configPath, viewer_enabled: settings.viewerMode === "on" || (settings.viewerMode === "default" && !item.override),
+      viewer_port: settings.viewerPort,
       database_id: state.id, messages: state.messages,
       configured_commit: build.commit, artifact_hash: build.artifact_hash, running_commit: running ?? null }, null, 2));
     check(!running || running === build.commit, "Running build differs. Restart the client and recheck server_info.");
-    if (!running) console.log("Running build unverified. Compare server_info or pass --running-commit.");
+    if (!running) console.error("Running build unverified. Compare server_info or pass --running-commit.");
     return;
   }
   const target = values.server ?? fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const build = release(target);
   check(!realpathSync(target).split(/[\\/]/).includes("_npx"), "Use a lasting installation outside the npx cache.");
   if (server === target) {
-    if (stat(database) || action !== "setup") await snapshot(database, false);
+    if (action === "setup" && !stat(database)) {
+      checkNewDatabase(database);
+      return console.log("Already configured. No database at " + database + ". First launch creates it. If you expected existing chat data, check the path before restarting.");
+    }
+    await snapshot(database, false);
     return console.log("Already configured. No settings changed.");
   }
   check(!server || action !== "setup", "Already registered elsewhere. Use upgrade for a compatible local release.");
@@ -300,9 +355,10 @@ async function main() {
     const { state } = await snapshot(database, false);
     check(state.id === backup.state.id && state.version === backup.state.version && isDeepStrictEqual(state.schema, backup.state.schema),
       "Database changed during verification. Settings left unchanged.");
-  } else check(!stat(database), "Database appeared during setup. Retry to verify it before registering.");
+  } else checkNewDatabase(database);
   publish(item, updated);
-  console.log("Configured " + client + " for " + build.commit + " with " + database + ". Restart it and verify server_info.");
+  console.log("Configured " + client + " for " + build.commit + " with " + database + "." +
+    (item.disabled ? " Agent Chat remains disabled." : " Restart " + client + " and check server_info."));
   if (action === "upgrade") console.log("Previous server for rollback --server: " + server);
 }
 
