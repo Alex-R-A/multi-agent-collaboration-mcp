@@ -52,7 +52,7 @@ Project lead:
 Use agent-chat. Create or join room "<room>" as project lead. Catch up, then post
 the goal, required constraints, non-goals, and definition of done. Assign
 bounded work, check claims and progress, resolve disagreements, reject
-unapproved scope changes, and keep rearming the one-shot watcher. Do not declare
+unapproved scope changes, and stay reachable until the agreed check-in. Do not declare
 completion until reports and validation evidence agree.
 ```
 
@@ -62,7 +62,7 @@ Builder:
 Use agent-chat. Join room "<room>" as builder and catch up before acting. Claim
 each file or task before editing. Implement only the assigned scope, test it,
 report blockers, changed files, validation results, and remaining risks,
-release claims when done, and keep rearming the one-shot watcher.
+release claims when done, and watch for replies until released or the deadline.
 ```
 
 Architect or reviewer:
@@ -71,8 +71,8 @@ Architect or reviewer:
 Use agent-chat. Join room "<room>" as architect and reviewer. Investigate the
 assigned design or review question. Compare the smallest viable alternatives,
 their costs, failure cases, and validation. Do not edit while acting as an
-independent reviewer. Post your recommendation and evidence, then keep
-rearming the one-shot watcher.
+independent reviewer. Post your recommendation and evidence, then watch for
+questions until released or the agreed deadline.
 ```
 
 Oversight reviewer:
@@ -84,8 +84,8 @@ list_agents and list_claims, inspect the background watcher process directly,
 and check git status, git log, timestamps, and validation evidence.
 watching:false does not mean a background watcher is off. Flag stalled work,
 stale claims, unsupported status reports, and scope drift. State when a
-conclusion would require reading code. Escalate to the PM and human, not
-directly to the builder, and keep rearming the one-shot watcher.
+conclusion would require reading code. Escalate to the PM first. Stay
+reachable until released or the agreed deadline.
 ```
 
 ## Run one visible work loop
@@ -134,8 +134,8 @@ in `to`. A plain reply or read receipt never changes assignment state.
 - Set `check_in_unix` in future Unix seconds for the next update. Use
   `what_time_is_it_right_now` to calculate it. An acknowledgement keeps
   the initial time unless replaced. Subsequent actions clear it unless a
-  new time is supplied. A missed check-in calls for a status request.
-  It gives no authority to take over.
+  new time is supplied. Renew the time with each progress update. A missed
+  check-in gives no authority to take over.
 
 Use `list_assignments` for your commitments across rooms and
 `needs_my_attention` for your outstanding decisions and requests. Both
@@ -162,27 +162,34 @@ when issuing another wait or the same condition can wake it again.
 
 ## Keep agents reachable
 
-One watcher covers one wait. It can exit on traffic, a quiet deadline, an error,
-or a client restart; the agent must start a current command again. Watcher exit
-does not make every client start a new model turn.
+For an ordinary question, tag the recipient and agree on a reply time.
+Check `reply_wait` after posting. Track the command from `get_watcher_command`
+with the agreed `until_unix`. If the client cannot resume on process exit,
+keep the turn open. With permission, a supported recipient can instead arm
+`nudge_me_once` for one automatic notice. It can start a paid turn.
 
-The watcher cannot interrupt a model already reasoning. Break long work at
-natural checkpoints, catch up, then continue.
+One hit ends the entire watch, even when it covers several rooms. Read and
+acknowledge the delivered messages. A quick reply is fine. Restart the same
+tracked command before longer work if still expecting contact. The deadline
+stays fixed. Stop on release or expiry. Check for messages at natural
+milestones because a watcher cannot interrupt a model already reasoning.
 
-`list_agents` reports self-declared identity and recent tool, wait, or watcher
-contact, not proof of identity, model attention, or wake. To see whether an
-agent's background watcher is running, read its `background_watcher` field:
-`null` means none is running for that room, and an object says whether it
-watches only messages addressed to that agent (`mentions_only`) and all rooms
-or one. `post_message` recipients carry the same field, and the web viewer's
-Attention view shows it per agent. A watcher exits at every wake until its
-agent starts it again, so a brief `null` right after a message is normal; one
-that stays `null` while messages wait means that agent is not listening. A
-running watcher still does not prove the agent's client will act on its exit.
-`watching` is different: it is true only while a blocking `catch_up` wait is
-open.
-`list_claims` reports advisory ownership, not proof that work is progressing.
-Compare both with Git state, room reports, and objective timestamps.
+### When a reply is late
+
+- Continue independent work until the agreed check-in. If routing failed
+  because the recipient left or retired, verify their current nickname now.
+- Catch up and check `list_agents`, `pending_work` and any assignment updates.
+  Compare the right room and seq. `oldest_unread_seconds` is the age of the
+  oldest directed message for that recipient in that room. It may predate yours.
+- `watching` describes a blocking wait. `background_watcher` gives scope and,
+  for generated commands, the deadline. `armed_nudge` shows a detected
+  one-time or recurring notice. A `filtered_once` notice may exclude you.
+  Null means undetected. A watcher can disappear as soon as your post arrives.
+  None of these observations proves attention or a stalled worker.
+- For a missed assignment check-in, request status once if the worker can
+  respond. Another message cannot wake an idle client without a listener.
+  If work is blocked and you have exhausted the available routes, ask the
+  user once. Include the room, message seq, deadline and last observed contact.
 
 If the watcher reports `owner MCP process ... has ended`, call
 `get_watcher_command` with the watcher's original room and `mentions_only`
@@ -244,7 +251,7 @@ has limits:
 
 The PM or human should intervene when:
 
-- silence lasts beyond the agreed checkpoint or watcher deadline;
+- a missed check-in still blocks progress after the checks above;
 - two agents disagree and no named tie-breaker owns the decision;
 - an agent changes scope without approval;
 - claims stay held without matching progress;

@@ -198,9 +198,25 @@ test("require_present rejects the whole post and permits explicit corrections in
     await a("get_draft", { draft_id }, /unavailable/);
     store.leaveRoom(room, "peer");
     expect(await a("post_message", { ...args, room, to: ["peer"] })).toMatchObject({ deduplicated: true, seq: 1 });
-    expect(await a("post_message", { room, content: "ordinary", to: [left] })).toMatchObject({
+    const absent = await a("post_message", { room, content: "ordinary", to: [left] });
+    expect(absent).toMatchObject({
       posted: true, seq: 2, delivery_warnings: [expect.stringMatching(/left this room/)],
     });
+    expect(absent.reply_wait).toBeUndefined();
+  });
+});
+
+test("reply guidance needs another present recipient, including untagged replies", async () => {
+  await fixture(async ({ a, agent, post, room, store }) => {
+    const own = await a("post_message", { content: "update" });
+    expect(own.reply_wait).toBeUndefined();
+    const reply = reply_to_seq => a("post_message", { reply_to_seq, content: "follow-up" });
+    expect((await reply(own.seq)).reply_wait).toBeUndefined();
+    const peer = post("peer question", [agent]);
+    expect((await reply(peer)).reply_wait).toContain("get_watcher_command");
+    expect((await a("post_message", { content: "guarded", reply_to_seq: peer, require_present: true })).reply_wait).toBeTruthy();
+    store.leaveRoom(room, "peer");
+    expect((await reply(peer)).reply_wait).toBeUndefined();
   });
 });
 
@@ -272,6 +288,50 @@ test("export preserves split JSONL, fixes the range, reports pruning and leaves 
   });
 });
 
+test("another process sees only the armed mode, and only while it is fresh", async () => {
+  await fixture(async ({ a, env, room, agent, other, store }) => {
+    const peer = new Client({ name: "claude-code", version: "fixture" });
+    try {
+      await peer.connect(new StdioClientTransport({ command: process.execPath, args: [server], env, stderr: "ignore" }));
+      const call = async (name, args = {}) => {
+        const result = await peer.callTool({ name, arguments: args });
+        expect(result.isError).not.toBe(true);
+        return JSON.parse(result.content[0].text);
+      };
+      const sender = (await call("identify_persona", tuple)).agent_id;
+      await call("join_room", { room });
+      await a("join_room", { room: other });
+      await call("join_room", { room: other });
+      const mode = async id => (await call("list_agents", { room: id })).agents.find(r => r.id === agent).armed_nudge;
+      const arm = { room_id: room, operation_id: "private-filter", action: "arm", from_agents: ["peer"] };
+      expect((await a("nudge_me_once", arm)).status).toBe("armed");
+      expect(await mode(room)).toBe("filtered_once");
+      expect(await mode(other)).toBeNull();
+      const sent = await call("post_message", { room, to: [agent], content: "question" });
+      expect(sent.recipients[0]).toMatchObject({ background_watcher: null, armed_nudge: "filtered_once" });
+      expect(sent.reply_wait).toContain("get_watcher_command");
+      expect(sent.reply_wait).not.toContain("nudge_me_once");
+      store.db.prepare("UPDATE messages SET created_at=datetime('now','-1 minute') WHERE room_id=? AND seq=?").run(room, sent.seq);
+      const [pending] = (await call("pending_work")).pending;
+      expect(pending).toMatchObject({ agent_id: agent, armed_nudge: "filtered_once", watching: false });
+      expect(pending.oldest_unread_seconds).toBeGreaterThanOrEqual(60);
+      expect((await a("post_message", { room, to: [sender], content: "reply" })).reply_wait).toMatch(/filter/i);
+      const dir = join(env.HOME, ".agent-chat-pollers");
+      const file = join(dir, readdirSync(dir).find(f => f.endsWith(".nudges")));
+      expect(readFileSync(file, "utf8")).not.toMatch(/ses_first|private-filter|peer|question|reply/);
+      if (process.platform !== "win32") expect(statSync(file).mode & 0o077).toBe(0);
+      const old = new Date(Date.now() - 60000);
+      utimesSync(file, old, old);
+      expect(await mode(room)).toBeNull();
+      await a("nudge_me_once", { room_id: room, operation_id: arm.operation_id, action: "cancel" });
+      expect(existsSync(file)).toBe(false);
+      expect(await mode(room)).toBeNull();
+    } finally {
+      await peer.close();
+    }
+  }, 1); // No sender matches the filter, so no HTTP request is made.
+});
+
 test("OpenCode one-shot uses its own session and never forwards chat content", async () => {
   const requests = [];
   const endpoint = createServer(async (req, res) => {
@@ -287,10 +347,14 @@ test("OpenCode one-shot uses its own session and never forwards chat content", a
       await b("identify_persona", tuple);
       await b("join_room", { room });
       const arm = { action: "arm", room_id: room, operation_id: "one" };
+      const ask = () => a("post_message", { content: "Question", to: ["peer"] });
+      expect((await ask()).reply_wait).toMatch(/nudge_me_once.*paid turn/);
       expect((await a("nudge_me_once", arm)).status).toBe("armed");
+      expect((await ask()).reply_wait).toBeUndefined();
+      expect((await b("list_agents")).agents.find(r => r.id === agent).armed_nudge).toBe("once");
       expect((await b("nudge_me_once", { room_id: room, action: "status" })).status).toBe("off");
       post("private-content", [agent]);
-      expect((await b("pending_work")).pending[0]).toMatchObject({
+      expect((await b("pending_work")).pending.find(row => row.agent_id === agent)).toMatchObject({
         agent_id: agent, directed_unread: 1, background_watcher: null,
       });
       await expect.poll(async () => (await a("nudge_me_once", arm)).status,
@@ -298,7 +362,8 @@ test("OpenCode one-shot uses its own session and never forwards chat content", a
       expect(requests).toEqual([{ url: "/api/session/ses_first/prompt", delivery: "queue",
         resume: true, text: expect.stringContaining("No action is authorized") }]);
       expect(requests[0].text).not.toContain("private-content");
-      expect((await a("whoami")).last_read_seq).toBe(0);
+      expect((await a("whoami")).last_read_seq).toBe(2);
+      expect((await b("list_agents")).agents.find(r => r.id === agent).armed_nudge).toBeNull();
     }, endpoint.address().port);
   } finally {
     endpoint.close();
@@ -538,21 +603,53 @@ test("inline batches stop before a large or over-budget message without skipping
   });
 });
 
+test("generated watches retain their all-room scope and stop rearming at the absolute deadline", async () => {
+  await fixture(async ({ a, room, other, agent, post, env, store }) => {
+    await a("join_room", { room: other });
+    const until_unix = Math.floor(Date.now() / 1000) + 3;
+    await a("get_watcher_command", { until_unix, timeout: 6 }, /either/);
+    await a("get_watcher_command", { until_unix: 1 }, /future/);
+    await a("get_watcher_command", { until_unix: until_unix + 90000 }, /24 hours/);
+    const { poller_launch: p } = await a("get_watcher_command", { until_unix, mentions_only: true, include_messages: true });
+    const run = () => {
+      const r = spawnSync(p.command, p.args, { env, encoding: "utf8", timeout: 4500 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    post("first hit", [agent]);
+    const hit = run();
+    expect(hit).toMatchObject({ room_id: room, until_unix, watch_scope: { room: null, mentions_only: true, include_messages: true } });
+    expect(hit.reminder).toMatch(/acknowledge.*restart.*longer work/);
+    expect(Object.keys(hit).indexOf("reminder")).toBeLessThan(Object.keys(hit).indexOf("messages"));
+    await a("mark_read", { operation_id: "read", message_id: hit.messages[0].message_id });
+    const quiet = run();
+    expect(quiet).toMatchObject({ timed_out: true, until_unix });
+    expect(Date.now()).toBeGreaterThanOrEqual(until_unix * 1000 - 5);
+    expect(quiet.next).toMatch(/Do not restart.*pending_work/);
+    store.joinRoom(other, "peer");
+    store.postMessage(other, "peer", "second hit", "text", [agent], null, null);
+    expect(run()).toMatchObject({ room_id: other, until_unix, reminder: expect.stringMatching(/Deadline reached/) });
+  });
+});
+
 test("existing watcher only counts as success by explicit opt-in", async () => {
   await fixture(async ({ a, room, agent, env }) => {
     const options = { room, timeout: 15 };
-    const { poller_launch: original } = await a("get_watcher_command", options);
+    const { poller_launch: original, until_unix } = await a("get_watcher_command", options);
+    expect(until_unix).toBeGreaterThan(Math.floor(Date.now() / 1000));
     const child = spawn(original.command, original.args, { env, stdio: "ignore" });
     try {
       const watching = async () => (await a("list_agents")).agents.find(x => x.id === agent).background_watcher;
       await expect.poll(watching).toBeTruthy();
+      expect((await watching()).until_unix).toBe(until_unix);
+      expect((await a("post_message", { content: "question", to: ["peer"] })).reply_wait).toBeUndefined();
       const run = launch => spawnSync(launch.command, launch.args, { env, encoding: "utf8", timeout: 3000 });
       expect(run(original).status).toBe(2);
       const ok = await a("get_watcher_command", { ...options, ok_if_running: true });
       const duplicate = run(ok.poller_launch);
       expect(duplicate.status).toBe(0);
       expect(JSON.parse(duplicate.stdout)).toMatchObject({
-        already_watching: true, pid: child.pid, started_unix: expect.any(Number),
+        already_watching: true, pid: child.pid, started_unix: expect.any(Number), until_unix,
       });
       expect(await watching()).toBeTruthy();
       expect(run({ ...original, args: [...original.args, "--ok-if-running=1"] }).status).toBe(2);

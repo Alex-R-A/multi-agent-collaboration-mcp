@@ -40,19 +40,36 @@ export function runningWatchers(dbPath) {
     const real = realpathSync(dbPath);
     const dbHash = createHash("sha256").update(real).digest("hex");
     const dir = join(dirname(real), ".agent-chat-pollers");
-    const names = readdirSync(dir).filter((n) => n.endsWith(".lock")).slice(0, LOCK_SCAN_MAX);
+    const files = readdirSync(dir);
+    const names = files.filter(n => n.endsWith(".lock")).slice(0, LOCK_SCAN_MAX);
+    // Separate cap so stale notification snapshots cannot hide a watcher.
+    names.push(...files.filter(n => /^owner-\d+\.lease\.nudges$/.test(n)).slice(0, LOCK_SCAN_MAX));
     for (const name of names) {
       try {
         const file = join(dir, name);
         const st = lstatSync(file);
-        if (!st.isFile() || st.size > LOCK_MAX_BYTES) continue;
-        if (Date.now() - st.mtimeMs > LOCK_FRESH_MS) continue;
+        const nudges = name.endsWith(".nudges");
+        if (!st.isFile() || st.size > (nudges ? 65536 : LOCK_MAX_BYTES)) continue;
+        const age = Date.now() - st.mtimeMs;
+        if (age < -5000 || age > (nudges ? 15000 : LOCK_FRESH_MS)) continue;
         const v = JSON.parse(readFileSync(file, "utf8"));
-        if (!v || v.db !== dbHash || v.owned !== true) continue;
-        if (typeof v.agent !== "string" || !pidIsAlive(v.pid)) continue;
+        if (!v || v.db !== dbHash || !pidIsAlive(v.pid)) continue;
+        if (nudges) {
+          if (name !== `owner-${v.pid}.lease.nudges` || !Array.isArray(v.armed)) continue;
+          for (const [agent, room_id, mode] of v.armed) {
+            if (typeof agent !== "string" || !Number.isSafeInteger(room_id) ||
+                !["once", "filtered_once", "recurring"].includes(mode)) continue;
+            const list = out.get(agent) ?? [];
+            list.push({ room_id, nudge: mode });
+            out.set(agent, list);
+          }
+          continue;
+        }
+        if (v.owned !== true || typeof v.agent !== "string") continue;
         const entry = {
           room_id: typeof v.room_id === "number" ? v.room_id : null,
           mentions_only: v.mentions_only === true,
+          until_unix: Number.isSafeInteger(v.until_unix) ? v.until_unix : undefined,
           started_unix: typeof v.started_unix === "number" ? v.started_unix : Math.floor(Date.now() / 1000),
         };
         const list = out.get(v.agent) ?? [];
@@ -64,11 +81,15 @@ export function runningWatchers(dbPath) {
   return out;
 }
 
+export function armedNudgeFor(watchers, agentId, roomId) {
+  return watchers.get(agentId)?.find(w => w.nudge && w.room_id === roomId)?.nudge ?? null;
+}
+
 /** The broadest running watcher of `agentId` covering `roomId`, or null: a
  *  full watcher before a mentions-only one, all rooms before one room. */
 export function backgroundWatcherFor(watchers, agentId, roomId) {
   const covering = (watchers.get(agentId) ?? []).filter(
-    (w) => w.room_id === null || w.room_id === roomId,
+    (w) => !w.nudge && (w.room_id === null || w.room_id === roomId),
   );
   if (covering.length === 0) return null;
   covering.sort(
@@ -81,6 +102,7 @@ export function backgroundWatcherFor(watchers, agentId, roomId) {
   return {
     mentions_only: w.mentions_only,
     all_rooms: w.room_id === null,
+    until_unix: w.until_unix,
     running_for_seconds: Math.max(0, Math.floor(Date.now() / 1000) - w.started_unix),
   };
 }

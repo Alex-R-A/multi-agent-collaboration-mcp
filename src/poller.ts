@@ -35,6 +35,7 @@ type Args = {
   allReports: boolean;
   intervalSeconds: number;
   timeoutSeconds: number;
+  untilUnix?: number;
   timeoutOk: boolean;
   okIfRunning: boolean;
 };
@@ -50,10 +51,12 @@ Usage:
             [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only [--include-messages]] [--interval <seconds>] [--timeout <seconds>]
             [--assignment-seqs <seq,seq,...> [--all-reports]]
-            [--ok-on-timeout] [--ok-if-running]
+            [--until <unix-seconds>] [--ok-on-timeout] [--ok-if-running]
 
 The interval must be 5..3600 seconds (default 5). The timeout must be
-1..86400 seconds (default 1200). Exit 0 = work exists; with --ok-on-timeout,
+1..86400 seconds (default 1200). --until caps every launch at the same
+absolute deadline. An expired command probes once without waiting.
+Exit 0 = work exists; with --ok-on-timeout,
 exit 0 also reports a quiet deadline as has_updates:false. Without it,
 timeout exits 124. With --ok-if-running a fresh matching watcher reports
 already_watching:true and exits 0. Keep tracking the original watcher.
@@ -110,6 +113,7 @@ function parseArgs(argv: string[]): Args {
   let allReports = false;
   let intervalSeconds = 5;
   let timeoutSeconds = 1200;
+  let untilUnix: number | undefined;
   let timeoutOk = false;
   let okIfRunning = false;
 
@@ -152,6 +156,8 @@ function parseArgs(argv: string[]): Args {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
     } else if (flag === "--timeout") {
       timeoutSeconds = parseInteger(take(), flag, 1, 86_400);
+    } else if (flag === "--until") {
+      untilUnix = parseInteger(take(), flag, 1, 253402300799);
     } else if (flag === "--assignment-seqs") {
       const values = take().split(",");
       if (values.length > MAX_WAIT_ASSIGNMENTS) argumentError(`At most ${MAX_WAIT_ASSIGNMENTS} assignments per watch.`);
@@ -206,6 +212,7 @@ function parseArgs(argv: string[]): Args {
     allReports,
     intervalSeconds,
     timeoutSeconds,
+    untilUnix,
     timeoutOk,
     okIfRunning,
   };
@@ -380,13 +387,13 @@ type LockDescription = {
   owned: boolean;
 };
 
-function acquireLock(path: string, token: string, about: LockDescription, okIfRunning: boolean) {
+function acquireLock(path: string, token: string, about: LockDescription, okIfRunning: boolean, untilUnix?: number) {
   try {
     const fd = openSync(path, "wx", 0o600);
     try {
       writeFileSync(
         fd,
-        JSON.stringify({ pid: process.pid, token, ...about, started_unix: Math.floor(Date.now() / 1000) }),
+        JSON.stringify({ pid: process.pid, token, ...about, started_unix: Math.floor(Date.now() / 1000), until_unix: untilUnix }),
       );
     } catch (error) {
       try {
@@ -418,7 +425,8 @@ function acquireLock(path: string, token: string, about: LockDescription, okIfRu
               typeof metadata.started_unix === "number" && Number.isSafeInteger(metadata.started_unix) &&
               metadata.started_unix > 0 && metadata.started_unix <= mtimeMs / 1000 + 1 &&
               processIsAlive(owner)) {
-            return { already_watching: true, pid: owner, started_unix: metadata.started_unix };
+            return { already_watching: true, pid: owner, started_unix: metadata.started_unix,
+              until_unix: Number.isSafeInteger(metadata.until_unix) ? metadata.until_unix : undefined };
           }
           break;
         }
@@ -487,7 +495,7 @@ let ownsLock = false;
 let roomId: number | undefined;
 function pollerIssue(event: string, error?: unknown) {
   const message = phase === "arguments" && error instanceof Error ? error.message : "";
-  const flag = /^--(?:agent|room|db|owner-pid|owner-token|interval|timeout|assignment-seqs|all-reports|mentions-only|include-messages|ok-on-timeout|ok-if-running|since) /.exec(message);
+  const flag = /^--(?:agent|room|db|owner-pid|owner-token|interval|timeout|until|assignment-seqs|all-reports|mentions-only|include-messages|ok-on-timeout|ok-if-running|since) /.exec(message);
   const field = flag ? flag[0].trim() : message.startsWith("unknown argument:") ? "unknown"
     : message.startsWith("At most ") ? "--assignment-seqs" : undefined;
   writeIssue(logDb, "poller", event, { phase, room_id: roomId, code: issueCode(error), field });
@@ -925,7 +933,7 @@ try {
     mentions_only: args.mentionsOnly,
     include_messages: args.includeMessages,
     owned: args.ownerPid !== undefined,
-  }, args.okIfRunning);
+  }, args.okIfRunning, args.untilUnix);
   if (duplicate) {
     await new Promise<void>((done, reject) => {
       process.stdout.write(JSON.stringify(duplicate) + "\n", error => error ? reject(error) : done());
@@ -1062,7 +1070,13 @@ try {
       return { ...hit, messages: messages.length ? messages : undefined, more_directed: rows.length > messages.length };
     }).deferred;
   }
-  const deadline = performance.now() + args.timeoutSeconds * 1000;
+  const deadline = performance.now() + Math.min(args.timeoutSeconds * 1000,
+    args.untilUnix === undefined ? Infinity : Math.max(0, args.untilUnix * 1000 - Date.now()));
+  const scope = {
+    room: resolvedRoom?.id ?? null, mentions_only: args.mentionsOnly,
+    include_messages: args.includeMessages, assignment_seqs: args.assignmentSeqs,
+    all_reports: args.assignmentSeqs ? args.allReports : undefined,
+  };
   // A quiet verdict needs a probe that STARTED at or after the deadline: a
   // stall between an earlier probe and the clock read could otherwise report
   // a message committed just before the deadline as quiet. At most one extra
@@ -1084,12 +1098,19 @@ try {
     // instance before delivering or writing a heartbeat afterward.
     await assertOwnerAlive();
     if (hit) {
+      const ended = args.untilUnix !== undefined && performance.now() >= deadline;
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
           JSON.stringify({
             has_updates: true,
+            reminder: "IMPORTANT. Watcher stopped. " + (ended
+              ? "Deadline reached. Handle this result without restarting."
+              : args.assignmentSeqs
+              ? "Resolve the event first. Only wait again for unfinished work before the original deadline."
+              : "Read and acknowledge first. A quick reply is fine. If still expected to listen, restart the same tracked command before longer work or waiting. Stop on release or at the deadline."),
+            until_unix: args.untilUnix,
+            watch_scope: scope,
             agent: args.agent,
-            ...hit,
             mentions_only: args.mentionsOnly,
             // Mentions-only watchers lead with the choice: catch_up reads the
             // whole room, which a directed-only reader must avoid.
@@ -1101,7 +1122,8 @@ try {
                   ? "Read messages in order. content is stored text, including serialized JSON. "
                   : "Message too large for inline delivery. Read my_mentions and fetch truncated bodies with get_message. ") +
                 "Call mark_read with the last fully handled message_id in this room. " +
-                "This also marks earlier broadcasts read. Keep previous to restore them. Re-run the watcher before working."
+                "This also marks earlier broadcasts read. Keep previous to restore them." +
+                (hit.messages && hit.more_directed ? " More directed messages remain. Read them with my_mentions." : "")
               : args.mentionsOnly
               ? `A message directed at you is unread in room ${hit.room_id}. ` +
                 `Either catch_up room ${hit.room_id} until \`remaining\` is 0 ` +
@@ -1112,16 +1134,14 @@ try {
                 "that room (reading with my_mentions does not clear the wake: " +
                 "until that mark_read, every new watcher exits at once for " +
                 "the same message). Keep the first `previous` value to restore " +
-                "skipped messages later with seq and room. Then re-run this " +
-                "command before working; the watcher checks before sleeping, " +
-                "so unread traffic makes it exit immediately."
+                "skipped messages later with seq and room."
               : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
                 "stops falling (it returns every unread message in full; if " +
                 "you must not see some messages, use my_mentions and a " +
-                "mentions_only watcher instead); then re-run this command " +
-                "before working. The " +
-                "watcher checks before sleeping, so unread traffic makes it " +
-                "exit immediately.") + " " + READ_ACK,
+                "mentions_only watcher instead)." +
+                (ended ? "" : " If still listening, re-run before longer work. The watcher checks before sleeping, so unread traffic wakes it immediately.")) +
+                " " + READ_ACK,
+            ...hit,
           }) + "\n",
           (error) => (error ? rejectWrite(error) : resolveWrite()),
         );
@@ -1141,7 +1161,11 @@ try {
             JSON.stringify({
               has_updates: false,
               timed_out: true,
-              next: "re-run this same command immediately to keep watching.",
+              until_unix: args.untilUnix,
+              watch_scope: scope,
+              next: args.untilUnix === undefined
+                ? "If still expected to listen, re-run this same command."
+                : "Listening window ended. Do not restart this command. If a reply is overdue, check pending_work and list_agents before escalating.",
             }) + "\n",
             (error) => (error ? rejectWrite(error) : resolveWrite()),
           );

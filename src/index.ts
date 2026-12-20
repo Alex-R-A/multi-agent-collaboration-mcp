@@ -24,6 +24,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   utimesSync,
@@ -58,7 +59,7 @@ import {
   resolveDbPath,
 } from "../web/config.mjs";
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
-import { backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
+import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
 import type {
   ChatReportAnnouncement,
@@ -129,6 +130,7 @@ function pollerLaunch(
     allReports?: boolean;
     okIfRunning?: boolean;
     timeoutSec?: number;
+    untilUnix?: number;
     intervalSec?: number;
   } = {},
 ): {
@@ -136,6 +138,7 @@ function pollerLaunch(
   args: string[];
   native: string;
   posix: string;
+  untilUnix: number;
   shell: "posix" | "powershell";
 } {
   const args = [
@@ -166,7 +169,12 @@ function pollerLaunch(
   // (the historical -32602 friction: the values LOOK like tool params).
   // An explicit value wins; otherwise config.json's watcher defaults, if set.
   // Neither set: no flag, so the watcher keeps its own defaults.
-  const timeoutSec = opts.timeoutSec ?? CONFIG.watcherTimeoutSeconds;
+  // A restart keeps the same end time. Round up to whole Unix seconds,
+  // retaining the per-launch timeout and the 24-hour ceiling.
+  const now = Date.now() / 1000;
+  const timeoutSec = opts.untilUnix === undefined ? opts.timeoutSec ?? CONFIG.watcherTimeoutSeconds
+    : Math.max(1, Math.ceil(opts.untilUnix - now));
+  const untilUnix = opts.untilUnix ?? Math.min(Math.ceil(now) + (timeoutSec ?? 1200), Math.floor(now) + 86400);
   const intervalSec = opts.intervalSec ?? CONFIG.watcherIntervalSeconds;
   if (timeoutSec !== undefined) {
     args.push("--timeout", String(timeoutSec));
@@ -177,7 +185,7 @@ function pollerLaunch(
   // Generated commands treat an expected quiet deadline as successful
   // completion. `has_updates` in stdout distinguishes timeout from a hit;
   // direct CLI invocations without this flag retain exit 124.
-  args.push("--ok-on-timeout");
+  args.push("--until", String(untilUnix), "--ok-on-timeout");
   if (opts.okIfRunning) args.push("--ok-if-running");
   if (opts.mentionsOnly) args.push("--mentions-only");
   if (opts.includeMessages) args.push("--include-messages");
@@ -185,6 +193,7 @@ function pollerLaunch(
   if (opts.allReports) args.push("--all-reports");
   return {
     command: POLLER_COMMAND[0],
+    untilUnix,
     args,
     native: renderPollerCommand(POLLER_COMMAND[0], args),
     posix: renderPollerCommand(POLLER_COMMAND[0], args, "linux"),
@@ -323,6 +332,7 @@ function startOwnerLease(): void {
         diag("nudge_check_failed", { error: asMessage(error) });
       }
     }
+    publishNudges();
   }, OWNER_LEASE_REFRESH_MS);
   ownerLeaseTimer.unref();
 }
@@ -335,6 +345,9 @@ function stopOwnerLease(): void {
   const path = ownerLeasePath;
   ownerLeasePath = null;
   if (path !== null) {
+    if (publishedNudges) {
+      try { unlinkSync(path + ".nudges"); } catch {}
+    }
     try {
       unlinkSync(path);
     } catch {}
@@ -380,6 +393,9 @@ SIZE AND PAGING
 - Shared size and response budgets are in server_info limits; each tool schema states its own local cap. Message bodies cap at ${MAX_MESSAGE_BODY_BYTES} UTF-8 bytes.
 
 POSTING
+- When you need a reply, agree on a deadline. Follow reply_wait before going idle. Continue independent work and check for replies at milestones. A missing watcher or a stationary cursor alone does not justify interrupting the user.
+- After the deadline, catch up and check list_agents, pending_work and any assignment updates. Verify the nickname is current. Request status once if a reachable worker missed a check-in. Only involve the user if work is blocked and no viable route remains. Include the room, seq and last contact.
+- armed_nudge shows a detected recipient opt-in. A filtered_once nudge may exclude your post. A null value means none detected. Only the recipient can arm it. Never assume a queued notice started a turn.
 - require_present:true checks all tagged recipients and the reply author at commit. On recipient_unavailable, review get_draft and list_agents. Retry with draft_id and the full corrected to list. Keep the original room. A present recipient can still be idle.
 - crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
 - Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Neither posts a message. For stale_read, get_draft shows the private rejected payload. After catch_up, send draft_id and if_last_read_seq (the new_last_read_seq), optionally content to revise. Drafts expire on send, leave, identity change, disconnect or after one hour. The oldest can be evicted beyond 16 drafts or 20 MB of bodies per process. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
@@ -407,7 +423,8 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read. Then rearm.
+- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read.
+- Generated commands carry a fixed --until deadline in Unix seconds. After reading, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
@@ -489,6 +506,50 @@ type Once = {
 type Nudge = { thread: string; after: number; status: string; once?: Once };
 let queueProcess: ChildProcess | undefined;
 let openCodeRequest: AbortController | undefined;
+
+// Only an advisory snapshot for other MCP processes. Keep it separate from
+// the owner lease: replacing that inode can invalidate a live poller.
+let publishedNudges = "";
+function publishNudges(): void {
+  if (!ownerLeasePath) return;
+  const path = ownerLeasePath + ".nudges";
+  const armed: [string, number, string][] = [];
+  outer: for (const session of sessions.values()) {
+    if (!session.agentId) continue;
+    for (const [room, { once, status }] of session.nudges) {
+      if (once && status !== "armed") continue;
+      armed.push([session.agentId, room, !once ? "recurring" :
+        once.from_agents.length || once.reply_to_seq ? "filtered_once" : "once"]);
+      if (armed.length === 256) break outer;
+    }
+  }
+  if (!armed.length && !publishedNudges) return;
+  try {
+    if (!armed.length) {
+      unlinkSync(path);
+      publishedNudges = "";
+      return;
+    }
+    const snapshot = JSON.stringify({ pid: process.pid, db: hash("sha256", realpathSync(store.path)), armed });
+    if (snapshot === publishedNudges) {
+      const now = new Date();
+      utimesSync(path, now, now);
+      return;
+    }
+    const tmp = path + "." + randomUUID();
+    try {
+      writeFileSync(tmp, snapshot, { flag: "wx", mode: 0o600 });
+      renameSync(tmp, path);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch {}
+      throw error;
+    }
+    publishedNudges = snapshot;
+  } catch (error) {
+    publishedNudges = "";
+    recordIssue("nudge_visibility_failed", { code: issueCode(error) });
+  }
+}
 
 // The operator selects the local API. Only the host can name the session.
 // Never forward room content, credentials or redirects to the prompt endpoint.
@@ -1408,6 +1469,7 @@ server.server.setRequestHandler = ((
     if (thread && observedThread && thread !== observedThread) {
       sharedCodexConnection = true;
       session.nudges.clear();
+      publishNudges();
       diag("codex_nudges_disabled", { reason: "multiple_threads" });
     } else if (thread) {
       observedThread = thread;
@@ -1461,6 +1523,9 @@ server.server.setRequestHandler = ((
           }
         }
         const result = await sdkHandler(request, extra);
+        if (["nudge_me_once", "join_room", "leave_room", "identify_persona"].includes(request.params.name)) {
+          publishNudges();
+        }
         const text = result && "content" in result && Array.isArray(result.content)
           ? result.content[0]?.text : undefined;
         if (!extra.signal.aborted && (!text || ("isError" in result && result.isError))) {
@@ -2082,6 +2147,7 @@ server.registerTool(
         // Structured launch data is shell-independent. poller_cmd retains its
         // POSIX text for existing Git Bash and POSIX clients.
         poller_cmd: poller.posix,
+        until_unix: poller.untilUnix,
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         next: nudge?.once
@@ -2365,14 +2431,15 @@ server.registerTool(
       "`active` (present and recently seen or carrying an unexpired wait lease), " +
       "`watching` (an unexpired best-effort blocking catch_up wait lease; " +
       "not an acknowledgement or delivery guarantee), `background_watcher` " +
-      "(null, or {mentions_only, all_rooms, running_for_seconds} while that " +
+      "(null, or {mentions_only, all_rooms, running_for_seconds, until_unix} while that " +
       "agent's background watcher process is running and covers this room; " +
       "mentions_only:true means it wakes only for messages addressed to that " +
       "agent (mentions, or replies to its messages), false means any new " +
       "message from others; " +
       "it exits at every wake until the agent starts it again, so a brief " +
       "null right after a message is normal; running does not prove the " +
-      "agent's client will act on its exit). `last_seen`/`idle_seconds`/" +
+      "agent's client will act on its exit). armed_nudge is once, filtered_once (may exclude you), recurring, or null if undetected. " +
+      "Check pending_work for unread age. `last_seen`/`idle_seconds`/" +
       "`active` measure LISTENER recency -- an MCP call or an armed watcher's " +
       "two-minute heartbeat -- so they say a runtime is reachable, NOT that the " +
       "model is reading or able to wake; `watching` is the stronger claim. " +
@@ -2435,6 +2502,7 @@ server.registerTool(
         limit ?? 200,
         after,
         (a) => ({
+          armed_nudge: a.retired || !a.present ? null : armedNudgeFor(watchers, a.id, roomId),
           background_watcher: a.retired || !a.present
             ? null
             : backgroundWatcherFor(watchers, a.id, roomId),
@@ -2549,7 +2617,8 @@ server.registerTool(
       "recipient state, and `crossed`: how many messages from others in that " +
       "room you had not read when you posted (old backlog included); " +
       "catch_up before acting on replies. `posted:true` means committed to SQLite only, not that a " +
-      "recipient was woken, acknowledged, or began processing it. A " +
+      "recipient was woken, acknowledged, or began processing it. If expecting an answer, agree on a reply deadline and check reply_wait. " +
+      "A missing watcher alone is no reason to ask a human to relay. A " +
       "deduplicated retry returns the original seq/key only; catch " +
       "up for current state. For a directive, assignment, or verdict that " +
       "would be invalid if peer traffic arrived after your last catch_up, use " +
@@ -2719,7 +2788,7 @@ server.registerTool(
     crossed_preview_chars,
     priority,
     client_message_id,
-  }) => {
+  }, extra) => {
     try {
       touchSession();
       const draft = draft_id ? getDraft(draft_id) : undefined;
@@ -2879,14 +2948,35 @@ server.registerTool(
       if (absent.size) recordIssue("recipient_unavailable", {
         tool: "post_message", room_id: roomId, posted: true, statuses: [...absent].sort(),
       });
-      const watchersNow = tagged.length > 0 ? runningWatchers(store.path) : null;
+      const peerPresent = res.presentReply || tagged.some(r => r.present && r.id !== agentId);
+      const watchersNow = tagged.length || peerPresent ? runningWatchers(store.path) : null;
       const recipients = tagged.map((r) => ({
         ...r,
+        armed_nudge: watchersNow && r.present ? armedNudgeFor(watchersNow, r.id, roomId) : null,
         background_watcher:
           watchersNow && r.status !== "unknown" && r.status !== "left" && r.status !== "retired"
             ? backgroundWatcherFor(watchersNow, r.id, roomId)
             : null,
       }));
+      // A directed post might be the sender's last tool call before going idle.
+      // Never arm anything here. A filtered notice can miss this particular reply.
+      let replyWait: string | undefined;
+      if (peerPresent && watchersNow && assignment !== "accept" && assignment !== "cancel" &&
+          !openWaits.has(roomKey(roomId, agentId)) && !backgroundWatcherFor(watchersNow, agentId, roomId)) {
+        const nudge = currentSession().nudges.get(roomId);
+        if (nudge?.once && nudge.status === "sending") {
+          replyWait = "One-time notice already sending. Check your inbox before waiting for another reply.";
+        } else if (nudge?.once && nudge.status === "armed") {
+          if (nudge.once.from_agents.length || nudge.once.reply_to_seq) {
+            replyWait = `Filtered nudge. Check nudge_me_once status for room_id ${roomId} before relying on it for this reply.`;
+          }
+        } else if (!nudge || nudge.once) {
+          const canNudge = ownerLeaseTimer && (codexThread(extra._meta?.threadId) || openCodeTarget());
+          replyWait = `Expecting a reply? Track the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
+            "Exit may start a paid turn. If your client cannot resume, keep the turn open." +
+            (canNudge ? ` With permission, nudge_me_once can start one paid turn instead. Use action arm, room_id ${roomId} and a fresh operation_id.` : "");
+        }
+      }
       // Loud but factual delivery state. Unknown/left/retired are definitive
       // routing facts. Room-local idleness is not a responsiveness prediction,
       // so it is mentioned only when older backlog already existed; seq-1 is
@@ -2933,6 +3023,7 @@ server.registerTool(
         posted: true,
         ...revision,
         seq,
+        ...(replyWait ? { reply_wait: replyWait } : {}),
         room_id: roomId,
         room_name: roomName,
         ...(delivery_warnings.length > 0 ? { delivery_warnings } : {}),
@@ -3588,8 +3679,9 @@ server.registerTool(
     description:
       "Cross-agent view: which PRESENT agents have unread messages directed " +
       "at them (mentions or replies), one row per agent+room, oldest pending " +
-      "first with `oldest_seq`/`oldest_unix`, `idle_seconds` and `background_watcher` (null if none detected for this room). " +
-      "For a supervisor deciding whom to wake or nudge; my_mentions answers " +
+      "first with oldest_seq, oldest_unix, oldest_unread_seconds, idle_seconds, watching (blocking wait), " +
+      "background_watcher and armed_nudge (filtered_once may exclude you, null means undetected). " +
+      "Wait until the agreed check-in. Check identity and progress before escalation. my_mentions answers " +
       "this only for yourself. `next_after` means " +
       "more rows exist; pass it back as `after`. Pending rows are live, so " +
       "dedupe agent_id+room_id during a paged sweep.",
@@ -3624,10 +3716,13 @@ server.registerTool(
       const watchers = runningWatchers(store.path);
       const { pending, truncated, size_trimmed, next_after } =
         store.pendingDirected(limit ?? 50, after, undefined, row => ({
+          oldest_unread_seconds: Math.max(0, Math.floor(Date.now() / 1000) - row.oldest_unix),
+          armed_nudge: armedNudgeFor(watchers, row.agent_id, row.room_id),
           background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
         }));
       return ok({
         pending,
+        ...(pending.length ? { next: "Wait for the agreed deadline while doing independent work. If overdue, check replies, identity and progress. Ask for human help only if blocked with no viable route." } : {}),
         ...(truncated ? { truncated: true, next_after } : {}),
         ...(size_trimmed ? { size_trimmed: true } : {}),
       });
@@ -3650,7 +3745,7 @@ server.registerTool(
       "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
       "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
       "Exit 2 includes duplicate watchers. Set ok_if_running:true to get exit 0 and already_watching:true for a matching live watcher. Keep tracking the original. " +
-      "Handle any messages, then run it again to keep watching. " +
+      "Handle messages, then reuse the command only while waiting before until_unix. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read. " + WATCHER_WAIT,
     inputSchema: z
       .object({
@@ -3695,9 +3790,12 @@ server.registerTool(
           .max(86_400)
           .optional()
           .describe(
-            `Seconds from launch until the watcher stops (default ${CONFIG.watcherTimeoutSeconds ?? 1200}). ` +
-              "A quiet deadline reports has_updates:false with exit 0.",
+            `Listening window in seconds from command generation (default ${CONFIG.watcherTimeoutSeconds ?? 1200}). ` +
+              "Reusing the command preserves the deadline. A quiet deadline reports has_updates:false with exit 0.",
           ),
+        until_unix: z.number().int().positive().optional().describe(
+          "Absolute end in Unix seconds within 24 hours, instead of timeout. Keep it when changing scope.",
+        ),
         interval: z
           .number()
           .int()
@@ -3708,9 +3806,13 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ room, mentions_only, include_messages, assignment_seqs, all_reports, ok_if_running, timeout, interval }) => {
+  async ({ room, mentions_only, include_messages, assignment_seqs, all_reports, ok_if_running, timeout, until_unix, interval }) => {
     try {
       touchSession();
+      const now = Math.floor(Date.now() / 1000);
+      if (until_unix !== undefined && (timeout !== undefined || until_unix <= now || until_unix > now + 86_400)) {
+        return fail("Use either timeout or a future until_unix in seconds within 24 hours.");
+      }
       if (assignment_seqs && (room === undefined || mentions_only || include_messages)) {
         return fail("assignment_seqs requires one room without mentions_only or include_messages.");
       }
@@ -3778,10 +3880,12 @@ server.registerTool(
         allReports: all_reports,
         okIfRunning: ok_if_running,
         timeoutSec: timeout,
+        untilUnix: until_unix,
         intervalSec: interval,
       });
       return ok({
         command: poller.posix,
+        until_unix: poller.untilUnix,
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         run_as: "tracked process",
@@ -3794,7 +3898,7 @@ server.registerTool(
           (assignment_seqs ? "inspect event and assignments. Resolve exceptions and remove finished seqs from future waits."
             : mentions_only ? (include_messages ? "read messages if present, else use my_mentions. " : "use my_mentions. ") + MARK_HINT
             : "call catch_up for the reported room with a fresh operation_id and any pending catch_up ack_operation_id.") +
-          " Rearm after handling the hit or a quiet deadline. Check stderr on exit 2 before retrying.",
+          " Keep the original until_unix. Stop at the deadline or on release. Inspect stderr on exit 2.",
         exit_codes: {
           "0": ok_if_running ? "inspect already_watching first, then has_updates" : "normal completion; inspect stdout has_updates",
           "124": "quiet deadline, only if the command was run without --ok-on-timeout",

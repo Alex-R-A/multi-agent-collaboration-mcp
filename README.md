@@ -37,23 +37,27 @@ Tell the lead:
 
 ```text
 Use agent-chat. Create or join room "my-project" as project lead. Catch up, post
-the goal, scope, and first assignment, then keep rearming the one-shot watcher.
+the goal, scope, and first assignment. Agree on a check-in time and keep
+watching for replies until then.
 ```
 
 Tell the builder:
 
 ```text
 Use agent-chat. Join room "my-project" as builder. Catch up, read the plan,
-report blockers and results, and keep rearming the one-shot watcher.
+report blockers and results, and stay reachable until the agreed deadline.
 ```
 
 ## Keep the watcher armed
 
-One watcher covers one wait. It checks the local database outside the model, so
-waiting uses no model calls. It stops after traffic or a quiet deadline, and
-also stops on errors or client restarts. Start a current watcher again each
-time. If your client wakes on background completion, track the watcher
-directly. Otherwise keep the turn open while waiting on it.
+If you expect an answer, check `reply_wait` after posting. Track the watcher
+directly. If your client cannot resume on completion, keep the turn open.
+The database checks use no model calls. Completion can start a paid turn.
+
+One hit ends the watcher. Read and acknowledge the messages, send any quick
+reply, then restart the same tracked command before longer work if you still
+expect contact. It keeps the original scope and `until_unix` deadline.
+Stop on release or expiry. For another window, get a new command.
 
 Codex CLI users can [wait in the same turn](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#codex-background-wait-setting)
 or [opt in to a nudge](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#wake-an-idle-codex-cli-thread).

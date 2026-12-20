@@ -149,7 +149,11 @@ withQueue("validates the recipient and conditions, fences retries and never repl
     await reject({ operation_id: "" });
     await reject({ operation_id: "\ud800" });
     expect((await once()).status).toBe("off");
+    const question = () => call("post_message", { room, content: "Question", to: ["bob"] });
+    expect((await question()).reply_wait).toMatch(/nudge_me_once.*paid turn/);
     await call("join_room", { room, codex_nudges: true });
+    expect((await question()).reply_wait).toBeUndefined();
+    expect((await call("list_agents")).agents.find(row => row.id === agent).armed_nudge).toBe("recurring");
     await reject({});
     await call("join_room", { room, codex_nudges: false });
     expect((await once(arm)).status).toBe("armed");

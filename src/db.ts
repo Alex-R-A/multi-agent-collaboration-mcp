@@ -3562,6 +3562,7 @@ export class ChatStore {
         crossed_remaining?: number;
         recipients?: RecipientStatus[];
         unavailableReply?: RecipientStatus;
+        presentReply?: true;
         priority: boolean;
         client_message_id?: string;
       }
@@ -3939,6 +3940,8 @@ export class ChatStore {
           : {}),
         ...(recipients !== undefined ? { recipients } : {}),
         ...(implicit && !implicit.present ? { unavailableReply: implicit } : {}),
+        ...(replyToAgent !== null && replyToAgent !== agentId && (opts.requirePresent || implicit?.present)
+          ? { presentReply: true as const } : {}),
       };
     });
     // IMMEDIATE acquires the write lock before reading MAX(seq), so concurrent
@@ -4673,7 +4676,10 @@ export class ChatStore {
            ))
          GROUP BY mb.agent_id, mb.room_id
        )
-       SELECT * FROM pending_rows
+       SELECT p.*${annotate ? `, EXISTS(SELECT 1 FROM wait_leases wl
+         WHERE wl.room_id = p.room_id AND wl.agent_id = p.agent_id
+           AND wl.expires_at > datetime('now')) AS watching` : ""}
+       FROM pending_rows p
        ${cursorClause}
        ORDER BY oldest_unix ASC, agent_id ASC, room_id ASC
        LIMIT @limit`,
@@ -4683,11 +4689,11 @@ export class ChatStore {
       limit: lim + 1,
       ...(agentId === undefined ? {} : { target_agent: agentId }),
     };
-    const rows = statement.all(bindings) as PendingDirectedRow[];
+    const rows = statement.all(bindings) as (PendingDirectedRow & { watching?: number })[];
     const rowLimited = rows.length > lim;
     const candidates = rowLimited ? rows.slice(0, lim) : rows;
-    const { rows: pending, sizeTrimmed } = fitRows(
-      annotate ? candidates.map(row => ({ ...row, ...annotate(row) })) : candidates,
+    const { rows: pending, sizeTrimmed } = fitRows<PendingDirectedRow>(
+      annotate ? candidates.map(row => ({ ...row, watching: !!row.watching, ...annotate(row) })) : candidates,
       LIST_ROW_BUDGET,
     );
     const truncated = rowLimited || sizeTrimmed;
