@@ -24,6 +24,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./sqlite-native.mjs";
 import { loadConfig, resolveDbPath } from "./config.mjs";
+import { issueCode, writeIssue } from "./diagnostics.mjs";
 import { backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -33,7 +34,12 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // server imports this module, and a library must never end its host process.
 export { DEFAULT_VIEWER_PORT } from "./config.mjs";
 export function viewerPort(env = process.env) {
-  return loadConfig(env).viewerPort;
+  try {
+    return loadConfig(env).viewerPort;
+  } catch (error) {
+    writeIssue(resolveDbPath(env), "viewer", "config_failed", { code: issueCode(error) });
+    throw error;
+  }
 }
 
 const DB_PATH = resolveDbPath(process.env);
@@ -544,6 +550,14 @@ function getWriteDb() {
 /** Why the database is unusable right now (message for a 503). */
 function dbUnavailableError() {
   return `No database at ${DB_PATH}. Start an agent-chat MCP server first.`;
+}
+
+// Never persist query strings, paths supplied by the caller, headers or bodies.
+function viewerFailure(url, status, code) {
+  const route = /^\/api\/(context|rooms|room|attention|room-members|room-exists|messages|me|search|delete-room|join|leave|read|post)$/.exec(url.pathname);
+  writeIssue(DB_PATH, "viewer", "request_failed", {
+    route: route?.[1] ?? "other", status, code,
+  });
 }
 
 function unexpectedErrorStatus(error) {
@@ -1131,6 +1145,7 @@ async function handlePost(url, req, res) {
   }
   const d = getWriteDb();
   if (!d) {
+    viewerFailure(url, 503, "database_unavailable");
     return sendJson(res, 503, { error: dbUnavailableError() });
   }
 
@@ -1201,6 +1216,7 @@ async function handlePost(url, req, res) {
       form = { kind: "canonical", agentId: payload.agent_id };
     }
     const r = joinRoom(d, roomId, form);
+    if (r.http === 500) viewerFailure(url, r.http, "invalid_human_allocation");
     return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
 
@@ -1431,7 +1447,10 @@ async function handleRequest(req, res) {
         return sendJson(res, 400, { error: "Expected a positive room id and non-negative after cursor" });
       }
       const d = getDb();
-      if (!d) return sendJson(res, 503, { error: dbUnavailableError() });
+      if (!d) {
+        viewerFailure(url, 503, "database_unavailable");
+        return sendJson(res, 503, { error: dbUnavailableError() });
+      }
       const page = d.transaction(() => roomExists(roomId) ? roomMembers(d, roomId, after) : null)();
       return sendJson(res, 200, page ?? { error: "Room no longer exists." });
     }
@@ -1549,11 +1568,13 @@ async function handleRequest(req, res) {
     res.writeHead(404, { "Content-Type": "text/plain" });
     res.end("not found");
   } catch (err) {
+    const status = unexpectedErrorStatus(err);
+    viewerFailure(url, status, issueCode(err));
     if (res.headersSent) {
       res.destroy();
       return;
     }
-    sendJson(res, unexpectedErrorStatus(err), {
+    sendJson(res, status, {
       error: String((err && err.message) || err),
     });
   }
@@ -1567,7 +1588,7 @@ async function handleRequest(req, res) {
  * An in-memory database is refused: it is private to the process that opened
  * it, so the viewer would open its own empty one.
  */
-export function startViewer({ port = viewerPort(), host = "127.0.0.1" } = {}) {
+export function startViewer({ port = viewerPort(), host = "127.0.0.1", automatic = false } = {}) {
   if (DB_PATH === ":memory:") {
     return Promise.reject(
       new Error(
@@ -1581,8 +1602,12 @@ export function startViewer({ port = viewerPort(), host = "127.0.0.1" } = {}) {
     server.listen(port, host, () => {
       server.off("error", rejectStart);
       // A later runtime error must not crash an embedding process.
-      server.on("error", () => {});
+      server.on("error", error => writeIssue(DB_PATH, "viewer", "server_failed", { code: issueCode(error) }));
       resolveStart({ server, port: server.address().port, dbPath: DB_PATH });
     });
+  }).catch(error => {
+    // The MCP checks for a healthy sibling on a busy port before logging.
+    if (!automatic) writeIssue(DB_PATH, "viewer", "viewer_failed", { code: issueCode(error) });
+    throw error;
   });
 }

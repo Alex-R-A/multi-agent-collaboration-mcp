@@ -3561,6 +3561,7 @@ export class ChatStore {
         crossed_messages?: (MessageRow & { directed: boolean })[];
         crossed_remaining?: number;
         recipients?: RecipientStatus[];
+        unavailableReply?: RecipientStatus["status"];
         priority: boolean;
         client_message_id?: string;
       }
@@ -3907,6 +3908,12 @@ export class ChatStore {
               opts.recipientActiveWithinMinutes,
             )
           : undefined;
+      // An implicit reply author may be absent even with no explicit tags.
+      // Sample it here too, keeping the public tag list unchanged.
+      const implicit = opts.recipientActiveWithinMinutes !== undefined && replyToAgent !== null &&
+        replyToAgent !== agentId && !mentions?.includes(replyToAgent) && !opts.requirePresent
+        ? this.recipientStatus(roomId, [replyToAgent], opts.recipientActiveWithinMinutes)[0]
+        : undefined;
       return {
         posted: true as const,
         deduplicated: false as const,
@@ -3931,6 +3938,7 @@ export class ChatStore {
             }
           : {}),
         ...(recipients !== undefined ? { recipients } : {}),
+        ...(implicit && !implicit.present ? { unavailableReply: implicit.status } : {}),
       };
     });
     // IMMEDIATE acquires the write lock before reading MAX(seq), so concurrent

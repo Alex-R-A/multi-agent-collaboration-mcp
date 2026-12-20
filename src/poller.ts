@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { assignmentWake, checkedDatabasePath, MAX_WAIT_ASSIGNMENTS } from "./db.js";
+import { issueCode, writeIssue } from "../web/diagnostics.mjs";
 
 type Args = {
   agent: string;
@@ -139,7 +140,10 @@ function parseArgs(argv: string[]): Args {
         argumentError(`${flag} must be a UUID v4`);
       }
     }
-    else if (flag === "--db") db = take();
+    else if (flag === "--db") {
+      db = take();
+      logDb = dbPath(db);
+    }
     else if (flag === "--interval") {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
     } else if (flag === "--timeout") {
@@ -471,6 +475,19 @@ async function sleepWhileOwnerAlive(
 }
 
 let database: Database.Database | null = null;
+// Never aim an argument error at the default database when an explicit
+// override hasn't been parsed yet. No argv strings belong in the record.
+let logDb = process.argv.slice(2).some(arg => /^--db(?:=|$)/.test(arg)) ? "" : dbPath();
+let phase = "arguments";
+let ownsLock = false;
+let roomId: number | undefined;
+function pollerIssue(event: string, error?: unknown) {
+  const message = phase === "arguments" && error instanceof Error ? error.message : "";
+  const flag = /^--(?:agent|room|db|owner-pid|owner-token|interval|timeout|assignment-seqs|all-reports|mentions-only|include-messages|ok-on-timeout|ok-if-running|since) /.exec(message);
+  const field = flag ? flag[0].trim() : message.startsWith("unknown argument:") ? "unknown"
+    : message.startsWith("At most ") ? "--assignment-seqs" : undefined;
+  writeIssue(logDb, "poller", event, { phase, room_id: roomId, code: issueCode(error), field });
+}
 const lockPaths: string[] = [];
 /** An owned watcher refreshes its lock's mtime every few seconds (in the owner
  *  check loop), so a reader can tell a live lock from one a killed watcher left
@@ -480,7 +497,9 @@ function touchLocks(): void {
   for (const lockPath of lockPaths) {
     try {
       utimesSync(lockPath, now, now);
-    } catch {}
+    } catch (error) {
+      pollerIssue("lock_refresh_failed", error);
+    }
   }
 }
 const lockToken = randomUUID();
@@ -490,14 +509,19 @@ function cleanup(): void {
   cleaned = true;
   try {
     database?.close();
-  } catch {}
+  } catch (error) {
+    pollerIssue("database_close_failed", error);
+  }
   for (const lockPath of lockPaths) {
     try {
       const current = readPrivateMetadata(lockPath).value as {
         token?: string;
       };
       if (current.token === lockToken) unlinkSync(lockPath);
-    } catch {}
+      else if (ownsLock) pollerIssue("lock_replaced");
+    } catch (error) {
+      if (ownsLock) pollerIssue("lock_cleanup_failed", error);
+    }
   }
 }
 
@@ -513,12 +537,19 @@ process.once("exit", cleanup);
 process.once("SIGHUP", () => terminate(129));
 process.once("SIGINT", () => terminate(130));
 process.once("SIGTERM", () => terminate(143));
-process.stdout.once("error", () => terminate(2));
-process.stderr.once("error", () => terminate(2));
+process.stdout.once("error", error => {
+  pollerIssue("stdout_disconnected", error);
+  terminate(2);
+});
+process.stderr.once("error", error => {
+  pollerIssue("stderr_disconnected", error);
+  terminate(2);
+});
 
 let exitCode = 2;
 try {
   const args = parseArgs(process.argv.slice(2));
+  phase = "database_preflight";
   const requestedPath = dbPath(args.db);
   if (requestedPath === ":memory:" || !existsSync(requestedPath)) {
     argumentError(`database not found: ${requestedPath}`);
@@ -526,17 +557,21 @@ try {
   // Canonicalize symlinks before deriving the singleton key, so aliases of
   // the same SQLite file cannot acquire separate watcher locks.
   const path = checkedDatabasePath(requestedPath);
+  logDb = path;
+  phase = "lock_directory";
   const lockDir = pollerDirectory(path);
   const owner =
     args.ownerPid === undefined
       ? undefined
       : { pid: args.ownerPid, token: args.ownerToken!, lockDir };
+  phase = "owner";
   if (owner && !(await ownerConfirmed(owner))) {
     argumentError(
       `owner MCP process instance ${owner.pid} has ended; regenerate the poller command`,
     );
   }
 
+  phase = "database_open";
   database = openDatabase(path, { fileMustExist: true });
   database.pragma("busy_timeout = 2000");
   // A GENERATED runtime watcher -- one this server's get_watcher_command handed
@@ -548,6 +583,7 @@ try {
   const heartbeatEnabled = args.ownerPid !== undefined;
   if (!heartbeatEnabled) database.pragma("query_only = ON");
 
+  phase = "membership";
   let resolvedRoom: { id: number; name: string } | undefined;
   if (args.room) {
     const numericRoom =
@@ -560,6 +596,7 @@ try {
           .prepare("SELECT id, name FROM rooms WHERE name = ?")
           .get(args.room) as { id: number; name: string } | undefined);
     if (!resolvedRoom) argumentError(`no room "${args.room}"`);
+    roomId = resolvedRoom.id;
   }
 
   // Owned and diagnostic watches have different functions: the owned watcher
@@ -873,6 +910,7 @@ try {
   // Check identity and membership before letting a duplicate report success.
   // Register before acquiring: a signal delivered immediately after the
   // synchronous create still lets cleanup find the token-owned file.
+  phase = "acquire_lock";
   lockPaths.push(lockPath);
   const duplicate = acquireLock(lockPath, lockToken, {
     // A hash, not the path: lock metadata is capped at 1 KiB, and a long
@@ -890,6 +928,8 @@ try {
     });
     terminate(0);
   }
+  ownsLock = true;
+  phase = args.assignmentSeqs ? "assignment_probe" : args.mentionsOnly ? "directed_probe" : "unread_probe";
 
   /**
    * Liveness heartbeat for a generated runtime watcher.
@@ -943,6 +983,7 @@ try {
   // Test hook (undocumented): trace each heartbeat write attempt on stderr.
   const traceHeartbeat = process.env.AGENT_CHAT_POLLER_TRACE_HEARTBEAT === "1";
   let nextHeartbeatAttemptMs = 0;
+  let heartbeatFailures = 0;
   const heartbeat = (now: number): void => {
     if (!heartbeatStatement || !heartbeatDueStatement) return;
     if (now < nextHeartbeatAttemptMs) return;
@@ -954,10 +995,12 @@ try {
       // Recently seen (by this persona's MCP calls or another watcher): check
       // again later instead of taking the write lock now.
       if ((heartbeatDueStatement.get(params) as { due: number }).due !== 1) {
+        heartbeatFailures = 0;
         nextHeartbeatAttemptMs = now + HEARTBEAT_RECHECK_MS;
         return;
       }
-    } catch {
+    } catch (error) {
+      if (++heartbeatFailures === 2) pollerIssue("heartbeat_probe_failed", error);
       nextHeartbeatAttemptMs = now + HEARTBEAT_RETRY_MS;
       return;
     }
@@ -965,8 +1008,10 @@ try {
     database!.pragma("busy_timeout = 0");
     try {
       heartbeatStatement.run(params);
+      heartbeatFailures = 0;
       nextHeartbeatAttemptMs = now + HEARTBEAT_INTERVAL_MS;
-    } catch {
+    } catch (error) {
+      if (++heartbeatFailures === 2) pollerIssue("heartbeat_write_failed", error);
       nextHeartbeatAttemptMs = now + HEARTBEAT_RETRY_MS;
     } finally {
       database!.pragma("busy_timeout = 2000");
@@ -1119,6 +1164,17 @@ try {
     }
   }
 } catch (error) {
+  const message = error instanceof Error ? error.message : "";
+  // An already running watcher normally stops when its owner or seat goes
+  // away. Starting with stale coordinates is actionable.
+  const ended = /^(owner MCP process instance |retired_identity:|left_room:|left_all_rooms:|no_room_memberships:)/.test(message);
+  if (!(ownsLock && ended)) {
+    const event = message.startsWith("watcher lock references live pid") ? "duplicate_watcher"
+      : message.startsWith("stale watcher lock file") ? "stale_lock"
+      : message.startsWith("watcher lock metadata") ? "invalid_lock"
+      : ended ? "stale_watcher_command" : "poller_failed";
+    pollerIssue(event, error);
+  }
   process.stderr.write(
     `agent-chat-poller: ${error instanceof Error ? error.message : String(error)}\n`,
   );

@@ -19,6 +19,10 @@ export class BoundedLineTransform extends Transform {
   private buffer = Buffer.alloc(0);
   private bytes = 0;
 
+  get hasPartialFrame(): boolean {
+    return this.bytes > 0;
+  }
+
   constructor(private readonly maxLineBytes = MAX_MCP_FRAME_BYTES) {
     super();
     if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes < 1) {

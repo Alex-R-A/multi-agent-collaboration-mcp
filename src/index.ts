@@ -20,8 +20,6 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
   closeSync,
-  constants,
-  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -57,7 +55,9 @@ import {
   DEFAULT_MAX_WAIT_SECONDS,
   HARD_MAX_WAIT_SECONDS,
   loadConfig,
+  resolveDbPath,
 } from "../web/config.mjs";
+import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
 import type {
@@ -205,10 +205,18 @@ const HARD_WAIT_CAP_SECONDS = HARD_MAX_WAIT_SECONDS;
 try {
   requireNodeApi();
 } catch (error) {
+  writeIssue(resolveDbPath(), "mcp", "node_api_unsupported");
   process.stderr.write(`multi-agent-collaboration-mcp: ${(error as Error).message}\n`);
   process.exit(1);
 }
-const CONFIG = loadConfig(process.env);
+const CONFIG = (() => {
+  try {
+    return loadConfig(process.env);
+  } catch (error) {
+    writeIssue(resolveDbPath(), "mcp", "config_failed", { code: issueCode(error) });
+    throw error;
+  }
+})();
 const WAIT_CAP_SECONDS = CONFIG.maxWaitSeconds;
 
 // A room reference: an id or a name. my_mentions and other results return
@@ -223,7 +231,14 @@ const roomRef = z
   .transform((value) => String(value));
 // Validate process-level configuration before opening the shared
 // database. A typo must fail without mutating production state first.
-const store = new ChatStore();
+const store = (() => {
+  try {
+    return new ChatStore();
+  } catch (error) {
+    writeIssue(CONFIG.dbPath, "mcp", "database_open_failed", { code: issueCode(error), site: failureSite(error) });
+    throw error;
+  }
+})();
 
 const OWNER_LEASE_REFRESH_MS = 2_000;
 // Background watcher status (list_agents, post_message recipients) comes from
@@ -445,10 +460,6 @@ function expectedBinding(session = currentSession()): ExpectedBinding | null {
  * stable identity.
  */
 const DIAG_FIELD_CHARS = 200;
-/** This incarnation's start time, stamped once at module load. It is the field
- *  that distinguishes two processes that reused a PID, which the nonce alone
- *  does not communicate to a human reading a log. */
-const PROCESS_STARTED_AT = new Date(Date.now() - process.uptime() * 1000).toISOString();
 /** Client name and version, available only AFTER MCP initialization supplies
  *  them. Recorded because it identifies the HOST, which is stable correlation
  *  data; it deliberately says nothing about the active model. */
@@ -488,6 +499,7 @@ function openCodeTarget() {
 
 async function queueOpenCodeNotice(nudge: Nudge, room: number, notice: string) {
   openCodeRequest = new AbortController();
+  let reason = "network";
   try {
     const response = await fetch(`http://127.0.0.1:${openCodePort}/api/session/${nudge.thread}/prompt`, {
       method: "POST", redirect: "error",
@@ -496,23 +508,33 @@ async function queueOpenCodeNotice(nudge: Nudge, room: number, notice: string) {
       signal: AbortSignal.any([openCodeRequest.signal, AbortSignal.timeout(15_000)]),
     });
     if (!response.ok || !response.body) {
+      reason = response.ok ? "empty_response" : `http_${response.status}`;
       await response.body?.cancel();
       throw new Error("OpenCode did not accept the notice");
     }
     const body = Buffer.alloc(65536);
     let size = 0;
     for await (const chunk of response.body) {
-      if (size + chunk.byteLength > body.length) throw new Error("Oversized OpenCode response");
+      if (size + chunk.byteLength > body.length) {
+        reason = "response_too_large";
+        throw new Error("Oversized OpenCode response");
+      }
       body.set(chunk, size);
       size += chunk.byteLength;
     }
+    reason = "invalid_response";
     nudge.status = JSON.parse(body.toString("utf8", 0, size))?.data?.sessionID === nudge.thread ? "queued" : "unconfirmed";
-  } catch {
+    reason = "session_mismatch";
+  } catch (error) {
     // A lost reply may already have started a turn. Never resend automatically.
+    if (error instanceof Error && error.name === "TimeoutError") reason = "timeout";
     nudge.status = "unconfirmed";
   } finally {
+    const stopped = openCodeRequest.signal.aborted;
     openCodeRequest = undefined;
-    diag("opencode_nudge", { room_id: room, status: nudge.status });
+    if (!stopped) diag("opencode_nudge", {
+      room_id: room, status: nudge.status, reason: nudge.status === "queued" ? null : reason,
+    });
   }
 }
 
@@ -585,7 +607,11 @@ function checkNudges(): void {
           queueProcess = undefined;
           nudge.status = error ? "unconfirmed"
             : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
-          diag("codex_nudge", { room_id: room, status: nudge.status });
+          if (!shutdownPromise) diag("codex_nudge", {
+            room_id: room, status: nudge.status,
+            reason: error ? issueCode(error) ?? (error.killed ? "terminated" : "queue_failed")
+              : nudge.status === "queued_resume_failed" ? "resume_failed" : null,
+          });
         },
       );
     } catch (error) {
@@ -601,62 +627,15 @@ function checkNudges(): void {
 const inputSchemas = new Map<string, z.ZodObject>();
 const fieldNames = new Set(["sequence", "too", "text", "message", "since", "agent"]);
 const failureSites = new WeakMap<object, Error>();
-const issueCounts = new Map<string, number>();
-let issueWindow = 0;
-let warnedAboutLog = false;
 
 function recordIssue(event: string, detail: Record<string, unknown> = {}) {
-  if (store.path === ":memory:") return;
-  try {
-    const now = Date.now();
-    if (now >= issueWindow) {
-      issueCounts.clear();
-      issueWindow = now + 60_000;
-    }
-    const host = clientInfo?.name ?? "";
-    const session = currentSession();
-    const issue = {
-      event, host: ["claude-code", "codex-mcp-client", "opencode", "gemini-cli"].includes(host) ? host : "other",
-      // Correlate sessions without persisting connection IDs, nicknames or host metadata.
-      actor: session.agentId?.slice(-6), ...detail,
-    };
-    const key = JSON.stringify(issue);
-    const count = (issueCounts.get(key) ?? 0) + 1;
-    if (issueCounts.size >= 128 && count === 1) issueCounts.delete(issueCounts.keys().next().value!);
-    issueCounts.set(key, count);
-    // Log the first event immediately, then only powers of two per minute.
-    if (count & (count - 1)) return;
-    const line = JSON.stringify({
-      at: new Date(now).toISOString(), pid: process.pid, started_at: PROCESS_STARTED_AT,
-      version: BUILD.version, commit: BUILD.commit, ...issue, count,
-    }) + "\n";
-    const path = store.path + ".issues.jsonl";
-    // One append per record across MCP processes. Never truncate the active
-    // file under another writer. A rotation race may drop a diagnostic.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT |
-        constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-      try {
-        const stat = fstatSync(fd);
-        if (!stat.isFile() || stat.nlink !== 1 ||
-            (process.getuid && (stat.uid !== process.getuid() || stat.mode & 0o077))) {
-          throw new Error("Unsafe diagnostic file");
-        }
-        if (stat.size + Buffer.byteLength(line) <= 512 * 1024) {
-          writeFileSync(fd, line);
-          return;
-        }
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(path, path + ".1");
-    }
-  } catch {
-    if (!warnedAboutLog) {
-      warnedAboutLog = true;
-      try { process.stderr.write("Agent Chat could not save a diagnostic. Check log permissions and free space.\n"); } catch {}
-    }
-  }
+  const host = clientInfo?.name ?? "";
+  writeIssue(store.path, "mcp", event, {
+    version: BUILD.version, commit: BUILD.commit,
+    host: ["claude-code", "codex-mcp-client", "opencode", "gemini-cli"].includes(host) ? host : "other",
+    actor: currentSession().agentId?.slice(-6),
+    ...detail,
+  });
 }
 
 function failureSite(error: unknown) {
@@ -664,11 +643,21 @@ function failureSite(error: unknown) {
   return error.stack?.slice(error.message.length).match(/\b(?:index|db|unicode|bounded-lines)\.[jt]s:\d+:\d+/)?.[0];
 }
 
+// A caller can put arbitrary text in a misspelled key. Only emit a matching
+// schema name for casing, separator and client prefix mistakes.
+function knownSpelling(raw: string, candidates: Iterable<string>) {
+  if (raw.length > 128) return undefined;
+  const key = raw.toLowerCase().replace(/^(?:mcp__)?agent[-_]chat[._-]+/, "").replace(/[-_]/g, "");
+  for (const name of candidates) {
+    if (name.replaceAll("_", "") === key) return name;
+  }
+}
+
 function logToolFailure(request: CallToolRequest, result: ServerResult, text?: string) {
   try {
     const { name, arguments: args = {} } = request.params;
     const schema = inputSchemas.get(name);
-    if (!schema) return recordIssue("unknown_tool");
+    if (!schema) return recordIssue("unknown_tool", { resembles: knownSpelling(name, inputSchemas.keys()) });
     if (!text) return recordIssue("empty_response", { tool: name });
     // The SDK flattens Zod issues into free text. Recheck rejected inputs
     // only, so paths, expected types and error codes come from the schema.
@@ -677,7 +666,11 @@ function logToolFailure(request: CallToolRequest, result: ServerResult, text?: s
       if (!parsed.success) {
         const issues = parsed.error.issues.slice(0, 4).map(issue => {
           if (issue.code === "unrecognized_keys") {
-            return { code: issue.code, fields: issue.keys.slice(0, 4).map(k => fieldNames.has(k) ? k : "unknown") };
+            return { code: issue.code, fields: issue.keys.slice(0, 4).map(k => {
+              if (fieldNames.has(k)) return k;
+              const resembles = knownSpelling(k, Object.keys(schema.shape));
+              return resembles ? { resembles } : "unknown";
+            }) };
           }
           const field = String(issue.path[0]);
           const value = args[field];
@@ -697,6 +690,11 @@ function logToolFailure(request: CallToolRequest, result: ServerResult, text?: s
       "no persona bound", "join a room first", "never joined", "no room", "no message",
       "pass either room", "cannot be combined", "persona_lost", "Draft unavailable",
       "Supply content", "database is locked", "arguments contain more than the maximum",
+      "Use a new assignment reply", "cannot set check_in_unix", "Use a future check_in_unix",
+      "assign requires one other present worker", "Use reply_to_seq with the original assignment seq",
+      "No assignment for you", "Assignment is closed", "Address the other assignment participant",
+      "Invalid assignment action", "check_in_unix requires an assignment action",
+      "Use distinct assignment_seqs", "assignment_seqs requires one room", "all_reports requires assignment_seqs",
     ].find(pattern => text.includes(pattern));
     const fields: Record<string, string> = {};
     for (const key of Object.keys(schema.shape)) {
@@ -714,10 +712,10 @@ function logToolFailure(request: CallToolRequest, result: ServerResult, text?: s
 }
 
 function diag(event: string, fields: Record<string, string | number | null>): void {
-  if (event.endsWith("_failed") || event === "viewer_unavailable" || event === "codex_nudges_disabled") {
+  if (event.endsWith("_failed") || event === "viewer_unavailable" || event === "viewer_port_taken" || event === "codex_nudges_disabled") {
     recordIssue(event);
   } else if (event.endsWith("_nudge") && fields.status !== "queued") {
-    recordIssue(event, { status: fields.status, room_id: fields.room_id });
+    recordIssue(event, { status: fields.status, room_id: fields.room_id, reason: fields.reason });
   }
   const capped: Record<string, string | number | null> = {};
   for (const [k, v] of Object.entries(fields)) {
@@ -2777,13 +2775,14 @@ server.registerTool(
           assignment,
           checkInUnix: check_in_unix,
           crossedPreviewChars: crossed_preview_chars,
-          recipientActiveWithinMinutes: mentions ? 5 : undefined,
+          recipientActiveWithinMinutes: mentions || reply_to_seq ? 5 : undefined,
           priority: priority === true,
           clientMessageId: client_message_id ?? null,
         },
       );
       if (!res.posted) {
         if (res.rejected === "evidence_pruned") {
+          recordIssue("evidence_pruned", { tool: "post_message", room_id: roomId });
           return ok({
             posted: false,
             rejected: "evidence_pruned",
@@ -2806,6 +2805,10 @@ server.registerTool(
           expires: Date.now() + 3_600_000,
         });
         if (res.rejected === "recipient_unavailable") {
+          recordIssue("recipient_unavailable", {
+            tool: "post_message", room_id: roomId, posted: false,
+            statuses: [...new Set(res.unavailable.map(r => r.status))].sort(),
+          });
           return ok({
             posted: false, rejected: res.rejected, unavailable: res.unavailable,
             draft_id: id, room_id: roomId, room_name: roomName, requires_read_seq,
@@ -2815,6 +2818,7 @@ server.registerTool(
               (requires_read_seq ? " Review catch_up and pass if_last_read_seq again." : ""),
           });
         }
+        recordIssue("stale_read", { tool: "post_message", room_id: roomId });
         return ok({
           posted: false,
           rejected: "stale_read",
@@ -2854,6 +2858,11 @@ server.registerTool(
         });
       }
       const { seq, crossed, crossed_directed, crossed_range } = res;
+      const absent = new Set(res.recipients?.filter(r => !r.present).map(r => r.status));
+      if (res.unavailableReply) absent.add(res.unavailableReply);
+      if (absent.size) recordIssue("recipient_unavailable", {
+        tool: "post_message", room_id: roomId, posted: true, statuses: [...absent].sort(),
+      });
       const watchersNow = (res.recipients ?? []).length > 0 ? runningWatchers(store.path) : null;
       const recipients = (res.recipients ?? []).map((r) => ({
         ...r,
@@ -5006,7 +5015,7 @@ const VIEWER_RETRY_MS = (() => {
 })();
 let viewerUrl: string | null = null;
 type ViewerModule = {
-  startViewer: (o: { port?: number }) => Promise<{ port: number }>;
+  startViewer: (o: { port?: number; automatic: boolean }) => Promise<{ port: number }>;
 };
 async function startAutomaticViewer(): Promise<void> {
   if (CONFIG.viewerMode === "off") return;
@@ -5041,7 +5050,7 @@ async function startAutomaticViewer(): Promise<void> {
   let timer: NodeJS.Timeout | null = null;
   const attempt = async (): Promise<void> => {
     try {
-      const started = await viewer.startViewer({ port });
+      const started = await viewer.startViewer({ port, automatic: true });
       viewerUrl = `http://127.0.0.1:${started.port}`;
       if (timer) clearInterval(timer);
       timer = null;
@@ -5170,7 +5179,10 @@ async function main(): Promise<void> {
   });
   // The SDK's stdio transport does not observe EOF. Closing it here aborts
   // in-flight waits before they can consume a message for a dead client.
-  boundedInput.once("end", () => void shutdown(0));
+  boundedInput.once("end", () => {
+    if (boundedInput.hasPartialFrame) recordIssue("incomplete_frame");
+    void shutdown(0);
+  });
   process.stdout.once("error", (error) => {
     void shutdown(1, `fatal: stdout disconnected: ${asMessage(error)}`);
   });

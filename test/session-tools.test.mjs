@@ -571,6 +571,119 @@ test("existing watcher only counts as success by explicit opt-in", async () => {
   });
 });
 
+test("startup and interrupted input failures leave private diagnostics while normal EOF stays quiet", async () => {
+  await fixture(async ({ log, env }) => {
+    const run = (input, extra = {}) => spawnSync(process.execPath, [server], {
+      env: { ...env, ...extra }, input, timeout: 5000, encoding: "utf8",
+    });
+    expect(run("").status).toBe(0);
+    expect(existsSync(log)).toBe(false);
+    expect(run('{"private-frame":').status).toBe(0);
+    expect(run("", { AGENT_CHAT_VIEWER: "private-mode" }).status).toBe(1);
+    const raw = readFileSync(log, "utf8");
+    expect(raw).not.toContain("private-");
+    expect(raw.trim().split("\n").map(line => JSON.parse(line).event)).toEqual(["incomplete_frame", "config_failed"]);
+    const invalid = join(env.HOME, "private-invalid.db");
+    writeFileSync(invalid, "not a database");
+    expect(run("", { AGENT_CHAT_DB: invalid }).status).toBe(1);
+    const entry = readFileSync(invalid + ".issues.jsonl", "utf8");
+    expect(entry).not.toContain("private-");
+    expect(JSON.parse(entry)).toMatchObject({ source: "mcp", event: "database_open_failed" });
+    expect(readFileSync(invalid, "utf8")).toBe("not a database");
+  });
+});
+
+test("delivery issues cover guarded tags and implicit replies, suppressing a single stale read", async () => {
+  await fixture(async ({ a, log, room, store, post }) => {
+    const content = "private-body";
+    const parent = post("context");
+    const stale = () => a("post_message", { content, if_last_read_seq: 0 });
+    expect((await stale()).rejected).toBe("stale_read");
+    expect(existsSync(log)).toBe(false);
+    await stale();
+    await stale();
+    expect((await a("post_message", { content, to: ["private-tag"], require_present: true })).posted).toBe(false);
+    expect((await a("post_message", { content, to: ["private-tag"] })).posted).toBe(true);
+    store.leaveRoom(room, "peer");
+    expect((await a("post_message", { content, reply_to_seq: parent })).posted).toBe(true);
+    const raw = readFileSync(log, "utf8");
+    expect(raw).not.toMatch(/private-|ses_first|peer/);
+    expect(raw.trim().split("\n").map(line => JSON.parse(line))).toMatchObject([
+      { event: "stale_read", count: 2, room_id: room },
+      { event: "recipient_unavailable", posted: false, statuses: ["unknown"] },
+      { event: "recipient_unavailable", posted: true, statuses: ["unknown"] },
+      { event: "recipient_unavailable", posted: true, statuses: ["left"] },
+    ]);
+  });
+});
+
+test("tool spelling hints and assignment rejection reasons keep only server-defined names", async () => {
+  await fixture(async ({ a, log }) => {
+    await a("agent-chat.getDraft", {}, /not found/);
+    await a("get_draft", { draftId: "private-value" }, /Invalid/);
+    await a("post_message", { content: "private-value", assignment: "report" }, /original assignment/);
+    const raw = readFileSync(log, "utf8");
+    expect(raw).not.toMatch(/private-|getDraft|draftId/);
+    const rows = raw.trim().split("\n").map(line => JSON.parse(line));
+    expect(rows[0]).toMatchObject({ event: "unknown_tool", resembles: "get_draft" });
+    expect(rows[1].issues).toContainEqual({ code: "unrecognized_keys", fields: [{ resembles: "draft_id" }] });
+    expect(rows[2].reason).toMatch(/original assignment/);
+  });
+});
+
+test("a generated poller logs sustained heartbeat failures once and keeps quiet timeouts successful", async () => {
+  await fixture(async ({ a, agent, room, env, store, log }) => {
+    const { poller_launch: cmd } = await a("get_watcher_command", { room, timeout: 7 });
+    const run = args => spawnSync(cmd.command, [...cmd.args, ...args], {
+      env: { ...env, AGENT_CHAT_POLLER_TRACE_HEARTBEAT: "1" }, encoding: "utf8", timeout: 10000,
+    });
+    store.db.prepare("UPDATE memberships SET last_seen = NULL WHERE agent_id = ?").run(agent);
+    store.db.exec("CREATE TRIGGER fail_heartbeat BEFORE UPDATE OF last_seen ON memberships BEGIN SELECT RAISE(ABORT,'private-failure'); END");
+    const once = run(["--timeout", "1"]);
+    expect(once.stderr).toContain("heartbeat-attempt");
+    expect(once.status).toBe(0);
+    expect(existsSync(log)).toBe(false);
+    const repeated = run([]);
+    expect(repeated.status).toBe(0);
+    expect(JSON.parse(repeated.stdout)).toMatchObject({ timed_out: true, has_updates: false });
+    expect(run(["--private-argument"]).status).toBe(2);
+    expect(run(["--interval", "private-seconds"]).status).toBe(2);
+    const raw = readFileSync(log, "utf8");
+    expect(raw).not.toMatch(/private-|owner-token|fixture-worker/);
+    expect(raw.trim().split("\n").map(line => JSON.parse(line))).toMatchObject([
+      { source: "poller", event: "heartbeat_write_failed", room_id: room },
+      { source: "poller", event: "poller_failed", phase: "arguments", field: "unknown" },
+      { source: "poller", event: "poller_failed", phase: "arguments", field: "--interval" },
+    ]);
+  });
+});
+
+test("viewer records server failures without storing URLs or routine client errors", async () => {
+  await fixture(async ({ env }) => {
+    const path = join(env.HOME, "private-viewer.db");
+    writeFileSync(path, "not a database");
+    const child = spawn(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
+      env: { ...env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: "0" },
+    });
+    try {
+      const [chunk] = await once(child.stdout, "data");
+      const url = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+      expect((await fetch(url + "/private-path")).status).toBe(404);
+      expect(existsSync(path + ".issues.jsonl")).toBe(false);
+      expect((await fetch(url + "/api/context?private-query")).status).toBe(500);
+      const raw = readFileSync(path + ".issues.jsonl", "utf8");
+      expect(raw).not.toContain("private-");
+      expect(JSON.parse(raw)).toMatchObject({ source: "viewer", event: "request_failed", status: 500, route: "context" });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const done = once(child, "exit");
+        child.kill();
+        await done;
+      }
+    }
+  });
+});
+
 test("malformed JSON without a tool response leaves a private diagnostic", async () => {
   await fixture(async ({ log, env }) => {
     const failedFrame = spawnSync(process.execPath, [server], {
@@ -610,6 +723,40 @@ test("diagnostics omit successes and private input, summarize repeats and rotate
     expect(statSync(log + ".1").size).toBe(512 * 1024);
     expect(JSON.parse(readFileSync(log, "utf8")).tool).toBe("get_message");
   });
+});
+
+test("three simultaneous writers retain the previous log and every issue across one rotation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-rotation-"));
+  const db = join(dir, "trial.db");
+  const log = db + ".issues.jsonl";
+  const writer = new URL("../web/diagnostics.mjs", import.meta.url).href;
+  const code = `
+    import { writeIssue } from ${JSON.stringify(writer)};
+    const [db, source] = process.argv.slice(1);
+    process.stdout.write("ready");
+    process.stdin.once("data", () => {
+      for (let i = 0; i < 240; i++) writeIssue(db, source, "trial", { room_id: i });
+    });
+  `;
+  const sources = ["mcp", "viewer", "poller"];
+  const children = sources.map(source => spawn(process.execPath, ["--input-type=module", "-e", code, db, source]));
+  const done = children.map(child => once(child, "close"));
+  try {
+    writeFileSync(log, (JSON.stringify({ pad: "0".repeat(1024) }) + "\n").repeat(460), { mode: 0o600 });
+    await Promise.all(children.map(child => once(child.stdout, "data")));
+    for (const child of children) child.stdin.end("start");
+    for (const [status] of await Promise.all(done)) expect(status).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual(["trial.db.issues.jsonl", "trial.db.issues.jsonl.1"]);
+    const rows = [log + ".1", log].flatMap(file => readFileSync(file, "utf8").trim().split("\n").map(JSON.parse));
+    expect(rows.filter(row => row.pad)).toHaveLength(460);
+    for (const source of sources) {
+      expect(rows.filter(row => row.source === source).map(row => row.room_id)).toEqual(Array.from({ length: 240 }, (_, i) => i));
+    }
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    await Promise.allSettled(done);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(process.platform === "win32")("a symlink at the log path cannot redirect writes or break calls", async () => {

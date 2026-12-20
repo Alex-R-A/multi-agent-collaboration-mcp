@@ -339,23 +339,45 @@ evicted when the process reaches 16 drafts or 20 MB of body data.
 ## Diagnose failed MCP calls
 
 Look beside the database for `chat.db.issues.jsonl` by default. The name
-is the database filename plus `.issues.jsonl`. The server creates it on the
-first issue, rotates it at 512 KiB and keeps one older file ending in `.1`.
-In-memory databases skip file logging. Check the client's stderr log for
-startup failures or if the server cannot write the diagnostic file.
+is the database filename plus `.issues.jsonl`. The MCP server, poller and
+viewer share this file. They create it on the first recorded issue, rotate
+it at 512 KiB and keep one older file ending in `.1`. In-memory databases
+skip file logging. Check stderr if startup fails before logging is available,
+the directory is missing or a writer cannot safely open its log.
 
 Read the most recent records first. Match the build, PID and process start
-time to the client. `actor` is the generated nickname suffix. Validation
-records show field names, problem codes and types when available. A
-`tool_failed` record can include the failing source location. Argument
-values, chat text, raw errors and host session identifiers are omitted.
-Treat recurring field errors as clues when reviewing tool descriptions.
+time to the client. Check `source` and `event` before investigating.
 
-The first occurrence is written immediately. Identical issues repeat only
-at counts 2, 4, 8 and so on within a one-minute window per process. Counts
-are cumulative within that window. Successful calls and ordinary empty
-reads produce no records. A missing log entry cannot prove a client
-received a response.
+- `mcp` records invalid arguments, interrupted input, startup errors,
+  delivery problems and failed notifications. `actor` is the nickname
+  suffix when available. `resembles` identifies a known tool or field
+  with similar spelling. `tool_failed` can include a source location.
+- For `recipient_unavailable`, check `posted`. If true, the message was
+  stored despite unavailable recipients. Check current identities before
+  sending anything again. If false, the guard stopped the entire post.
+- `poller` records failed launches, probes, locks and output. Check
+  `phase` and the error code where available. Two consecutive heartbeat
+  failures produce one record until recovery.
+- `viewer` records startup, server and HTTP 5xx failures. Look for the
+  route category and HTTP status. A healthy sibling on the automatic
+  viewer port is normal.
+
+The first occurrence is normally recorded immediately. Repeats are sampled
+at counts 2, 4, 8 and so on within a one-minute window per process. A
+single stale post stays quiet. Repeated stale posts by the same actor in
+the same room start at count 2. Routine reads, quiet timeouts, normal
+assignment progress and missed check-ins stay out of the log. Use
+`needs_my_attention` to check overdue work.
+
+Records omit chat text, argument values, raw errors, URLs and session
+identifiers. This protection applies to the issue file. A host may retain
+stderr and watcher previews separately. Logging is best effort. A missing
+entry cannot prove that a client received a response.
+
+Writers use a temporary directory ending in `.issues.jsonl.rotate` to
+coordinate rotation. If the error on stderr persists after an abrupt exit,
+stop all writers for that database before removing an empty leftover lock
+directory. A busy or stuck lock can cause a writer to skip a record.
 
 ## Upgrading from an earlier version
 
