@@ -3353,6 +3353,7 @@ export class ChatStore {
       ifLastReadSeq?: number | null;
       crossedPreviewChars?: number;
       recipientActiveWithinMinutes?: number;
+      requirePresent?: boolean;
       priority?: boolean;
       clientMessageId?: string | null;
     } = {},
@@ -3384,6 +3385,11 @@ export class ChatStore {
         rejected: "evidence_pruned";
         oldest_retained_seq: number;
         pruned_through_seq: number;
+      }
+    | {
+        posted: false;
+        rejected: "recipient_unavailable";
+        unavailable: Pick<RecipientStatus, "id" | "status">[];
       }
     | {
         posted: false;
@@ -3503,6 +3509,9 @@ export class ChatStore {
           };
         }
       }
+      if (opts.requirePresent && !mentions?.length && replyToSeq === null) {
+        throw new Error("require_present needs at least one recipient in to or a reply_to_seq");
+      }
       // CAS gate FIRST: a stale dispositive post rejects before any
       // validation error can mask the staleness (the caller reassesses and
       // retries with the same payload either way). In-transaction, so no
@@ -3604,6 +3613,19 @@ export class ChatStore {
           throw new Error(
             `supersedes_seq ${supersedesSeq} was written by ${target.agent_id}; you can only supersede your own messages`,
           );
+        }
+      }
+      // Check the full audience inside the insert transaction. Exact retries
+      // above still recover committed posts after a recipient has left.
+      if (opts.requirePresent) {
+        const recipients = this.recipientStatus(roomId, mentions ?? [], 5);
+        // A reply can add one more recipient beyond the 100 explicit tags.
+        if (replyToAgent !== null && !mentions?.includes(replyToAgent)) {
+          recipients.push(...this.recipientStatus(roomId, [replyToAgent], 5));
+        }
+        const unavailable = recipients.filter(r => !r.present).map(({ id, status }) => ({ id, status }));
+        if (unavailable.length) {
+          return { posted: false as const, rejected: "recipient_unavailable" as const, unavailable };
         }
       }
       // A surviving CAS already proved stale.c === 0 after a token no newer

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // One bounded watcher: hold one SQLite connection and run one indexed LIMIT 1
 // probe after each sleep. No shell loop, subprocesses, temp output, counts, or
-// grouping. A hit identifies one room; catch_up does the actual read.
+// grouping. An optional directed batch shares the hit's read snapshot.
 import type Database from "better-sqlite3";
 import { openDatabase } from "../web/sqlite-native.mjs";
 import {
@@ -30,19 +30,20 @@ type Args = {
   ownerToken?: string;
   db?: string;
   mentionsOnly: boolean;
+  includeMessages: boolean;
   intervalSeconds: number;
   timeoutSeconds: number;
   timeoutOk: boolean;
   okIfRunning: boolean;
 };
 
-type Hit = { room_id: number; room_name: string };
+type Hit = { room_id: number; room_name: string; messages?: unknown[]; more_directed?: boolean };
 
 const USAGE = `agent-chat-poller: wait for unread work with one SQLite probe every five seconds.
 Usage:
   poller.js --agent <id> [--room <id|name>]
             [--owner-pid <pid> --owner-token <uuid>]
-            [--mentions-only] [--interval <seconds>] [--timeout <seconds>]
+            [--mentions-only [--include-messages]] [--interval <seconds>] [--timeout <seconds>]
             [--ok-on-timeout] [--ok-if-running]
 
 The interval must be 5..3600 seconds (default 5). The timeout must be
@@ -50,6 +51,9 @@ The interval must be 5..3600 seconds (default 5). The timeout must be
 exit 0 also reports a quiet deadline as has_updates:false. Without it,
 timeout exits 124. With --ok-if-running a fresh matching watcher reports
 already_watching:true and exits 0. Keep tracking the original watcher.
+--include-messages prints complete directed messages on stdout, which may
+be logged. Use my_mentions if the first message is too large. No automatic
+mark_read. Acknowledge the last handled message_id before rearming.
 Exit 2 = invalid arguments, duplicate watcher, DB error, or
 a terminal watcher state. Inspect stderr before re-arming:
   retired_identity      persona is terminally retired; it can never watch again
@@ -91,6 +95,7 @@ function parseArgs(argv: string[]): Args {
   let ownerToken: string | undefined;
   let db: string | undefined;
   let mentionsOnly = false;
+  let includeMessages = false;
   let intervalSeconds = 5;
   let timeoutSeconds = 1200;
   let timeoutOk = false;
@@ -135,6 +140,9 @@ function parseArgs(argv: string[]): Args {
     } else if (flag === "--mentions-only") {
       if (inline !== undefined) argumentError(`${flag} takes no value`);
       mentionsOnly = true;
+    } else if (flag === "--include-messages") {
+      if (inline !== undefined) argumentError(`${flag} takes no value`);
+      includeMessages = true;
     } else if (flag === "--ok-on-timeout") {
       if (inline !== undefined) argumentError(`${flag} takes no value`);
       timeoutOk = true;
@@ -154,6 +162,7 @@ function parseArgs(argv: string[]): Args {
   }
 
   if (!agent) argumentError("--agent is required");
+  if (includeMessages && !mentionsOnly) argumentError("--include-messages requires --mentions-only");
   if (agent.length > 200) argumentError("--agent is too long");
   if (room && room.length > 500) argumentError("--room is too long");
   if ((ownerPid === undefined) !== (ownerToken === undefined)) {
@@ -166,6 +175,7 @@ function parseArgs(argv: string[]): Args {
     ownerToken,
     db,
     mentionsOnly,
+    includeMessages,
     intervalSeconds,
     timeoutSeconds,
     timeoutOk,
@@ -338,6 +348,7 @@ type LockDescription = {
   agent: string;
   room_id: number | null;
   mentions_only: boolean;
+  include_messages: boolean;
   owned: boolean;
 };
 
@@ -841,6 +852,7 @@ try {
     agent: args.agent,
     room_id: resolvedRoom?.id ?? null,
     mentions_only: args.mentionsOnly,
+    include_messages: args.includeMessages,
     owned: args.ownerPid !== undefined,
   }, args.okIfRunning);
   if (duplicate) {
@@ -938,6 +950,38 @@ try {
       );
     }
   };
+  if (args.includeMessages) {
+    // Read only directed rows in the winning room. Never include parent
+    // previews. Stop at the first body that won't fit so an acknowledgement
+    // cannot jump past an omitted directed message.
+    const batch = conn.prepare(
+      `SELECT g.id AS message_id, g.seq, g.agent_id AS "from", unixepoch(g.created_at) AS unix,
+              g.format, g.reply_to_seq, g.supersedes_seq, g.priority,
+              CASE WHEN g.body_cp <= 4096 THEN g.body END AS content
+       FROM messages g
+       WHERE g.room_id = @room_id AND g.agent_id != @agent${directed}
+         AND g.seq > (SELECT last_read_seq FROM memberships
+                      WHERE room_id = @room_id AND agent_id = @agent)
+       ORDER BY g.seq LIMIT 6`,
+    );
+    const findRoom = probe;
+    probe = conn.transaction(() => {
+      const hit = findRoom();
+      if (!hit) return undefined;
+      const rows = batch.all({ agent: args.agent, room_id: hit.room_id }) as
+        { content: string | null; priority: number }[];
+      const messages = [];
+      let remaining = 8192 - 2; // Serialized array, including brackets.
+      for (const row of rows) {
+        if (messages.length === 5 || row.content === null) break;
+        const message = { ...row, priority: !!row.priority };
+        remaining -= Buffer.byteLength(JSON.stringify(message)) + (messages.length ? 1 : 0);
+        if (remaining < 0) break;
+        messages.push(message);
+      }
+      return { ...hit, messages: messages.length ? messages : undefined, more_directed: rows.length > messages.length };
+    }).deferred;
+  }
   const deadline = performance.now() + args.timeoutSeconds * 1000;
   // A quiet verdict needs a probe that STARTED at or after the deadline: a
   // stall between an earlier probe and the clock read could otherwise report
@@ -965,12 +1009,17 @@ try {
           JSON.stringify({
             has_updates: true,
             agent: args.agent,
-            room_id: hit.room_id,
-            room_name: hit.room_name,
+            ...hit,
             mentions_only: args.mentionsOnly,
             // Mentions-only watchers lead with the choice: catch_up reads the
             // whole room, which a directed-only reader must avoid.
-            next: args.mentionsOnly
+            next: args.includeMessages
+              ? (hit.messages
+                  ? "Read messages in order. content is stored text, including serialized JSON. "
+                  : "Message too large for inline delivery. Read my_mentions and fetch truncated bodies with get_message. ") +
+                "Call mark_read with a fresh operation_id and the last fully handled message_id in this room. " +
+                "This also marks earlier broadcasts read. Keep previous to restore them. Re-run the watcher before working."
+              : args.mentionsOnly
               ? `A message directed at you is unread in room ${hit.room_id}. ` +
                 `Either catch_up room ${hit.room_id} until \`remaining\` is 0 ` +
                 "or stops falling (this returns EVERY unread message in the " +

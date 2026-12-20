@@ -168,6 +168,64 @@ test("drafts retain recipients, routing and exact text, recheck staleness and di
   });
 });
 
+test("require_present rejects the whole post and permits explicit corrections in the original room", async () => {
+  await fixture(async ({ a, b, room, other, store, agent }) => {
+    const retired = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    await b("identify_persona", { ...tuple, model: "replacement" });
+    const left = mkMember(store, room, "departed");
+    store.leaveRoom(room, left);
+    const args = { content: "assignment", to: ["peer", left, retired, "typo"], priority: true,
+      require_present: true, client_message_id: "task" };
+    const rejected = await a("post_message", args);
+    expect(rejected).toMatchObject({ posted: false, rejected: "recipient_unavailable", unavailable: [
+      { id: left, status: "left" }, { id: retired, status: "retired" }, { id: "typo", status: "unknown" },
+    ] });
+    expect(store.getMessage(room, 1)).toBeUndefined();
+    expect(store.getCursor(room, agent).last_read_seq).toBe(0);
+    const { draft_id } = rejected;
+    expect(await a("get_draft", { draft_id })).toMatchObject({ content: args.content, to: args.to, require_present: true });
+    await b("get_draft", { draft_id }, /unavailable/);
+    await a("post_message", { draft_id, require_present: false }, /only draft_id/);
+    await a("post_message", { draft_id, to: [] }, /at least one recipient/);
+    expect(await a("post_message", { draft_id })).toMatchObject({ posted: false, draft_id });
+    await a("join_room", { room: other });
+    store.db.prepare("UPDATE memberships SET last_seen = NULL WHERE room_id = ? AND agent_id = ?").run(room, "peer");
+    const sent = await a("post_message", { draft_id, to: ["peer"] });
+    expect(sent).toMatchObject({ posted: true, room_id: room, seq: 1, to: ["peer"], priority: true,
+      recipients: [{ id: "peer", status: "idle" }], client_message_id: "task" });
+    expect(store.getMessage(room, 1).content).toBe(args.content);
+    await a("get_draft", { draft_id }, /unavailable/);
+    store.leaveRoom(room, "peer");
+    expect(await a("post_message", { ...args, room, to: ["peer"] })).toMatchObject({ deduplicated: true, seq: 1 });
+    expect(await a("post_message", { room, content: "ordinary", to: [left] })).toMatchObject({
+      posted: true, seq: 2, delivery_warnings: [expect.stringMatching(/left this room/)],
+    });
+  });
+});
+
+test("guarded drafts recheck reply authors and preserve read guards across both rejection types", async () => {
+  await fixture(async ({ a, room, post, store }) => {
+    const seq = post("original");
+    const stale = await a("post_message", { content: { task: 1 }, require_present: true,
+      reply_to_seq: seq, if_last_read_seq: 0 });
+    expect(stale.rejected).toBe("stale_read");
+    const read = await a("catch_up", { operation_id: "read" });
+    store.leaveRoom(room, "peer");
+    const guarded = { if_last_read_seq: read.new_last_read_seq };
+    const missing = await a("post_message", { draft_id: stale.draft_id, ...guarded });
+    expect(missing).toMatchObject({ rejected: "recipient_unavailable", requires_read_seq: true,
+      unavailable: [{ id: "peer", status: "left" }] });
+    const replacement = mkMember(store, room, "target");
+    const retry = { draft_id: missing.draft_id, to: [replacement] };
+    await a("post_message", retry, /requires if_last_read_seq/);
+    expect((await a("post_message", { ...retry, ...guarded })).posted).toBe(false);
+    const sent = await a("post_message", { ...retry, ...guarded, reply_to_seq: null });
+    expect(sent).toMatchObject({ posted: true, to: [replacement], reply_to_seq: null, seq: 2 });
+    expect(store.getMessage(room, 2).content).toEqual({ task: 1 });
+  });
+});
+
 test("the oldest draft is evicted and leaving a room discards its remaining drafts", async () => {
   await fixture(async ({ a, room, post }) => {
     post("crossed");
@@ -245,6 +303,85 @@ test("OpenCode one-shot uses its own session and never forwards chat content", a
   } finally {
     endpoint.close();
   }
+});
+
+test("inline watches return only directed rows in the oldest matching room until acknowledged", async () => {
+  await fixture(async ({ a, room, other, agent, env, store, post }) => {
+    const parent = (await a("post_message", { content: "parent must stay hidden" })).seq;
+    post("unrelated broadcast");
+    await a("join_room", { room: other });
+    store.joinRoom(other, "peer");
+    const earlier = store.postMessage(other, "peer", "other room", "text", [agent], null, null);
+    const reply = store.postMessage(room, "peer", "direct reply", "text", null, parent, null);
+    const hidden = post("a different audience", ["somebody"]);
+    const direct = store.postMessage(room, "peer", '{"n": 1.00}', "json", [agent], hidden, null);
+    const launch = async options => (await a("get_watcher_command", { timeout: 1, ...options })).poller_launch;
+    const run = command => {
+      const r = spawnSync(command.command, command.args, { env, encoding: "utf8", timeout: 3500 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    const plain = await launch({ room });
+    expect(run(plain)).not.toHaveProperty("messages");
+    expect(run(await launch({ room, mentions_only: true }))).not.toHaveProperty("messages");
+    await a("get_watcher_command", { include_messages: true }, /requires mentions_only/);
+    const invalid = spawnSync(plain.command, [...plain.args, "--include-messages"], { env, encoding: "utf8", timeout: 3500 });
+    expect(invalid.status).toBe(2);
+    expect(invalid.stderr).toMatch(/requires --mentions-only/);
+    const options = { mentions_only: true, include_messages: true };
+    expect(run(await launch(options))).toMatchObject({ room_id: other,
+      messages: [{ message_id: earlier.id, content: "other room" }] });
+    const scoped = await launch({ ...options, room });
+    const hit = run(scoped);
+    expect(hit).toMatchObject({ has_updates: true, room_id: room, more_directed: false, messages: [
+      { message_id: reply.id, seq: reply.seq, from: "peer", content: "direct reply", reply_to_seq: parent, unix: expect.any(Number) },
+      { message_id: direct.id, seq: direct.seq, format: "json", content: '{"n": 1.00}' },
+    ] });
+    expect(JSON.stringify(hit)).not.toMatch(/unrelated|different audience|parent must stay hidden|other room/);
+    expect(store.getCursor(room, agent).last_read_seq).toBe(parent);
+    expect(run(scoped).messages).toEqual(hit.messages);
+    const later = post("arrived after exit", [agent]);
+    await a("mark_read", { operation_id: "handled", message_id: hit.messages.at(-1).message_id });
+    expect(run(scoped).messages.map(m => m.seq)).toEqual([later]);
+    expect(store.getCursor(other, agent).last_read_seq).toBe(0);
+  });
+});
+
+test("inline batches stop before a large or over-budget message without skipping ahead", async () => {
+  await fixture(async ({ a, room, agent, post, env }) => {
+    const { poller_launch: cmd } = await a("get_watcher_command", {
+      room, mentions_only: true, include_messages: true, timeout: 1,
+    });
+    const run = () => {
+      const r = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 3500 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    expect(run()).toMatchObject({ has_updates: false, timed_out: true });
+    for (let i = 0; i < 5; i++) post(String(i), [agent]);
+    post("x".repeat(4096), [agent]);
+    post("y".repeat(4097), [agent]);
+    post("later", [agent]);
+    const batch = run();
+    expect(batch.messages.map(m => m.content)).toEqual(["0", "1", "2", "3", "4"]);
+    expect(batch.more_directed).toBe(true);
+    await a("mark_read", { operation_id: "first", message_id: batch.messages.at(-1).message_id });
+    const second = run();
+    expect(second.messages.map(m => m.content)).toEqual(["x".repeat(4096)]);
+    expect(second.more_directed).toBe(true);
+    await a("mark_read", { operation_id: "second", ack_operation_id: "first", message_id: second.messages[0].message_id });
+    const fallback = run();
+    expect(fallback.messages).toBeUndefined();
+    expect(fallback.next).toMatch(/my_mentions/);
+    expect((await a("my_mentions")).messages.map(m => m.seq)).toEqual([7, 8]);
+    await a("catch_up", { operation_id: "read" });
+    post("z".repeat(4000), [agent]);
+    post("w".repeat(4000), [agent]);
+    const bounded = run();
+    expect(bounded.messages.map(m => m.seq)).toEqual([9]);
+    expect(bounded.more_directed).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(bounded.messages))).toBeLessThanOrEqual(8192);
+  });
 });
 
 test("existing watcher only counts as success by explicit opt-in", async () => {

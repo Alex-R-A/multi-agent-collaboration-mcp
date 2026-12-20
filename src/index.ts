@@ -122,6 +122,7 @@ function pollerLaunch(
   opts: {
     room?: string;
     mentionsOnly?: boolean;
+    includeMessages?: boolean;
     okIfRunning?: boolean;
     timeoutSec?: number;
     intervalSec?: number;
@@ -175,6 +176,7 @@ function pollerLaunch(
   args.push("--ok-on-timeout");
   if (opts.okIfRunning) args.push("--ok-if-running");
   if (opts.mentionsOnly) args.push("--mentions-only");
+  if (opts.includeMessages) args.push("--include-messages");
   return {
     command: POLLER_COMMAND[0],
     args,
@@ -355,6 +357,7 @@ SIZE AND PAGING
 - Shared size and response budgets are in server_info limits; each tool schema states its own local cap. Message bodies cap at ${MAX_MESSAGE_BODY_BYTES} UTF-8 bytes.
 
 POSTING
+- require_present:true checks all tagged recipients and the reply author at commit. On recipient_unavailable, review get_draft and list_agents. Retry with draft_id and the full corrected to list. Keep the original room. A present recipient can still be idle.
 - crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
 - Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Neither posts a message. For stale_read, get_draft shows the private rejected payload. After catch_up, send draft_id and if_last_read_seq (the new_last_read_seq), optionally content to revise. Drafts expire on send, leave, identity change, disconnect or after one hour. The oldest can be evicted beyond 16 drafts or 20 MB of bodies per process. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
 - recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
@@ -379,6 +382,7 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
+- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. Call mark_read with the last handled message_id in that room and a fresh operation_id before rearming. This also marks earlier broadcasts read.
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
@@ -2425,12 +2429,15 @@ type Draft = {
   roomId: number;
   body: string;
   isText: boolean;
+  rejected: "stale_read" | "recipient_unavailable";
+  require_present?: boolean;
+  requires_read_seq: boolean;
   to?: string[];
   reply_to_seq?: number;
   supersedes_seq?: number;
   priority?: boolean;
   client_message_id?: string;
-  revised: boolean;
+  revised?: boolean;
   expires: number;
 };
 
@@ -2474,7 +2481,7 @@ server.registerTool(
   "get_draft",
   {
     title: "Review a rejected post",
-    description: "Inspect your own stale_read draft. content is verbatim stored text, including serialized JSON. Pass next_offset back as offset until absent.",
+    description: "Use the draft_id returned by a rejected post_message to inspect your own draft. content is verbatim stored text, including serialized JSON. Pass next_offset back as offset until absent.",
     inputSchema: z.object({
       draft_id: z.string().uuid(),
       offset: z.number().int().nonnegative().optional(),
@@ -2505,6 +2512,7 @@ server.registerTool(
   {
     title: "Post message",
     description:
+      "Use require_present:true to reject absent recipients before posting. On recipient_unavailable, check list_agents and correct the recipients with draft_id. " +
       "Post content (text/JSON) to the active or explicit joined room. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
       "recipient state, and `crossed`: how many messages from others in that " +
       "room you had not read when you posted (old backlog included); " +
@@ -2519,7 +2527,10 @@ server.registerTool(
       "still returned when a reader catches up with priority_only; " +
       "`supersedes_seq` corrects your own post.",
     inputSchema: z.object({
-      draft_id: z.string().uuid().optional().describe("Private stale_read retry, pinned to the original room and posting options."),
+      draft_id: z.string().uuid().optional().describe("Private retry pinned to the original room. Only recipient_unavailable allows correcting recipients."),
+      require_present: z.boolean().optional().describe(
+        "Check every to ID and reply author at send time. Reject the entire post for unknown, left or retired recipients. Idle members qualify. Requires a recipient.",
+      ),
       // ONE z.any().refine() for all three shapes, deliberately:
       // - NOT z.record / z.object().passthrough(): both rebuild the object by
       //   assignment, and assigning key "__proto__" sets the prototype rather
@@ -2567,11 +2578,12 @@ server.registerTool(
         .number()
         .int()
         .positive()
+        .nullable()
         .optional()
         .describe(
           "seq of a message in this room you are replying to. Its author " +
             "also gets this message in my_mentions and mentions-only " +
-            "watchers, even if not listed in to.",
+            "watchers, even if not listed in to. Only on recipient_unavailable retry, null removes the reply link.",
         ),
       supersedes_seq: z
         .number()
@@ -2652,6 +2664,7 @@ server.registerTool(
   },
   async ({
     draft_id,
+    require_present,
     content,
     to,
     reply_to_seq,
@@ -2666,13 +2679,22 @@ server.registerTool(
     try {
       touchSession();
       const draft = draft_id ? getDraft(draft_id) : undefined;
+      const correcting = draft?.rejected === "recipient_unavailable";
+      const suppliedRecipients = to !== undefined || reply_to_seq !== undefined;
+      if (reply_to_seq === null && !correcting) return fail("reply_to_seq must be a positive sequence number.");
       if (draft) {
-        if (if_last_read_seq === undefined || [room, expected_room, priority, to, reply_to_seq,
+        if (draft.requires_read_seq && if_last_read_seq === undefined) {
+          return fail("This draft requires if_last_read_seq. Review the room with catch_up first.");
+        }
+        if ((!correcting && suppliedRecipients) || [room, expected_room, priority, require_present,
             supersedes_seq, client_message_id, crossed_preview_chars].some(v => v !== undefined)) {
-          return fail("Use only draft_id, if_last_read_seq and optional revised content.");
+          return fail(correcting ? "Use only draft_id, corrected to or reply_to_seq, if_last_read_seq and optional content."
+            : "Use only draft_id, if_last_read_seq and optional revised content.");
         }
         room = String(draft.roomId);
-        ({ to, reply_to_seq, supersedes_seq, priority, client_message_id } = draft);
+        to ??= draft.to;
+        if (reply_to_seq === undefined) reply_to_seq = draft.reply_to_seq;
+        ({ require_present, supersedes_seq, priority, client_message_id } = draft);
       } else if (content === undefined) {
         return fail("Supply content or a draft_id.");
       }
@@ -2707,7 +2729,8 @@ server.registerTool(
           `message body exceeds the ${MAX_MESSAGE_BODY_BYTES}-byte safety limit`,
         );
       }
-      const revised = !!draft && (draft.revised || draft.body !== body || draft.isText !== isText);
+      const revised = draft?.revised === undefined ? undefined
+        : draft.revised || draft.body !== body || draft.isText !== isText;
       const mentions = to && to.length > 0 ? dedupe(to) : null;
       const res = store.postMessage(
         roomId,
@@ -2719,6 +2742,7 @@ server.registerTool(
         supersedes_seq ?? null,
         {
           ifLastReadSeq: if_last_read_seq ?? null,
+          requirePresent: require_present,
           crossedPreviewChars: crossed_preview_chars,
           recipientActiveWithinMinutes: mentions ? 5 : undefined,
           priority: priority === true,
@@ -2740,10 +2764,24 @@ server.registerTool(
               "call's new_last_read_seq (nothing was stored)",
           });
         }
-        const id = reuse ? draft_id : saveDraft({
-          agentId, roomId, body, isText, to, reply_to_seq, supersedes_seq, priority,
-          client_message_id, revised, expires: Date.now() + 3_600_000,
+        const requires_read_seq = if_last_read_seq !== undefined;
+        const id = reuse && !suppliedRecipients && draft.rejected === res.rejected &&
+          draft.requires_read_seq === requires_read_seq ? draft_id : saveDraft({
+          agentId, roomId, body, isText, to, reply_to_seq: reply_to_seq ?? undefined, supersedes_seq, priority,
+          rejected: res.rejected, require_present, requires_read_seq, client_message_id,
+          revised: res.rejected === "stale_read" ? revised ?? false : revised,
+          expires: Date.now() + 3_600_000,
         });
+        if (res.rejected === "recipient_unavailable") {
+          return ok({
+            posted: false, rejected: res.rejected, unavailable: res.unavailable,
+            draft_id: id, room_id: roomId, room_name: roomName, requires_read_seq,
+            retry: "Nothing posted. Retired IDs cannot return. Left members can rejoin. Unknown IDs never joined. " +
+              "Check list_agents in this room. Retry draft_id with the complete corrected to list. " +
+              "To remove an unavailable reply author, explicitly set reply_to_seq to null and supply a recipient." +
+              (requires_read_seq ? " Review catch_up and pass if_last_read_seq again." : ""),
+          });
+        }
         return ok({
           posted: false,
           rejected: "stale_read",
@@ -3514,6 +3552,7 @@ server.registerTool(
     description:
       "Returns a watcher command for YOU to run. No Codex thread metadata required. " +
       "For example, to watch mentions and replies in room 2 use get_watcher_command({room: 2, mentions_only: true}). " +
+      "With mentions_only:true, include_messages:true can return directed messages on stdout. " +
       "Omit room to watch all joined rooms. This server does not run it. " +
       "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
       "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
@@ -3535,7 +3574,7 @@ server.registerTool(
               "wake clears only when your read marker in that room passes " +
               "that message: catch_up does that but returns EVERY unread " +
               "message in the room. To handle only directed messages, read " +
-              "them with my_mentions, then mark_read({message_id}) with the " +
+              "them from inline messages or my_mentions, then mark_read({message_id}) with the " +
               "last entry you handled in that room. That also marks the " +
               "room's earlier messages read; they are skipped, not lost: keep " +
               "the `previous` field from your first mark_read response, and " +
@@ -3544,6 +3583,9 @@ server.registerTool(
               "watcher: it wakes on every message and its next step, " +
               "catch_up, reads them all.",
           ),
+        include_messages: z.boolean().optional().describe(
+          "Only with mentions_only:true. Print a bounded batch of complete messages on stdout (may appear in terminal logs). If omitted from a hit, use my_mentions. Always mark_read explicitly.",
+        ),
         ok_if_running: z.boolean().optional().describe(
           "Exit 0 for a matching live watcher. On already_watching:true keep tracking the original process.",
         ),
@@ -3567,9 +3609,10 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ room, mentions_only, ok_if_running, timeout, interval }) => {
+  async ({ room, mentions_only, include_messages, ok_if_running, timeout, interval }) => {
     try {
       touchSession();
+      if (include_messages && !mentions_only) return fail("include_messages requires mentions_only:true.");
       const { agentId } = requirePersona();
       // Check the binding with one indexed primary-key lookup BEFORE handing out
       // a command. The poller keeps its own per-probe check for a retirement
@@ -3626,6 +3669,7 @@ server.registerTool(
       const poller = pollerLaunch(agentId, {
         room: roomArg,
         mentionsOnly: mentions_only,
+        includeMessages: include_messages,
         okIfRunning: ok_if_running,
         timeoutSec: timeout,
         intervalSec: interval,
@@ -3641,7 +3685,8 @@ server.registerTool(
           "`poller_command.shell`. " +
           WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
           " Parse stdout has_updates. On a hit, " +
-          (mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
+          (include_messages ? "read messages if present, else use my_mentions. Call mark_read with a fresh operation_id and the last handled message_id in that room"
+            : mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
           " before rearming. Rearm after a quiet deadline to continue. Check stderr on exit 2 before retrying.",
         exit_codes: {
           "0": ok_if_running ? "inspect already_watching first, then has_updates" : "normal completion; inspect stdout has_updates",
