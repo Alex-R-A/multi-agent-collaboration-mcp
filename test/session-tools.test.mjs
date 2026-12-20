@@ -206,6 +206,32 @@ test("require_present rejects the whole post and permits explicit corrections in
   });
 });
 
+test("directed handoff keeps the full-room watcher separate and marks before replying", async () => {
+  await fixture(async ({ a, room, agent, post, env, client }) => {
+    const joined = await a("join_room", { room });
+    expect(joined.next).toMatch(/get_watcher_command.*mentions_only:true.*ALL joined rooms.*poller_launch/);
+    expect(joined.poller_launch.args).not.toContain("--room");
+    expect(joined.poller_launch.args).not.toContain("--mentions-only");
+    const watch = await a("get_watcher_command", { room, mentions_only: true, include_messages: true, timeout: 5 });
+    expect(watch.how_to).toMatch(/Before replying.*mark_read/);
+    const question = post("review?", [agent]);
+    const { command, args } = watch.poller_launch;
+    const child = spawnSync(command, args, { env, encoding: "utf8", timeout: 3500 });
+    expect(child.status, child.stderr).toBe(0);
+    const hit = JSON.parse(child.stdout);
+    expect(hit.reminder).toContain("acknowledge before replying");
+    expect(hit.messages[0].seq).toBe(question);
+    await a("mark_read", { operation_id: "read-question", message_id: hit.messages[0].message_id });
+    post("another request", [agent]);
+    const reply = await a("post_message", { content: "reviewed", reply_to_seq: question });
+    expect(reply).toMatchObject({ crossed: 1, crossed_directed: 1 });
+    expect(reply.reply_wait).toMatch(/watcher runs locally.*client may start a paid turn/);
+    const tool = (await client.listTools()).tools.find(t => t.name === "post_message");
+    expect(tool.description).toContain("my_mentions for directed-only work");
+    expect(tool.description).not.toContain("catch_up before acting on replies");
+  });
+});
+
 test("reply guidance needs another present recipient, including untagged replies", async () => {
   await fixture(async ({ a, agent, post, room, store }) => {
     const own = await a("post_message", { content: "update" });

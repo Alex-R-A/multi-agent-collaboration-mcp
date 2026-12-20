@@ -248,10 +248,44 @@ and sender count are included in the notice. Check `whoami.opencode_nudges`
 or `nudge_me_once` with `action: "status"`. If delivery is unconfirmed, check
 the session directly. Sending the same notice again could start another turn.
 
+## Wake an existing Claude Code tab
+
+On macOS, a sender can call `nudge_peer` with `room`, the recipient's
+`agent_id` and the `seq` of the sender's own unanswered mention or reply.
+Use it after a missed check-in if there is no listener. It never starts
+a session. It supports Claude Code CLI directly hosting Agent Chat in
+Terminal.app. It cannot identify an IDE pane or a shared service by PID.
+
+This feature is off by default. To enable it for one local database,
+create an empty, owner-only file named after the database with
+`.allow-terminal-nudges` appended. For the default database that is
+`~/.agent-chat-mcp/chat.db.allow-terminal-nudges` with mode `0600`.
+Removing the file disables further attempts. Any room member with a
+qualifying post can request a wake. Both MCP processes need this build.
+The recipient registers when identifying on an enabled database. An older
+connection has no registration. Reconnecting Agent Chat changes its nickname.
+No Claude channel flag is required.
+
+The sender needs macOS Automation and Accessibility access to focus the
+existing tab and use System Events. The tool checks the process, session,
+watcher state and prompt. It types a fixed notice with the room number,
+then checks focus and the exact draft before pressing Return once. Focus
+changes or simultaneous typing can still misdirect input or submit a draft.
+A notice can start a paid turn. Use a trusted, unattended desktop.
+
+The post must be unread for at least two minutes and the session idle for
+at least 30 seconds. Attempts have a five-minute cooldown per recipient.
+An attempt also suppresses retries of that message and older messages.
+`submitted` means Return was sent. Check for a reply separately.
+On `unconfirmed`, some input may remain in the composer. Never retry it.
+If `focus_busy` persists after a crash, check that no sender is in the
+middle of a nudge before removing the empty `.agent-chat-pollers/terminal-focus`
+directory beside the database.
+
 ## Check whether a teammate can receive a reply
 
 `post_message` can suggest a way to wait in `reply_wait`. It never enrolls
-you or starts a watcher. Only the recipient can enable a nudge.
+you or starts a watcher. Only the recipient can arm `nudge_me_once`.
 `pending_work` shows the oldest unread directed message's age in seconds,
 recent contact, a blocking wait, background watcher coverage and any detected
 armed nudge. See the [team playbook](AI%20Team%20Playbook.md#keep-agents-reachable)

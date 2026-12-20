@@ -1107,7 +1107,7 @@ try {
               ? "Deadline reached. Handle this result without restarting."
               : args.assignmentSeqs
               ? "Resolve the event first. Only wait again for unfinished work before the original deadline."
-              : "Read and acknowledge first. A quick reply is fine. If still expected to listen, restart the same tracked command before longer work or waiting. Stop on release or at the deadline."),
+              : "Read and acknowledge before replying. If still expected to listen, restart the same tracked command before longer work or waiting. Stop on release or at the deadline."),
             until_unix: args.untilUnix,
             watch_scope: scope,
             agent: args.agent,

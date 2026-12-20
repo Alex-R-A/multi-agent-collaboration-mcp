@@ -61,6 +61,7 @@ import {
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
+import { nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -254,6 +255,7 @@ const OWNER_LEASE_REFRESH_MS = 2_000;
 // web/watchers.mjs, shared with the viewer.
 let ownerLeasePath: string | null = null;
 let ownerLeaseTimer: NodeJS.Timeout | null = null;
+let unregisterTerminal: (() => void) | undefined;
 
 function startOwnerLease(): void {
   if (ownerLeasePath !== null) return;
@@ -338,6 +340,7 @@ function startOwnerLease(): void {
 }
 
 function stopOwnerLease(): void {
+  unregisterTerminal?.();
   if (ownerLeaseTimer !== null) {
     clearInterval(ownerLeaseTimer);
     ownerLeaseTimer = null;
@@ -364,7 +367,7 @@ const ACK_RULE =
   "but self-acknowledgement always fails.";
 const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
   "An empty lossy advance can itself require acknowledgement.";
-const MARK_HINT = "Call mark_read with the last handled message_id in this room and a fresh operation_id. " +
+const MARK_HINT = "Before replying or rearming, call mark_read with the last fully handled message_id in this room and a fresh operation_id. " +
   "If the last mark_read returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
 
 const WATCHER_WAIT =
@@ -394,10 +397,10 @@ SIZE AND PAGING
 
 POSTING
 - When you need a reply, agree on a deadline. Follow reply_wait before going idle. Continue independent work and check for replies at milestones. A missing watcher or a stationary cursor alone does not justify interrupting the user.
-- After the deadline, catch up and check list_agents, pending_work and any assignment updates. Verify the nickname is current. Request status once if a reachable worker missed a check-in. Only involve the user if work is blocked and no viable route remains. Include the room, seq and last contact.
+- After the deadline, check replies, list_agents, pending_work and assignment updates. Verify the nickname is current. Request status once if a reachable worker missed a check-in. If your directed message is still unread and no listener is detected, check nudge_peer before escalating. Only involve the user if work is blocked and no viable route remains. Include the room, seq and last contact.
 - armed_nudge shows a detected recipient opt-in. A filtered_once nudge may exclude your post. A null value means none detected. Only the recipient can arm it. Never assume a queued notice started a turn.
 - require_present:true checks all tagged recipients and the reply author at commit. On recipient_unavailable, review get_draft and list_agents. Retry with draft_id and the full corrected to list. Keep the original room. A present recipient can still be idle.
-- crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
+- crossed counts ALL unread from others past your marker at post time, including backlog and any message you just answered without marking. crossed_directed counts those aimed at you. crossed_range gives the seq span. Before acting, check unhandled messages with my_mentions for directed-only work or catch_up for the full room. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
 - Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Neither posts a message. For stale_read, get_draft shows the private rejected payload. After catch_up, send draft_id and if_last_read_seq (the new_last_read_seq), optionally content to revise. Drafts expire on send, leave, identity change, disconnect or after one hour. The oldest can be evicted beyond 16 drafts or 20 MB of bodies per process. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
 - recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
@@ -424,7 +427,7 @@ IDENTITY
 
 BACKGROUND POLLER
 - For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read.
-- Generated commands carry a fixed --until deadline in Unix seconds. After reading, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
+- Generated commands carry a fixed --until deadline in Unix seconds. Restarting cannot extend it, even with --timeout. After marking messages read, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
@@ -1931,6 +1934,14 @@ server.registerTool(
       }
       if (result.identityChanged && session.agentId) discardDrafts(session.agentId);
       session.agentId = result.persona.id;
+      if (!result.bindingReused && clientInfo?.name === "claude-code") {
+        unregisterTerminal?.();
+        try {
+          unregisterTerminal = registerTerminal(store.path, expectedBinding(session)!, OWNER_INSTANCE_TOKEN);
+        } catch (error) {
+          recordIssue("terminal_registration_failed", { code: issueCode(error) });
+        }
+      }
       if (result.identityChanged) {
         // A replacement inherits NOTHING runtime-local. The old active room
         // was the old identity's view, and the new persona is not a member of
@@ -2160,13 +2171,11 @@ server.registerTool(
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
           "and seqs without text). Filter the results by room_id. " +
           ((thread || openCodeTarget()) && ownerLeaseTimer ? "For one alert use nudge_me_once with room_id (may start a paid turn). " : "") +
-          "For a local watcher use get_watcher_command with room and mentions_only:true. " +
+          "For directed messages, mark handled mentions with mark_read, then use get_watcher_command with room and mentions_only:true. Launch only the command it returns. " +
           "catch_up returns every unread message in the " +
-          "room in full and marks them read. To read everything, call " +
-          "catch_up until its `remaining` field is 0 or stops falling. Then directly spawn poller_launch, or launch " +
-          "poller_command.text with poller_command.shell, as the client's " +
-          "tracked background task before starting work. Unread traffic " +
-          "makes it exit immediately. This server cannot launch it. " + WATCHER_WAIT,
+          "room in full and marks them read. For all traffic in ALL joined rooms, call catch_up in each until remaining is 0 " +
+          "or stops falling, then use this join response's poller_launch or equivalent poller_command instead. " +
+          "Start it before work. Unread traffic in scope makes it exit immediately. This server cannot launch it. " + WATCHER_WAIT,
         presence_note:
           "active = recent MCP or poller contact, or a live blocking wait. " +
           "watching = only a live blocking wait; a running background watcher " +
@@ -2220,6 +2229,42 @@ server.registerTool(
         room_name: roomName,
         role,
         cleared: role === null,
+      });
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "nudge_peer",
+  {
+    title: "Wake an overdue Claude Code teammate",
+    description:
+      "Sender fallback for an overdue reply. Check pending_work, progress and listener state first. " +
+      "Use your own unread directed post, at least 120 seconds old. On enabled Macs this focuses an existing " +
+      "idle Claude Code tab in Terminal, types a fixed notice and presses Return. This can start a paid turn. Concurrent typing risks " +
+      "submitting a draft. No chat text is typed. Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
+    inputSchema: z.object({
+      room: roomRef,
+      agent_id: z.string().min(1).max(MAX_AGENT_ID_CHARS).describe("Exact recipient nickname from list_agents."),
+      seq: z.number().int().positive().describe("Room seq of your unanswered mention or reply."),
+    }).strict(),
+  },
+  async ({ room, agent_id, seq }) => {
+    try {
+      const { roomId } = resolveJoinedRoom(room);
+      const status = await nudgePeer(store, expectedBinding()!, roomId, agent_id, seq);
+      if (status === "verification_failed" || status === "unconfirmed") {
+        recordIssue("terminal_nudge", { room_id: roomId, status });
+      }
+      return ok({
+        status, room_id: roomId, seq,
+        next: status === "verification_failed" || status === "no_verified_focus"
+          ? "No notice sent. Check the current session, macOS Automation and Accessibility permissions. Never guess a window."
+          : status === "submitted" || status === "already_attempted" || status === "unconfirmed"
+          ? "Do not repeat. Check replies and pending_work. Submission does not prove a turn started."
+          : "No notice sent. Check progress and listener state. Do not send keystrokes yourself.",
       });
     } catch (e) {
       return failFrom(e);
@@ -2615,10 +2660,10 @@ server.registerTool(
       "Use require_present:true to reject absent recipients before posting. On recipient_unavailable, check list_agents and correct the recipients with draft_id. " +
       "Post content (text/JSON) to the active or explicit joined room. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
       "recipient state, and `crossed`: how many messages from others in that " +
-      "room you had not read when you posted (old backlog included); " +
-      "catch_up before acting on replies. `posted:true` means committed to SQLite only, not that a " +
+      "room were past your read marker, including any you answered before marking. " +
+      "Check unhandled messages with my_mentions for directed-only work or catch_up for the full room. `posted:true` means committed to SQLite only, not that a " +
       "recipient was woken, acknowledged, or began processing it. If expecting an answer, agree on a reply deadline and check reply_wait. " +
-      "A missing watcher alone is no reason to ask a human to relay. A " +
+      "A missing watcher alone is no reason to ask a human to relay. For overdue unread posts check pending_work and nudge_peer. A " +
       "deduplicated retry returns the original seq/key only; catch " +
       "up for current state. For a directive, assignment, or verdict that " +
       "would be invalid if peer traffic arrived after your last catch_up, use " +
@@ -2973,7 +3018,7 @@ server.registerTool(
         } else if (!nudge || nudge.once) {
           const canNudge = ownerLeaseTimer && (codexThread(extra._meta?.threadId) || openCodeTarget());
           replyWait = `Expecting a reply? Track the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
-            "Exit may start a paid turn. If your client cannot resume, keep the turn open." +
+            "The watcher runs locally. Your client may start a paid turn on exit. If it cannot resume, keep the turn open." +
             (canNudge ? ` With permission, nudge_me_once can start one paid turn instead. Use action arm, room_id ${roomId} and a fresh operation_id.` : "");
         }
       }
@@ -3681,7 +3726,7 @@ server.registerTool(
       "at them (mentions or replies), one row per agent+room, oldest pending " +
       "first with oldest_seq, oldest_unix, oldest_unread_seconds, idle_seconds, watching (blocking wait), " +
       "background_watcher and armed_nudge (filtered_once may exclude you, null means undetected). " +
-      "Wait until the agreed check-in. Check identity and progress before escalation. my_mentions answers " +
+      "Wait until the agreed check-in. Check identity and progress before escalation. For an idle Claude Code peer with no listener, see nudge_peer. my_mentions answers " +
       "this only for yourself. `next_after` means " +
       "more rows exist; pass it back as `after`. Pending rows are live, so " +
       "dedupe agent_id+room_id during a paged sweep.",
@@ -3722,7 +3767,9 @@ server.registerTool(
         }));
       return ok({
         pending,
-        ...(pending.length ? { next: "Wait for the agreed deadline while doing independent work. If overdue, check replies, identity and progress. Ask for human help only if blocked with no viable route." } : {}),
+        ...(pending.length ? { next: "Wait for the agreed deadline while doing independent work. If overdue, check replies, identity and progress. " +
+          (terminalEnabled(store.path) ? "For an idle Claude Code peer without a listener, try nudge_peer with room, agent_id and your unread post's seq. " : "") +
+          "Ask for human help only if blocked with no viable route." } : {}),
         ...(truncated ? { truncated: true, next_after } : {}),
         ...(size_trimmed ? { size_trimmed: true } : {}),
       });

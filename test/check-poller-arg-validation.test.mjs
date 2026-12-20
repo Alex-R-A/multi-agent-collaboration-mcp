@@ -1,18 +1,27 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const CHECK = join(ROOT, "..", "dist", "check.js");
 const POLLER = join(ROOT, "..", "dist", "poller.js");
 
+// The poller can write a diagnostic before it even opens SQLite.
+let sandbox;
+beforeAll(() => {
+  sandbox = mkdtempSync(join(tmpdir(), "aichat-argument-"));
+});
+afterAll(() => {
+  if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+});
+
 function run(command, args) {
   const result = spawnSync("node", [command, ...args], {
     encoding: "utf8",
-    env: { ...process.env },
+    env: { ...process.env, AGENT_CHAT_DB: join(sandbox, "chat.db") },
     timeout: 5_000,
   });
   expect(result.error).toBeUndefined();
@@ -77,6 +86,10 @@ describe("CLI argument validation for poller", () => {
     const missingAgent = run(POLLER, ["--timeout", "1"]);
     expect(missingAgent.status).toBe(2);
     expect(missingAgent.stderr).toContain("--agent is required");
+    const issues = readFileSync(join(sandbox, "chat.db.issues.jsonl"), "utf8");
+    expect(issues.trim().split("\n").map(line => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({ source: "poller", event: "poller_failed", phase: "arguments", field: "--agent" }),
+    );
 
     const emptyAgent = run(POLLER, ["--agent", ""]);
     expect(emptyAgent.status).toBe(2);

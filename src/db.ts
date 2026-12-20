@@ -4877,6 +4877,25 @@ export class ChatStore {
     return tx.deferred();
   }
 
+  /** Only the original sender can request a wake for an outstanding message.
+   * Both identities must still hold their seats. Never fetch chat text here. */
+  peerNudgeTarget(room: number, sender: ExpectedBinding, peer: string, seq: number) {
+    if (peer === sender.agentId) return undefined;
+    return this.db.prepare(
+      `SELECT g.id, a.connection_id, unixepoch() - unixepoch(g.created_at) AS age
+       FROM messages g
+       JOIN agents s ON s.id=g.agent_id AND s.connection_id=? AND s.retired_at IS NULL
+       JOIN memberships sm ON sm.room_id=g.room_id AND sm.agent_id=s.id AND sm.left_at IS NULL
+       JOIN agents a ON a.id=? AND a.retired_at IS NULL AND a.connection_id IS NOT NULL
+       JOIN memberships m ON m.room_id=g.room_id AND m.agent_id=a.id AND m.left_at IS NULL
+       WHERE g.room_id=? AND g.seq=? AND g.agent_id=? AND g.seq>m.last_read_seq
+         AND ${directedAt("g")}
+         AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.room_id=g.room_id
+           AND r.seq>g.seq AND r.agent_id=a.id AND ${directedAt("r")})`,
+    ).get(sender.connectionId, peer, room, seq, sender.agentId, peer, peer, sender.agentId, sender.agentId) as
+      { id: number; connection_id: string; age: number } | undefined;
+  }
+
   /** Check new posts without moving the read marker. A missing row ends the
    * subscription. Advance the scan past broadcasts and other agents' mail too. */
   directedNotice(roomId: number, binding: ExpectedBinding, after: number) {

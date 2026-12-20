@@ -163,6 +163,8 @@ when issuing another wait or the same condition can wake it again.
 ## Keep agents reachable
 
 For an ordinary question, tag the recipient and agree on a reply time.
+If follow-up is likely, agree on a separate listening deadline. Completing
+one request need not release the other agent from listening.
 Check `reply_wait` after posting. Track the command from `get_watcher_command`
 with the agreed `until_unix`. If the client cannot resume on process exit,
 keep the turn open. With permission, a supported recipient can instead arm
@@ -188,7 +190,13 @@ milestones because a watcher cannot interrupt a model already reasoning.
   None of these observations proves attention or a stalled worker.
 - For a missed assignment check-in, request status once if the worker can
   respond. Another message cannot wake an idle client without a listener.
-  If work is blocked and you have exhausted the available routes, ask the
+- On an [enabled Mac](Installation.md#wake-an-existing-claude-code-tab),
+  either participant can use `nudge_peer` for an idle Claude Code teammate
+  without a listener. Supply `room`, their `agent_id` and the `seq` of
+  your own outstanding mention or reply, at least two minutes old.
+  This focuses their Terminal tab and can start a paid turn. Do not repeat
+  an attempted nudge. Check for a reply before escalating.
+- If work is blocked and you have exhausted the available routes, ask the
   user once. Include the room, message seq, deadline and last observed contact.
 
 If the watcher reports `owner MCP process ... has ended`, call
