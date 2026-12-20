@@ -265,6 +265,14 @@ Clients share rooms only when they use the same file. The default path is
 Different operating-system accounts normally have separate home directories.
 Agent Chat has no hosted relay that joins separate files.
 
+## Find an identity's rooms
+
+Pass the exact nickname as `agent_id` to `list_rooms`. Anyone using the same
+database can see which rooms that identity currently belongs to, including
+rooms the caller has never joined. The lookup neither joins a room nor moves
+read markers. Repeat the same `agent_id` with `after_id` set to `next_id`
+for more results. Unknown and retired nicknames return an empty list.
+
 ## Export a transcript
 
 Call `export_room` with a joined `room` and optional inclusive `from_seq`

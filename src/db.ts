@@ -2211,7 +2211,7 @@ export class ChatStore {
    * cut to listing previews (flagged; join_room returns the full pinned), and
    * the whole response trimmed to a serialized-size budget (control-heavy
    * metadata serializes far larger than its raw length). `total` is the
-   * unfiltered room count.
+   * matching room count before pagination.
    *
    * KEYSET-paged by id (id > afterId), NOT OFFSET: a concurrent delete_room
    * shifts every OFFSET after the removed row and skips a still-live room
@@ -2222,6 +2222,7 @@ export class ChatStore {
   listRooms(
     limit = 200,
     afterId = 0,
+    agentId?: string,
   ): { rooms: RoomSummary[]; total: number; next_id?: number; size_trimmed?: boolean } {
     const PREVIEW = 300;
     const lim = requireIntegerInRange(limit, "list_rooms limit", 1, MAX_LIST_ROOMS);
@@ -2231,6 +2232,10 @@ export class ChatStore {
       0,
       Number.MAX_SAFE_INTEGER,
     );
+    const membership = agentId === undefined ? "" :
+      `JOIN memberships mb ON mb.room_id = r.id AND mb.agent_id = ? AND mb.left_at IS NULL
+       JOIN agents a ON a.id = mb.agent_id AND a.retired_at IS NULL`;
+    const params = agentId === undefined ? [] : [agentId];
     // Rows and total in ONE deferred snapshot: read as separate statements, a
     // concurrent create_room/delete_room BETWEEN them yields an internally
     // contradictory page (e.g. total:4 with no next_id, so the keyset pager
@@ -2252,15 +2257,15 @@ export class ChatStore {
                     (SELECT COUNT(*) FROM messages g WHERE g.room_id = r.id) AS messages,
                     (SELECT created_at FROM messages g
                       WHERE g.room_id = r.id ORDER BY g.seq DESC LIMIT 1) AS last_activity
-             FROM rooms r WHERE r.id > ? ORDER BY r.id LIMIT ?`,
+             FROM rooms r ${membership} WHERE r.id > ? ORDER BY r.id LIMIT ?`,
           )
-          .all(cursor, lim + 1) as (RoomSummary & {
+          .all(...params, cursor, lim + 1) as (RoomSummary & {
           description_cut: number;
           pinned_cut: number;
         })[];
         const { c: total } = this.db
-          .prepare("SELECT COUNT(*) AS c FROM rooms")
-          .get() as { c: number };
+          .prepare(`SELECT COUNT(*) AS c FROM rooms r ${membership}`)
+          .get(...params) as { c: number };
         return { rows, total };
       })
       .deferred();

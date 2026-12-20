@@ -1681,14 +1681,18 @@ server.registerTool(
   {
     title: "List rooms",
     description:
-      "List chat rooms (oldest first by id, up to `limit`; `total` reports how " +
-      "many exist) with present-member count, message count, last activity " +
+      "List chat rooms by id. Pass agent_id for all rooms that exact identity is currently in, " +
+      "including rooms you have never joined. Keep the filter on every page. " +
+      "Returns up to `limit` rooms (`total` counts all matches) with present-member count, message count, last activity " +
       "(UTC, no zone suffix) and pinned intro. Long pinned/descriptions are listing previews (*_truncated " +
       "flags); join_room returns the full pinned. `next_id` present = more rows " +
       "exist; page by passing it back as `after_id` (keyset paging, so a room " +
       "deleted between pages cannot make you skip a live one).",
     inputSchema: z
       .object({
+        agent_id: z.string().min(1).max(MAX_AGENT_ID_CHARS)
+          .refine(id => id === id.trim() && !/[\p{Cc}\p{Cs}]/u.test(id), "Use an exact agent ID.")
+          .optional().describe("Exact nickname from whoami or list_agents. Excludes former memberships."),
         limit: z
           .number()
           .int()
@@ -1708,12 +1712,13 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ limit, after_id }) => {
+  async ({ agent_id, limit, after_id }) => {
     try {
       touchSession();
       const { rooms, total, next_id, size_trimmed } = store.listRooms(
         limit ?? 200,
         after_id ?? 0,
+        agent_id,
       );
       return ok({
         rooms,

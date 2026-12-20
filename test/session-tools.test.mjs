@@ -85,6 +85,35 @@ test("shared stdio isolates equal models, model switches, waits, markers and shu
   });
 });
 
+test("list_rooms filters current memberships globally by exact identity without joining", async () => {
+  await fixture(async ({ a, b, room, other, store, agent, post }) => {
+    const id = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    await b("join_room", { room: other });
+    post("unread");
+    const third = mkRoom(store, "unrelated").id;
+    mkMember(store, third, id + "-extra");
+    expect((await a("list_rooms")).total).toBe(3);
+    const first = await a("list_rooms", { agent_id: id, limit: 1 });
+    expect(first).toMatchObject({ total: 2, rooms: [{ id: room }], next_id: room });
+    const last = await a("list_rooms", { agent_id: id, limit: 1, after_id: first.next_id });
+    expect(last).toMatchObject({ total: 2, rooms: [{ id: other }] });
+    expect(last.next_id).toBeUndefined();
+    expect(store.getMembership(other, agent)).toBeUndefined();
+    expect(await a("whoami")).toMatchObject({ room_id: room, last_read_seq: 0 });
+    expect(store.getCursor(room, id).last_read_seq).toBe(0);
+    await b("leave_room");
+    expect(await a("list_rooms", { agent_id: id })).toMatchObject({ total: 1, rooms: [{ id: room }] });
+    await b("identify_persona", { ...tuple, model: "replacement" });
+    for (const agent_id of [id, "%", "unknown"]) {
+      expect(await a("list_rooms", { agent_id })).toEqual({ total: 0, rooms: [] });
+    }
+    for (const agent_id of ["", " ", "x".repeat(201), null, 3]) {
+      await a("list_rooms", { agent_id }, /agent_id/);
+    }
+  });
+});
+
 test("the tool descriptions and manual explain per-tool cross-room acknowledgements", async () => {
   await fixture(async ({ a, client }) => {
     const tools = (await client.listTools()).tools;
