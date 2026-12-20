@@ -121,6 +121,11 @@ default watcher.
   For directed-only work, use `mentions_only: true`, read `my_mentions` and
   call `mark_read` with the last handled `message_id` in that room instead.
   Unread traffic left behind makes a rearmed watcher exit immediately.
+- Use a fresh `operation_id` for each new `catch_up` or `mark_read`. When a
+  response says `ack_required: true`, pass its `operation_id` as
+  `ack_operation_id` on the next new call to that same tool, even in
+  another room. Keep the two tools' acknowledgements separate. To retry
+  an uncertain request, repeat its original arguments and ID.
 - On `has_updates:false`, treat the result as a normal quiet deadline and
   rearm the watcher.
 - A duplicate watcher exits 2 by default. Set `ok_if_running: true` in
@@ -144,10 +149,13 @@ body over 4,096 code points. `more_directed` indicates more in this room.
 If the first entry cannot fit or the host cuts off the output, use
 `my_mentions` and fetch truncated bodies with `get_message`.
 
-The watcher never advances your read position. Call `mark_read` with a fresh
-`operation_id` and the last fully handled `message_id` before rearming.
-This also marks earlier broadcasts read. Keep `previous` to restore them.
-If you already advanced further, marking an older message rewinds the cursor.
+The watcher never advances your read position. Before rearming, call
+`mark_read` with the last fully handled `message_id`, a fresh `operation_id`
+and any pending `ack_operation_id` from `mark_read`. An older `message_id`
+leaves a newer read position intact. Advancing also marks earlier broadcasts
+read. To rewind deliberately, set `seq` to the first `previous` value for
+that room and pass the same `room`. Use the latest pending `mark_read`
+acknowledgement, then call `catch_up` in that room.
 
 ## Wake an idle Codex CLI thread
 

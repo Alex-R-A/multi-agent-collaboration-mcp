@@ -13,7 +13,7 @@ import type {
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { hash, randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -351,6 +351,8 @@ const ACK_RULE =
   "but self-acknowledgement always fails.";
 const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
   "An empty lossy advance can itself require acknowledgement.";
+const MARK_HINT = "Call mark_read with the last handled message_id in this room and a fresh operation_id. " +
+  "If the last mark_read returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
 
 const WATCHER_WAIT =
   "Track the one-shot watcher itself. Never detach it or hide its exit in a logging loop. " +
@@ -365,7 +367,7 @@ const MANUAL = `OPERATING MANUAL
 ROUTING
 - catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. For catch_up, mark_read and prune_messages: ${ACK_RULE}${CATCH_ACK} Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. Pass room (id or name) to read another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
 - my_mentions({}) peeks at unread mentions and replies across joined rooms without moving markers. For one room, filter each page by the returned room_id. Pass after_id = next_after_id for more. Advancing the room's read marker clears entries through that point. Only the first page includes total_directed and by_room. Each room's unread count includes broadcasts. Check by_room_truncated before treating the list as complete.
-- read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
+- read_history browses without moving markers. mark_read with message_id never rewinds. Use a lower seq to re-expose messages to catch_up. Omit both targets to jump to latest. Generate a unique operation_id for each new mark and retry an uncertain response with the same id.
 
 IN-CALL WAIT
 - catch_up wait_seconds (max ${WAIT_CAP_SECONDS}, as its schema states) blocks that one call until a message from another agent lands in the target room, then returns it and advances. wait_seconds bounds the waiting itself; building the response can add time beyond it. On timeout: timed_out:true, call_again:true, rooms_with_unread.
@@ -405,7 +407,7 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. Call mark_read with the last handled message_id in that room and a fresh operation_id before rearming. This also marks earlier broadcasts read.
+- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read. Then rearm.
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
@@ -665,17 +667,30 @@ function logToolFailure(request: CallToolRequest, result: ServerResult, text?: s
       const parsed = schema.safeParse(args);
       if (!parsed.success) {
         const issues = parsed.error.issues.slice(0, 4).map(issue => {
+          // Follow the failing element, but never copy caller-defined keys.
+          let field = "";
+          let value: unknown = args;
+          for (const key of issue.path) {
+            if (typeof key === "number" && Array.isArray(value)) {
+              field += `[${key}]`;
+            } else if (typeof key === "string" && fieldNames.has(key)) {
+              field += field ? "." + key : key;
+            } else {
+              field = "input";
+              break;
+            }
+            value = value && typeof value === "object" && Object.hasOwn(value, key)
+              ? Reflect.get(value, key) : undefined;
+          }
           if (issue.code === "unrecognized_keys") {
-            return { code: issue.code, fields: issue.keys.slice(0, 4).map(k => {
+            return { code: issue.code, field: field || undefined, fields: issue.keys.slice(0, 4).map(k => {
               if (fieldNames.has(k)) return k;
               const resembles = knownSpelling(k, Object.keys(schema.shape));
               return resembles ? { resembles } : "unknown";
             }) };
           }
-          const field = String(issue.path[0]);
-          const value = args[field];
           return {
-            code: issue.code, field: fieldNames.has(field) ? field : "input",
+            code: issue.code, field: field || "input",
             expected: issue.code === "invalid_type" ? issue.expected : undefined,
             received: value === null ? "null" : Array.isArray(value) ? "array" : typeof value,
           };
@@ -2073,7 +2088,7 @@ server.registerTool(
           ? "Check nudge_me_once with action=status and this room_id. Rejoining does not rearm a completed wait."
           : nudge
           ? "Automated AI Chat MCP notices are enabled for new mentions and replies in this room. " +
-            "Check my_mentions for any backlog. Use mark_read by message_id after handling messages. " +
+            "Check my_mentions for any backlog. " + MARK_HINT + " " +
             "No terminal watcher is needed. Rejoin with codex_nudges:false to stop."
           : "to read only messages addressed to you, or if you must not see " +
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
@@ -2858,13 +2873,14 @@ server.registerTool(
         });
       }
       const { seq, crossed, crossed_directed, crossed_range } = res;
-      const absent = new Set(res.recipients?.filter(r => !r.present).map(r => r.status));
-      if (res.unavailableReply) absent.add(res.unavailableReply);
+      const tagged = res.recipients ?? [];
+      const audience = res.unavailableReply ? [...tagged, res.unavailableReply] : tagged;
+      const absent = new Set(audience.filter(r => !r.present).map(r => r.status));
       if (absent.size) recordIssue("recipient_unavailable", {
         tool: "post_message", room_id: roomId, posted: true, statuses: [...absent].sort(),
       });
-      const watchersNow = (res.recipients ?? []).length > 0 ? runningWatchers(store.path) : null;
-      const recipients = (res.recipients ?? []).map((r) => ({
+      const watchersNow = tagged.length > 0 ? runningWatchers(store.path) : null;
+      const recipients = tagged.map((r) => ({
         ...r,
         background_watcher:
           watchersNow && r.status !== "unknown" && r.status !== "left" && r.status !== "retired"
@@ -2881,7 +2897,7 @@ server.registerTool(
       // watcher, however long the model behind it has been silent, and its
       // ABSENCE is not evidence anyone is reading. It is a one-directional
       // signal: when it fires, nothing has touched that seat at all.
-      const delivery_warnings = recipients.flatMap((r) => {
+      const delivery_warnings = audience.flatMap((r) => {
         if (r.status === "unknown") {
           return [`${r.id}: never joined this room; the tag reaches no one`];
         }
@@ -2894,7 +2910,7 @@ server.registerTool(
         }
         if (r.status === "retired") {
           return [
-            `${r.id}: terminally retired; the tag reaches no one and this identity can never return`,
+            `${r.id}: terminally retired; the ${r === res.unavailableReply ? "reply" : "tag"} reaches no one and this identity can never return`,
           ];
         }
         if (r.watching) return [];
@@ -3465,7 +3481,8 @@ server.registerTool(
       "For a known message use get_message({room, seq}). This peek never moves read markers. " +
       "Requires an identity. No active room needed. Rooms you left are muted. " +
       "Page with after_id = next_after_id. Each entry includes message_id, room_id and room_name. " +
-      "Reading via catch_up clears delivered entries. mark_read({message_id}) marks that entry and earlier messages in its room read. " +
+      "Reading via catch_up clears delivered entries. To read only directed messages, " +
+      "handle them per room. " + MARK_HINT + " This also marks earlier broadcasts read. " +
       "Only the first page includes total_directed and by_room. Compare directed with unread (includes broadcasts) " +
       "and check by_room_truncated. An empty inbox can still mean unread room traffic.",
     inputSchema: z.object({
@@ -3658,11 +3675,9 @@ server.registerTool(
               "wake clears only when your read marker in that room passes " +
               "that message: catch_up does that but returns EVERY unread " +
               "message in the room. To handle only directed messages, read " +
-              "them from inline messages or my_mentions, then mark_read({message_id}) with the " +
-              "last entry you handled in that room. That also marks the " +
-              "room's earlier messages read; they are skipped, not lost: keep " +
-              "the `previous` field from your first mark_read response, and " +
-              "mark_read({seq: previous, room}) later restores them. Do not " +
+              "them from inline messages or my_mentions. " + MARK_HINT +
+              " This also marks earlier messages read. Keep the first `previous` " +
+              "value to restore them later with seq and room. Do not " +
               "also run a full " +
               "watcher: it wakes on every message and its next step, " +
               "catch_up, reads them all.",
@@ -3776,10 +3791,10 @@ server.registerTool(
           "`poller_command.shell`. " +
           WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
           " Parse stdout has_updates. On a hit, " +
-          (assignment_seqs ? "inspect event and assignments. Resolve exceptions and remove finished seqs from future waits"
-            : include_messages ? "read messages if present, else use my_mentions. Call mark_read with a fresh operation_id and the last handled message_id in that room"
-            : mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
-          " before rearming. Rearm after a quiet deadline to continue. Check stderr on exit 2 before retrying.",
+          (assignment_seqs ? "inspect event and assignments. Resolve exceptions and remove finished seqs from future waits."
+            : mentions_only ? (include_messages ? "read messages if present, else use my_mentions. " : "use my_mentions. ") + MARK_HINT
+            : "call catch_up for the reported room with a fresh operation_id and any pending catch_up ack_operation_id.") +
+          " Rearm after handling the hit or a quiet deadline. Check stderr on exit 2 before retrying.",
         exit_codes: {
           "0": ok_if_running ? "inspect already_watching first, then has_updates" : "normal completion; inspect stdout has_updates",
           "124": "quiet deadline, only if the command was run without --ok-on-timeout",
@@ -3912,16 +3927,22 @@ server.registerTool(
  *  the marker, and silently losing what mark_read had passed over. */
 function markReadRestoreNote(
   roomId: number,
+  operationId: string,
   result: { previous: number; skipped_unread?: number },
 ): { restore?: string } {
   if (result.skipped_unread === undefined) return {};
-  const roomName = store.getRoom(roomId)?.name ?? String(roomId);
+  // Keep the suggested operation short and identical on an exact replay.
+  const args = {
+    room: roomId, seq: result.previous,
+    operation_id: "restore-" + hash("sha256", operationId), ack_operation_id: operationId,
+  };
   return {
     restore:
       `${result.skipped_unread} unread message(s) from others before this ` +
       "point were marked read without being returned to you. catch_up alone " +
-      "will NOT return them: when you may read them, first call " +
-      `mark_read({seq: ${result.previous}, room: "${roomName}"}), then catch_up.`,
+      "will NOT return them. When ready to rewind, call " +
+      `mark_read(${JSON.stringify(args)}). If you marked again, acknowledge the latest mark_read instead. ` +
+      `Then catch_up in room ${roomId} with a fresh operation_id and any pending catch_up ack_operation_id.`,
   };
 }
 
@@ -3930,14 +3951,14 @@ server.registerTool(
   {
     title: "Mark read",
     description:
-      "Advance (or rewind) your read marker WITHOUT returning messages. Omit " +
-      "`seq` to jump to the latest (skip the backlog); a lower `seq` " +
+      "Move your read marker WITHOUT returning messages. `message_id` only advances. " +
+      "Omit both targets to jump to the latest. A lower `seq` " +
       "re-exposes messages to catch_up. Nothing is deleted; read_history " +
       "still sees everything. seq values are per-room and `room` defaults " +
       "to the active room. A move past an unread message directed at you " +
       "must name its target with `message_id` (from my_mentions); otherwise " +
       "it is refused and nothing moves. Returns `previous`, `new` and " +
-      "`latest`; mark_read({seq: previous, room}) undoes a move. Generate " +
+      "`latest`. To rewind, pass the same room and set seq to previous. Generate " +
       "a unique operation_id for " +
       "a new mark; retry an uncertain response with the same id. " + ACK_RULE,
     inputSchema: z.object({
@@ -3964,7 +3985,7 @@ server.registerTool(
         .int()
         .nonnegative()
         .optional()
-        .describe("Marker target; omit to jump to the latest message"),
+        .describe("Explicit marker target, including rewinds. Omit both seq and message_id to jump to latest."),
       room: roomRef
         .optional()
         .describe(
@@ -3977,8 +3998,8 @@ server.registerTool(
         .positive()
         .optional()
         .describe(
-          "Move your marker to exactly this message (the message_id " +
-            "my_mentions returns); every earlier message in that room counts " +
+          "Acknowledge through this message without rewinding a newer marker. " +
+            "Every earlier message in that room counts " +
             "as read too. Its room and seq come from the message: omit seq; " +
             "room is optional and must be that message's room. The active " +
             "room is unchanged.",
@@ -4016,7 +4037,7 @@ server.registerTool(
           operation_id,
           ack_required: true,
           ...replay.result,
-          ...markReadRestoreNote(replay.room_id, replay.result),
+          ...markReadRestoreNote(replay.room_id, operation_id, replay.result),
         });
       }
       // Replay above runs BEFORE room resolution, as in catch_up: an exact
@@ -4060,13 +4081,14 @@ server.registerTool(
       }, {
         guardDirected: message_id === undefined,
         excludeTarget: message_id !== undefined,
+        advanceOnly: message_id !== undefined,
       });
       return ok({
         room_id: roomId,
         operation_id,
         ack_required: true,
         ...marked,
-        ...markReadRestoreNote(roomId, marked),
+        ...markReadRestoreNote(roomId, operation_id, marked),
       });
     } catch (e) {
       return failFrom(e);

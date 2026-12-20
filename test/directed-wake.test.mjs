@@ -65,7 +65,8 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     // Mode-specific: the full watcher points to the directed-only path for
     // agents that must not see some messages, but does not carry its
     // procedure (that is the mentions-only hint's job).
-    expect(full.out.next).not.toMatch(/mark_read\(\{message_id\}\)/);
+    expect(full.out.next).not.toContain("message_id");
+    expect(full.out.next).toContain("ack_operation_id");
     expect(full.out.next).toMatch(/^catch_up room \d+/);
     expect(full.out.next).toContain("it returns every unread message in full; if you must not see some messages, use my_mentions and a mentions_only watcher instead");
     drain();
@@ -77,7 +78,10 @@ test("mentions-only watcher fires exactly for directed peer messages", () => {
     expect(hit.out.mentions_only).toBe(true);
     expect(hit.out.next).toMatch(/^A message directed at you is unread in room \d+\. Either catch_up room \d+/);
     expect(hit.out.next).toMatch(/EVERY unread message/);
-    expect(hit.out.next).toMatch(/mark_read\(\{message_id\}\)/);
+    expect(hit.out.next).toMatch(/mark_read with the last message_id/);
+    expect(hit.out.next).toContain("ack_operation_id");
+    const inline = poll(db, "me", ["--mentions-only", "--include-messages"]);
+    expect(inline.out.next).toMatch(/mark_read.*message_id.*fresh operation_id.*ack_required:true.*ack_operation_id/);
     // The consequence of skipping mark_read, which synthetic agents missed.
     expect(hit.out.next).toContain("reading with my_mentions does not clear the wake: until that mark_read, every new watcher exits at once for the same message");
     expect(poll(db, "me", ["--mentions-only", "--room", String(r2)]).state).toBe("hit:r2");
@@ -346,6 +350,17 @@ test("mark_read by message_id clears one directed message; pairs cannot pass one
     const reply = (await entries()).find((m) => m.content === "re: draft");
     expect((await mark({ message_id: reply.message_id })).isError).toBe(false);
 
+    // A stale watcher preview must not undo a newer read or wake again.
+    const later = await dirSeat.call("post_message", { content: "later", to: [reviewer.id] });
+    const read = await reviewer.call("catch_up", { operation_id: randomUUID() });
+    expect(read.new_last_read_seq).toBe(later.seq);
+    const delayed = await mark({ message_id: reply.message_id });
+    expect(delayed).toMatchObject({ isError: false, previous: later.seq, new: later.seq, ack_required: true });
+    expect(await reviewer.call("mark_read", { operation_id: delayed.operation_id, message_id: reply.message_id })).toEqual(delayed);
+    expect(poll(db, reviewer.id, ["--mentions-only", "--room", "private"]).state).toBe("quiet");
+    expect((await mark({ seq: reply.seq })).new).toBe(reply.seq);
+    expect(await inbox()).toContain("later");
+
     expect((await mark({ message_id: 999_999 })).error).toMatch(/no message 999999/);
     expect((await mark({ room: "nope", seq: 1 })).isError).toBe(true);
     const stranger = await seat("stranger");
@@ -356,8 +371,52 @@ test("mark_read by message_id clears one directed message; pairs cannot pass one
     });
     expect(foreign.isError).toBe(true);
     expect(JSON.stringify(foreign)).toMatch(/never joined/);
+
+    await dirSeat.call("leave_room");
+    const response = { reply_to_seq: reply.seq, content: "answer" };
+    const implicit = await reviewer.call("post_message", response);
+    expect(implicit).toMatchObject({ posted: true, recipients: [], delivery_warnings: [expect.stringContaining(dirSeat.id + ": left")] });
+    const explicit = await reviewer.call("post_message", { ...response, to: [dirSeat.id] });
+    expect(explicit.delivery_warnings).toEqual(implicit.delivery_warnings);
+    expect(explicit.recipients).toHaveLength(1);
   } finally {
     await Promise.allSettled(seats.map((client) => client.close()));
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("issue log distinguishes failing recipient and watcher elements without saving values", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-validation-"));
+  const db = join(dir, "chat.db");
+  const client = new Client({ name: "validation-test", version: "1" });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [SERVER], stderr: "ignore",
+      env: { AGENT_CHAT_DB: db, AGENT_CHAT_VIEWER: "off" },
+    }));
+    for (const [name, args] of [
+      ["post_message", { content: "private-body", to: ["private-recipient", 42] }],
+      ["post_message", { content: "private-body", to: ["private-recipient", { "private-key": 1 }] }],
+      ["get_watcher_command", { room: 1, assignment_seqs: ["private-seq"] }],
+      ["report_chat_bug_or_request_feature", {
+        kind: "bug", operation_id: randomUUID(), title: "private-title", description: "private-description",
+        refs: [{ room: 1, seq: null }],
+      }],
+    ]) {
+      expect((await client.callTool({ name, arguments: args })).isError).toBe(true);
+    }
+    const raw = readFileSync(db + ".issues.jsonl", "utf8");
+    expect(raw).not.toContain("private-");
+    const rows = raw.trim().split("\n").map(line => JSON.parse(line));
+    expect(rows.map(row => row.count)).toEqual([1, 1, 1, 1]);
+    expect(rows.map(row => row.issues[0])).toMatchObject([
+      { field: "to[1]", expected: "string", received: "number" },
+      { field: "to[1]", expected: "string", received: "object" },
+      { field: "assignment_seqs[0]", expected: "number", received: "string" },
+      { field: "refs[0].seq", expected: "number", received: "null" },
+    ]);
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

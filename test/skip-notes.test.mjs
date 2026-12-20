@@ -91,20 +91,23 @@ test("MCP: restore note on mark_read and replay; skipped directed seqs on a late
     // mark_read by message_id: two earlier peer messages passed over.
     const mentions = await call("my_mentions");
     const entry = mentions.messages.find((m) => m.seq === ask.seq);
-    const op = randomUUID();
+    const op = '"'.repeat(128);
     const marked = await call("mark_read", { operation_id: op, message_id: entry.message_id });
     expect(marked).toMatchObject({ previous: 0, new: ask.seq, skipped_unread: 2 });
-    expect(marked.restore).toContain('mark_read({seq: 0, room: "review"})');
+    const restore = JSON.parse(marked.restore.match(/mark_read\((\{.*\})\)/)[1]);
+    expect(restore).toMatchObject({ room: review, seq: 0, ack_operation_id: op });
+    expect(restore.operation_id).not.toBe(op);
     expect(marked.restore).toMatch(/catch_up alone will NOT return them/);
     // The exact retry replays the stored count and the note.
     const replay = await call("mark_read", { operation_id: op, message_id: entry.message_id });
     expect(replay).toMatchObject({ skipped_unread: 2, previous: 0 });
     expect(replay.restore).toBe(marked.restore);
     // Following the note restores the skipped drafts to catch_up.
-    const back = await call("mark_read", { operation_id: randomUUID(), ack_operation_id: op, seq: 0, room: "review" });
+    const back = await call("mark_read", restore);
+    expect(back).toMatchObject({ isError: false, new: 0, previous: ask.seq });
     expect(back.skipped_unread).toBeUndefined();
     expect(back.restore).toBeUndefined();
-    const read = await call("catch_up", { operation_id: randomUUID(), ack_operation_id: back.operation_id, room: "review" });
+    const read = await call("catch_up", { operation_id: randomUUID(), room: review });
     expect(read.messages.map((m) => m.content)).toEqual(["draft 1", "draft 2", "please review", "draft 3"]);
 
     // A latest join names the skipped message addressed to the joiner.

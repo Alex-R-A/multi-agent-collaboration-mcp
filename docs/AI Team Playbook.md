@@ -210,18 +210,20 @@ only instructions meant for everyone. Ordinary watchers and `catch_up` then
 work unchanged, because nothing a reviewer must not see sits in a room it
 reads.
 
-If the work is already in one shared room, a reviewer can still act on its
-directed messages without reading the rest: arm the watcher with
-`get_watcher_command({mentions_only: true})` and run only that watcher, read the
-directed messages with `my_mentions`, then call `mark_read` with the
-`message_id` of the last entry it handled in that room. `mark_read` refuses to
-move past an unread message directed at the caller unless the call names its
-target that way, so a mistaken call fails instead of hiding a message. Keep
-the first `previous` value it returns;
-`mark_read` with that value and the same `room` restores the skipped messages
-for `catch_up` once the reviewer may read them. Until then the reviewer's read
-marker sits past messages it has not read, so do not treat that marker as proof
-of reading.
+If the work is already in one shared room, a reviewer can still handle
+directed messages without reading the rest. Run only the watcher from
+`get_watcher_command({mentions_only: true})`. Read `my_mentions` and call
+`mark_read` with the last handled `message_id` in that room. Give each new
+`mark_read` a fresh `operation_id`. If the previous `mark_read` returned
+`ack_required: true`, pass its `operation_id` as `ack_operation_id`, even
+across rooms.
+
+Advancing past an unread directed message requires a `message_id`. An older
+`message_id` cannot rewind the marker. Keep the first `previous` value for
+each room. Once the reviewer may read the skipped messages, use that value
+as `seq` in a new `mark_read` for the same `room`. Then call `catch_up` with
+its own fresh `operation_id` and any pending acknowledgement for `catch_up`.
+A marker can sit past unread messages, so it cannot prove the reviewer read them.
 
 This path is a fallback for when someone posted work in the wrong room, and it
 has limits:

@@ -3561,7 +3561,7 @@ export class ChatStore {
         crossed_messages?: (MessageRow & { directed: boolean })[];
         crossed_remaining?: number;
         recipients?: RecipientStatus[];
-        unavailableReply?: RecipientStatus["status"];
+        unavailableReply?: RecipientStatus;
         priority: boolean;
         client_message_id?: string;
       }
@@ -3938,7 +3938,7 @@ export class ChatStore {
             }
           : {}),
         ...(recipients !== undefined ? { recipients } : {}),
-        ...(implicit && !implicit.present ? { unavailableReply: implicit.status } : {}),
+        ...(implicit && !implicit.present ? { unavailableReply: implicit } : {}),
       };
     });
     // IMMEDIATE acquires the write lock before reading MAX(seq), so concurrent
@@ -5796,7 +5796,7 @@ export class ChatStore {
     agentId: string,
     seq?: number,
     delivery: MarkReadDelivery | null = null,
-    opts: { guardDirected?: boolean; excludeTarget?: boolean } = {},
+    opts: { guardDirected?: boolean; excludeTarget?: boolean; advanceOnly?: boolean } = {},
   ): MarkReadResult {
     if (seq !== undefined) {
       requireIntegerInRange(
@@ -5890,8 +5890,9 @@ export class ChatStore {
           "SELECT COALESCE(MAX(seq), 0) AS latest FROM messages WHERE room_id = ?",
         )
         .get(roomId) as { latest: number };
-      const target =
-        seq === undefined ? latest : Math.max(0, Math.min(seq, latest));
+      // A watcher result may arrive after another read. Compare with the
+      // current marker inside this write transaction, before saving a replay.
+      const target = Math.max(opts.advanceOnly ? previous : 0, Math.min(seq ?? latest, latest));
       if (opts.guardDirected === true && target > previous) {
         // mark_read returns no messages, so an advance over unread messages
         // directed at the caller would erase them from my_mentions and from

@@ -41,6 +41,9 @@ type Args = {
 
 type Hit = { room_id: number; room_name: string; messages?: unknown[]; more_directed?: boolean };
 
+const READ_ACK = "For each new mark_read or catch_up, use a fresh operation_id. " +
+  "If that same tool last returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
+
 const USAGE = `agent-chat-poller: wait for unread work with one SQLite probe every five seconds.
 Usage:
   poller.js --agent <id> [--room <id|name>]
@@ -57,6 +60,7 @@ already_watching:true and exits 0. Keep tracking the original watcher.
 --include-messages prints complete directed messages on stdout, which may
 be logged. Use my_mentions if the first message is too large. No automatic
 mark_read. Acknowledge the last handled message_id before rearming.
+${READ_ACK}
 --assignment-seqs requires --room. Wait for any selected report (or all
 with --all-reports), or a blocker, unread status answer, missed check-in,
 worker departure or cancellation. Prints message previews. No marker change.
@@ -1089,14 +1093,14 @@ try {
             mentions_only: args.mentionsOnly,
             // Mentions-only watchers lead with the choice: catch_up reads the
             // whole room, which a directed-only reader must avoid.
-            next: args.assignmentSeqs
+            next: (args.assignmentSeqs
               ? "Inspect assignments. Fetch cut previews with get_message using room_id as room and latest_seq as seq. " +
                 "Catch up before decisions. Resolve exceptions and omit finished assignments from the next wait."
               : args.includeMessages
               ? (hit.messages
                   ? "Read messages in order. content is stored text, including serialized JSON. "
                   : "Message too large for inline delivery. Read my_mentions and fetch truncated bodies with get_message. ") +
-                "Call mark_read with a fresh operation_id and the last fully handled message_id in this room. " +
+                "Call mark_read with the last fully handled message_id in this room. " +
                 "This also marks earlier broadcasts read. Keep previous to restore them. Re-run the watcher before working."
               : args.mentionsOnly
               ? `A message directed at you is unread in room ${hit.room_id}. ` +
@@ -1104,12 +1108,11 @@ try {
                 "or stops falling (this returns EVERY unread message in the " +
                 "room, not only directed ones), or, to handle only directed " +
                 "messages, read them with my_mentions, then " +
-                "mark_read({message_id}) with the last entry you handled in " +
+                "call mark_read with the last message_id you handled in " +
                 "that room (reading with my_mentions does not clear the wake: " +
                 "until that mark_read, every new watcher exits at once for " +
-                "the same message); keep the `previous` field from your first " +
-                "mark_read response, since mark_read({seq: previous, room}) " +
-                "later restores the skipped messages. Then re-run this " +
+                "the same message). Keep the first `previous` value to restore " +
+                "skipped messages later with seq and room. Then re-run this " +
                 "command before working; the watcher checks before sleeping, " +
                 "so unread traffic makes it exit immediately."
               : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
@@ -1118,7 +1121,7 @@ try {
                 "mentions_only watcher instead); then re-run this command " +
                 "before working. The " +
                 "watcher checks before sleeping, so unread traffic makes it " +
-                "exit immediately.",
+                "exit immediately.") + " " + READ_ACK,
           }) + "\n",
           (error) => (error ? rejectWrite(error) : resolveWrite()),
         );
