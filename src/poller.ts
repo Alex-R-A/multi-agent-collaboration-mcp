@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// One bounded watcher: hold one SQLite connection and run one indexed LIMIT 1
-// probe after each sleep. No shell loop, subprocesses, temp output, counts, or
-// grouping. An optional directed batch shares the hit's read snapshot.
+// Hold one SQLite connection. Normal waits probe unread traffic, assignment
+// waits check a bounded selection of commitments in the membership snapshot.
 import type Database from "better-sqlite3";
 import { openDatabase } from "../web/sqlite-native.mjs";
 import {
@@ -21,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { checkedDatabasePath } from "./db.js";
+import { assignmentWake, checkedDatabasePath, MAX_WAIT_ASSIGNMENTS } from "./db.js";
 
 type Args = {
   agent: string;
@@ -31,6 +30,8 @@ type Args = {
   db?: string;
   mentionsOnly: boolean;
   includeMessages: boolean;
+  assignmentSeqs?: number[];
+  allReports: boolean;
   intervalSeconds: number;
   timeoutSeconds: number;
   timeoutOk: boolean;
@@ -44,6 +45,7 @@ Usage:
   poller.js --agent <id> [--room <id|name>]
             [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only [--include-messages]] [--interval <seconds>] [--timeout <seconds>]
+            [--assignment-seqs <seq,seq,...> [--all-reports]]
             [--ok-on-timeout] [--ok-if-running]
 
 The interval must be 5..3600 seconds (default 5). The timeout must be
@@ -54,6 +56,9 @@ already_watching:true and exits 0. Keep tracking the original watcher.
 --include-messages prints complete directed messages on stdout, which may
 be logged. Use my_mentions if the first message is too large. No automatic
 mark_read. Acknowledge the last handled message_id before rearming.
+--assignment-seqs requires --room. Wait for any selected report (or all
+with --all-reports), or a blocker, unread status answer, missed check-in,
+worker departure or cancellation. Prints message previews. No marker change.
 Exit 2 = invalid arguments, duplicate watcher, DB error, or
 a terminal watcher state. Inspect stderr before re-arming:
   retired_identity      persona is terminally retired; it can never watch again
@@ -96,6 +101,8 @@ function parseArgs(argv: string[]): Args {
   let db: string | undefined;
   let mentionsOnly = false;
   let includeMessages = false;
+  let assignmentSeqs: number[] | undefined;
+  let allReports = false;
   let intervalSeconds = 5;
   let timeoutSeconds = 1200;
   let timeoutOk = false;
@@ -137,6 +144,13 @@ function parseArgs(argv: string[]): Args {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
     } else if (flag === "--timeout") {
       timeoutSeconds = parseInteger(take(), flag, 1, 86_400);
+    } else if (flag === "--assignment-seqs") {
+      const values = take().split(",");
+      if (values.length > MAX_WAIT_ASSIGNMENTS) argumentError(`At most ${MAX_WAIT_ASSIGNMENTS} assignments per watch.`);
+      assignmentSeqs = values.map(v => parseInteger(v, flag, 1, Number.MAX_SAFE_INTEGER)).sort((a, b) => a - b);
+    } else if (flag === "--all-reports") {
+      if (inline !== undefined) argumentError("--all-reports takes no value");
+      allReports = true;
     } else if (flag === "--mentions-only") {
       if (inline !== undefined) argumentError(`${flag} takes no value`);
       mentionsOnly = true;
@@ -162,6 +176,10 @@ function parseArgs(argv: string[]): Args {
   }
 
   if (!agent) argumentError("--agent is required");
+  if (assignmentSeqs && (!room || mentionsOnly || includeMessages)) {
+    argumentError("--assignment-seqs requires --room without --mentions-only or --include-messages");
+  }
+  if (allReports && !assignmentSeqs) argumentError("--all-reports requires --assignment-seqs");
   if (includeMessages && !mentionsOnly) argumentError("--include-messages requires --mentions-only");
   if (agent.length > 200) argumentError("--agent is too long");
   if (room && room.length > 500) argumentError("--room is too long");
@@ -176,6 +194,8 @@ function parseArgs(argv: string[]): Args {
     db,
     mentionsOnly,
     includeMessages,
+    assignmentSeqs,
+    allReports,
     intervalSeconds,
     timeoutSeconds,
     timeoutOk,
@@ -553,9 +573,12 @@ try {
     resolvedRoom?.id ?? null,
     args.ownerPid === undefined ? "diagnostic" : "owned",
     args.mentionsOnly,
+    ...(args.assignmentSeqs ? [args.assignmentSeqs, args.allReports] : []),
   ]);
+  // The viewer scans .lock files for chat listeners. Assignment waits
+  // deliberately ignore chat, so never advertise them as covering a room.
   const lockName =
-    createHash("sha256").update(scopeKey).digest("hex") + ".lock";
+    createHash("sha256").update(scopeKey).digest("hex") + (args.assignmentSeqs ? ".assignment-lock" : ".lock");
   const lockPath = join(lockDir, lockName);
 
   const params: Record<string, string | number> = { agent: args.agent };
@@ -689,18 +712,19 @@ try {
     // so a vanished persona cannot turn this into "no row" -- that phrase has
     // to keep meaning the room or membership is gone, and a null agents_id
     // is how a vanished persona reports itself.
+    const seqs = args.assignmentSeqs;
     const statement = database.prepare(
       `SELECT r.name AS room_name,
               a.id AS agents_id,
               a.retired_at AS retired_at,
               mb.left_at AS left_at,
-              EXISTS (
+              ${seqs ? "0" : `EXISTS (
                 SELECT 1 FROM messages g
                 WHERE g.room_id = r.id
                   AND g.seq > mb.last_read_seq
                   AND g.agent_id != @agent${directed}
                 LIMIT 1
-              ) AS has_updates
+              )`} AS has_updates
        FROM rooms r
        JOIN memberships mb ON mb.room_id = r.id AND mb.agent_id = @agent
        LEFT JOIN agents a ON a.id = @agent
@@ -743,10 +767,15 @@ try {
             `use the poller command it returns.`,
         );
       }
+      if (seqs) {
+        const hit = assignmentWake(conn, args.agent, resolvedRoom.id, seqs, args.allReports);
+        return hit && { room_id: resolvedRoom.id, room_name: row.room_name, ...hit };
+      }
       return row.has_updates
         ? { room_id: resolvedRoom.id, room_name: row.room_name }
         : undefined;
     };
+    if (seqs) probe = conn.transaction(probe).deferred;
   } else {
     // From the startup snapshot, not a fresh read: see the transaction above.
     const membershipCounts = startup.counts!;
@@ -957,8 +986,9 @@ try {
     const batch = conn.prepare(
       `SELECT g.id AS message_id, g.seq, g.agent_id AS "from", unixepoch(g.created_at) AS unix,
               g.format, g.reply_to_seq, g.supersedes_seq, g.priority,
+              e.action AS assignment, e.check_in_unix,
               CASE WHEN g.body_cp <= 4096 THEN g.body END AS content
-       FROM messages g
+       FROM messages g LEFT JOIN assignment_events e ON e.message_id = g.id
        WHERE g.room_id = @room_id AND g.agent_id != @agent${directed}
          AND g.seq > (SELECT last_read_seq FROM memberships
                       WHERE room_id = @room_id AND agent_id = @agent)
@@ -969,12 +999,13 @@ try {
       const hit = findRoom();
       if (!hit) return undefined;
       const rows = batch.all({ agent: args.agent, room_id: hit.room_id }) as
-        { content: string | null; priority: number }[];
+        { content: string | null; priority: number; assignment: string | null; check_in_unix: number | null }[];
       const messages = [];
       let remaining = 8192 - 2; // Serialized array, including brackets.
       for (const row of rows) {
         if (messages.length === 5 || row.content === null) break;
-        const message = { ...row, priority: !!row.priority };
+        const message = { ...row, priority: !!row.priority,
+          assignment: row.assignment ?? undefined, check_in_unix: row.check_in_unix ?? undefined };
         remaining -= Buffer.byteLength(JSON.stringify(message)) + (messages.length ? 1 : 0);
         if (remaining < 0) break;
         messages.push(message);
@@ -1013,7 +1044,10 @@ try {
             mentions_only: args.mentionsOnly,
             // Mentions-only watchers lead with the choice: catch_up reads the
             // whole room, which a directed-only reader must avoid.
-            next: args.includeMessages
+            next: args.assignmentSeqs
+              ? "Inspect assignments. Fetch cut previews with get_message using room_id as room and latest_seq as seq. " +
+                "Catch up before decisions. Resolve exceptions and omit finished assignments from the next wait."
+              : args.includeMessages
               ? (hit.messages
                   ? "Read messages in order. content is stored text, including serialized JSON. "
                   : "Message too large for inline delivery. Read my_mentions and fetch truncated bodies with get_message. ") +

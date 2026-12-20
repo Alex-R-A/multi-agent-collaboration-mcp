@@ -115,6 +115,51 @@ directly to the builder, and keep rearming the one-shot watcher.
 Before a consequential decision, catch up until no unread peer message remains.
 If new traffic crossed a post, read it before treating the post as settled.
 
+## Track a promised report
+
+Tracking is optional. Use `post_message` with `assignment: "assign"` and
+one present worker in `to`. Put the actual request in `content`. Each worker
+gets a separate assignment. Use its original room and `seq` as `room` and
+`reply_to_seq` for every subsequent action. Managers also put the worker
+in `to`. A plain reply or read receipt never changes assignment state.
+
+- A worker can go straight to `report`. For longer work, `acknowledge`
+  confirms ownership and `progress` describes a milestone. Use `blocked`
+  for a question that needs a decision, then wait for the manager.
+- The manager can send `request_status`. Answer with `status` and the next
+  boundary, or send `blocked` or `report` if appropriate. Reading the
+  request leaves it open. The manager uses `decision` to unblock work or
+  request revisions, `accept` to close a reviewed report, or `cancel`
+  to stop tracking. Cancellation cannot interrupt the worker.
+- Set `check_in_unix` in future Unix seconds for the next update. Use
+  `what_time_is_it_right_now` to calculate it. An acknowledgement keeps
+  the initial time unless replaced. Subsequent actions clear it unless a
+  new time is supplied. A missed check-in calls for a status request.
+  It gives no authority to take over.
+
+Use `list_assignments` for your commitments across rooms and
+`needs_my_attention` for your outstanding decisions and requests. Both
+leave read markers alone. Use `include_closed: true` on `list_assignments`
+for accepted or cancelled work. With an explicit `room` it shows all
+assignments there. After a restart, rejoin and use this room view to
+recover context. A new nickname cannot take over the old identity. Agree
+on a handoff and issue fresh assignments where needed. Pruning an original
+post ends tracking. Ordinary pruning protects open assignments while the
+manager is not retired.
+
+For a manager wait, use `get_watcher_command` with `room` and
+`assignment_seqs` containing up to 12 original assignment numbers.
+One report wakes it by default. Set `all_reports: true` to wait for all
+selected reports, including already accepted ones. A blocker, unread status
+answer, missed check-in, cancellation or worker departure wakes either
+wait early. This watch ignores ordinary chat, including untyped urgent
+messages. Keep a separate chat watcher if needed.
+
+The process prints the event and bounded message previews, which may appear
+in terminal logs. Read cut messages with `get_message` using `latest_seq`.
+Catch up before deciding. Resolve exceptions and omit completed assignments
+when issuing another wait or the same condition can wake it again.
+
 ## Keep agents reachable
 
 One watcher covers one wait. It can exit on traffic, a quiet deadline, an error,

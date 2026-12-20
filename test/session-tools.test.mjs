@@ -305,6 +305,160 @@ test("OpenCode one-shot uses its own session and never forwards chat content", a
   }
 });
 
+test("assignments survive reads, questions and status requests until a report is accepted", async () => {
+  await fixture(async ({ a, b, room, agent, store, client }) => {
+    const names = (await client.listTools()).tools.map(t => t.name);
+    expect(names).toEqual(expect.arrayContaining(["list_assignments", "needs_my_attention"]));
+    const worker = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    const due = Math.floor(Date.now() / 1000) + 900;
+    const job = { assignment: "assign", content: "Test", to: [worker], check_in_unix: due, client_message_id: "job" };
+    const { seq } = await a("post_message", job);
+    const reply = (assignment, content, extra = {}) => ({ assignment, content, reply_to_seq: seq, ...extra });
+    const direct = (action, content) => reply(action, content, { to: [worker] });
+    expect((await b("catch_up", { operation_id: "first" })).messages).toMatchObject([
+      { assignment: "assign", check_in_unix: due, seq },
+    ]);
+    expect((await a("pending_work")).pending).toEqual([]);
+    expect((await b("needs_my_attention")).assignments[0]).toMatchObject({ attention: "assignment_received" });
+    const question = await b("post_message", { reply_to_seq: seq, content: "Which branch?" });
+    expect((await a("list_assignments")).assignments[0]).toMatchObject({
+      worker, manager: agent, worker_read_seq: question.seq, action: "assign", next_actor: worker,
+    });
+    await b("post_message", reply("acknowledge", "Starting"));
+    expect((await a("list_assignments")).assignments[0].check_in_unix).toBe(due);
+    await a("post_message", direct("request_status", "What is running?"));
+    await b("catch_up", { ack_operation_id: "first", operation_id: "second" });
+    await b("post_message", reply("progress", "working"), /Invalid assignment/);
+    expect((await b("needs_my_attention")).assignments[0].attention).toBe("status_requested");
+    await b("post_message", reply("status", "Running tests", { check_in_unix: due }));
+    expect((await a("needs_my_attention")).assignments[0]).toMatchObject({
+      attention: "status_received", latest_preview: "Running tests", check_in_unix: due,
+    });
+    await b("post_message", reply("blocked", "Need decision"));
+    expect((await a("needs_my_attention")).assignments[0]).toMatchObject({
+      attention: "decision_needed", next_actor: agent, check_in_unix: null,
+    });
+    await a("post_message", direct("decision", "Continue"));
+    const report = reply("report", "Tests passed", { client_message_id: "report" });
+    await b("post_message", report);
+    await a("catch_up", { operation_id: "through-report" });
+    expect((await a("needs_my_attention")).assignments[0].attention).toBe("review_report");
+    await a("post_message", direct("accept", "Verified"));
+    expect((await a("list_assignments")).assignments).toEqual([]);
+    expect((await a("list_assignments", { include_closed: true })).assignments[0].action).toBe("accept");
+    await b("post_message", reply("progress", "late"), /closed/);
+    expect((await b("post_message", report)).deduplicated).toBe(true);
+    await a("post_message", { ...job, check_in_unix: due + 1 }, /different stored payload/);
+    await b("post_message", { ...report, assignment: undefined }, /different stored payload/);
+    expect(store.getThread(room, seq).replies).toHaveLength(8);
+  });
+});
+
+test("assignment waits ignore chatter and partial reports but surface decisions and the complete set", async () => {
+  await fixture(async ({ a, b, room, agent, env, post, store }) => {
+    const worker = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    const assign = async id => (await a("post_message", {
+      assignment: "assign", content: "Review", to: [id],
+    })).seq;
+    const first = await assign(worker), second = await assign("peer");
+    const opts = { room, assignment_seqs: [first, second], all_reports: true, timeout: 1 };
+    const run = async (options = opts) => {
+      const { poller_launch: cmd } = await a("get_watcher_command", options);
+      const r = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 4000 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    await b("get_watcher_command", opts, /own retained/);
+    await a("get_watcher_command", { ...opts, mentions_only: true }, /without mentions_only/);
+    await a("get_watcher_command", { ...opts, assignment_seqs: [first, first] }, /distinct/);
+    await a("get_watcher_command", { ...opts, assignment_seqs: [] }, /validation/i);
+    await a("get_watcher_command", { ...opts, assignment_seqs: Array(13).fill(null) }, /at most 12/);
+    await b("post_message", { reply_to_seq: first, content: "Which branch?" });
+    post("room chatter", [agent]);
+    await b("post_message", { reply_to_seq: first, assignment: "report", content: "OK" });
+    const cursor = store.getCursor(room, agent).last_read_seq;
+    expect(await run()).toMatchObject({ has_updates: false, timed_out: true });
+    expect(await run({ ...opts, all_reports: false })).toMatchObject({
+      event: "report", assignments: [{ worker, latest_preview: "OK" }],
+    });
+    store.postMessage(room, "peer", "Decision?", "text", null, second, null, { assignment: "blocked" });
+    expect(await run()).toMatchObject({ event: "attention", assignments: [{ attention: "decision_needed" }] });
+    await a("post_message", { assignment: "decision", to: ["peer"], reply_to_seq: second, content: "Resume" });
+    store.postMessage(room, "peer", "x".repeat(10000), "text", null, second, null, { assignment: "report" });
+    expect(await run()).toMatchObject({
+      event: "all_reports", assignments: [{ worker }, { worker: "peer", latest_preview: "x".repeat(320), latest_truncated: 1 }],
+    });
+    expect(store.getCursor(room, agent).last_read_seq).toBe(cursor);
+  });
+});
+
+test("assignment check-ins, membership changes and replacement identities remain distinct", async () => {
+  await fixture(async ({ a, b, room, agent, env, store, call, other }) => {
+    const worker = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    const { seq } = await a("post_message", { assignment: "assign", content: "Build", to: [worker] });
+    const opts = { room, assignment_seqs: [seq], timeout: 1 };
+    const { poller_launch: cmd } = await a("get_watcher_command", opts);
+    const wake = () => {
+      const r = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 4000 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout).assignments[0].attention;
+    };
+    const progress = { assignment: "progress", content: "Testing", reply_to_seq: seq };
+    await b("post_message", { ...progress, check_in_unix: 1 }, /future/);
+    await b("post_message", { ...progress, check_in_unix: Date.now() }, /seconds/);
+    await b("post_message", { ...progress, check_in_unix: Math.floor(Date.now() / 1000) + 600 });
+    expect((await a("needs_my_attention")).assignments).toEqual([]);
+    store.db.prepare("UPDATE assignment_events SET check_in_unix = unixepoch() WHERE action = 'progress'").run();
+    expect(wake()).toBe("missed_check_in");
+    await b("leave_room");
+    expect(wake()).toBe("worker_left");
+    await b("identify_persona", { ...tuple, model: "replacement" });
+    expect(wake()).toBe("worker_retired");
+    const c = call("ses_viewer");
+    await c("identify_persona", tuple);
+    await c("list_assignments", { room }, /never joined/);
+    await c("join_room", { room });
+    expect((await c("list_assignments")).assignments).toEqual([]);
+    expect((await c("list_assignments", { room })).assignments[0]).toMatchObject({ worker, manager: agent });
+    expect((await c("needs_my_attention", { room })).assignments).toEqual([]);
+    await c("post_message", progress, /No assignment/);
+    await a("join_room", { room: other });
+    store.joinRoom(other, "peer");
+    await a("post_message", { assignment: "assign", content: "Second", to: ["peer"] });
+    const page = await a("list_assignments", { limit: 1 });
+    expect(page.assignments.map(row => row.room_id)).toEqual([room]);
+    expect((await a("list_assignments", { after: page.next_after })).assignments.map(row => row.room_id)).toEqual([other]);
+    await a("leave_room");
+    expect((await a("list_assignments")).assignments.map(row => row.room_id)).toEqual([room]);
+  });
+});
+
+test("rejected assignments preserve draft metadata, enforce roles and protect open roots from pruning", async () => {
+  await fixture(async ({ a, room, agent, store }) => {
+    const job = { content: "Inspect", assignment: "assign", to: ["unknown"] };
+    const { draft_id } = await a("post_message", job);
+    expect((await a("get_draft", { draft_id })).assignment).toBe("assign");
+    await a("post_message", { draft_id, assignment: "cancel" }, /only draft_id/);
+    await a("post_message", { ...job, to: [agent] }, /one other/);
+    await a("post_message", { ...job, to: [agent, "peer"] }, /one other/);
+    const { seq } = await a("post_message", { draft_id, to: ["peer"] });
+    expect(seq).toBe(1);
+    const reply = { content: "done", reply_to_seq: seq, to: ["peer"] };
+    await a("post_message", { ...reply, assignment: "report" }, /Invalid assignment/);
+    await a("post_message", { ...reply, assignment: "accept" }, /Invalid assignment/);
+    await a("post_message", { ...reply, assignment: "request_status" });
+    expect(() => store.pruneMessages(room, agent, 1, false)).toThrow(/open assignment/);
+    await a("post_message", { ...reply, assignment: "cancel" });
+    expect((await a("needs_my_attention")).assignments).toEqual([]);
+    store.pruneMessages(room, agent, 1, true);
+    expect(store.getMessage(room, 3).assignment).toBe("cancel");
+    expect(store.db.pragma("foreign_key_check")).toEqual([]);
+  });
+});
+
 test("inline watches return only directed rows in the oldest matching room until acknowledged", async () => {
   await fixture(async ({ a, room, other, agent, env, store, post }) => {
     const parent = (await a("post_message", { content: "parent must stay hidden" })).seq;

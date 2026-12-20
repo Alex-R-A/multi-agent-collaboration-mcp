@@ -807,9 +807,17 @@ export type ReplyRef = {
   preview_withheld?: string;
 };
 
+export const ASSIGNMENT_ACTIONS = [
+  "assign", "acknowledge", "progress", "blocked", "report", "request_status",
+  "status", "decision", "accept", "cancel",
+] as const;
+type AssignmentAction = typeof ASSIGNMENT_ACTIONS[number];
+
 export type MessageRow = {
   seq: number;
   from: string;
+  assignment?: AssignmentAction;
+  check_in_unix?: number;
   format: "text" | "json";
   /** Author-declared durable checkpoint for lossy priority catch-up. Omitted
    *  when false to keep ordinary pages compact. */
@@ -913,6 +921,8 @@ export type SearchMessageRow = MessageRow & {
 
 type RawMessage = {
   id: number;
+  assignment?: AssignmentAction | null;
+  check_in_unix?: number | null;
   seq: number;
   agent_id: string;
   format: "text" | "json";
@@ -986,6 +996,8 @@ function messageCols(bodyCap: number, includeBody = true): string {
   // by the astral factor (an emoji is 1 codepoint but 2 UTF-16 units).
   return `g.id, g.seq, g.agent_id,
           g.format, g.priority,
+          (SELECT action FROM assignment_events WHERE message_id = g.id) AS assignment,
+          (SELECT check_in_unix FROM assignment_events WHERE message_id = g.id) AS check_in_unix,
           ${includeBody ? messageBodyPrefix("g", cap) : "''"} AS body,
           g.body_len, g.body_cp, g.body_chunked,
           g.mentions, g.reply_to_seq,
@@ -1173,6 +1185,106 @@ function enableWalWithRetry(db: Database.Database): void {
       Atomics.wait(sleepWord, 0, 0, Math.min(remaining, 25 * attempt, 200));
     }
   }
+}
+
+type AssignmentRow = {
+  assignment_id: number;
+  room_id: number;
+  room_name: string;
+  assignment_seq: number;
+  manager: string;
+  worker: string;
+  action: AssignmentAction;
+  latest_seq: number;
+  latest_unix: number;
+  latest_preview: string;
+  check_in_unix: number | null;
+  attention: string | null;
+};
+
+// Normal chat and read markers cannot change a commitment. Resolve the latest
+// typed reply per root in the same snapshot as membership and the clock.
+function assignmentRows(db: Database.Database, agent: string, opts: {
+  room?: number; after?: number; limit?: number; attention?: boolean; includeClosed?: boolean;
+  seqs?: number[];
+}) {
+  return db.prepare(`
+    WITH current AS (
+      SELECT root.id AS assignment_id, root.room_id, r.name AS room_name,
+             root.seq AS assignment_seq, root.agent_id AS manager, w.agent_id AS worker,
+             w.last_read_seq AS worker_read_seq, m.last_read_seq AS manager_read_seq,
+             CASE WHEN wa.retired_at IS NOT NULL THEN 'retired'
+                  WHEN w.left_at IS NOT NULL THEN 'left' ELSE 'present' END AS worker_state,
+             CASE WHEN ma.retired_at IS NOT NULL THEN 'retired'
+                  WHEN m.left_at IS NOT NULL THEN 'left' ELSE 'present' END AS manager_state,
+             e.action, e.message_id, last.seq AS latest_seq, unixepoch(last.created_at) AS latest_unix,
+             COALESCE(e.check_in_unix, CASE WHEN e.action = 'acknowledge' THEN a.check_in_unix END) AS check_in_unix
+      FROM assignment_events a
+      JOIN messages root ON root.id = a.message_id
+      JOIN rooms r ON r.id = root.room_id
+      JOIN memberships w ON w.room_id = root.room_id AND w.agent_id = json_extract(root.mentions, '$[0]')
+      JOIN memberships m ON m.room_id = root.room_id AND m.agent_id = root.agent_id
+      JOIN agents wa ON wa.id = w.agent_id
+      JOIN agents ma ON ma.id = m.agent_id
+      JOIN assignment_events e ON e.message_id = (
+        SELECT message_id FROM assignment_events WHERE assignment_id = a.message_id ORDER BY message_id DESC LIMIT 1
+      )
+      JOIN messages last ON last.id = e.message_id
+      WHERE a.action = 'assign' AND a.message_id > @after
+        AND EXISTS (SELECT 1 FROM memberships me WHERE me.room_id = root.room_id
+                    AND me.agent_id = @agent AND me.left_at IS NULL)
+        ${opts.room !== undefined && !opts.attention && !opts.seqs
+          ? "" : "AND @agent IN (m.agent_id, w.agent_id)"}
+        ${opts.room === undefined ? "" : "AND root.room_id = @room"}
+        ${opts.seqs ? "AND root.seq IN (SELECT value FROM json_each(@seqs))" : ""}
+        ${opts.includeClosed ? "" : "AND e.action NOT IN ('accept', 'cancel')"}
+    ), todo AS (
+      SELECT *,
+        CASE WHEN action IN ('accept', 'cancel') THEN NULL
+             WHEN action IN ('report', 'blocked') THEN manager
+             ELSE worker END AS next_actor,
+        CASE WHEN action IN ('accept', 'cancel') THEN NULL
+             WHEN @agent = manager THEN CASE
+               WHEN action = 'report' THEN 'review_report'
+               WHEN worker_state != 'present' THEN 'worker_' || worker_state
+               WHEN action = 'blocked' THEN 'decision_needed'
+               WHEN check_in_unix <= unixepoch() THEN 'missed_check_in'
+               WHEN action = 'status' AND manager_read_seq < latest_seq THEN 'status_received' END
+             WHEN @agent != worker THEN NULL
+             WHEN manager_state != 'present' THEN 'manager_' || manager_state
+             WHEN action = 'request_status' THEN 'status_requested'
+             WHEN check_in_unix <= unixepoch() THEN 'missed_check_in'
+             WHEN action = 'assign' THEN 'assignment_received'
+             WHEN action = 'decision' THEN 'decision_received' END AS attention
+      FROM current
+    )
+    SELECT t.*, ${messageBodyPrefix("g", 240)} AS assignment_preview,
+           g.body_cp > 240 AS assignment_truncated,
+           ${messageBodyPrefix("p", 320)} AS latest_preview, p.body_cp > 320 AS latest_truncated
+    FROM todo t JOIN messages g ON g.id = t.assignment_id JOIN messages p ON p.id = t.message_id
+    ${opts.attention ? "WHERE t.attention IS NOT NULL" : ""}
+    ORDER BY t.assignment_id LIMIT @limit`).all({
+      agent, after: opts.after ?? 0, limit: opts.limit ?? 50,
+      ...(opts.room === undefined ? {} : { room: opts.room }),
+      ...(opts.seqs ? { seqs: JSON.stringify(opts.seqs) } : {}),
+    }) as AssignmentRow[];
+}
+
+export const MAX_WAIT_ASSIGNMENTS = 12;
+
+export function assignmentWake(db: Database.Database, agent: string, room: number, seqs: number[], all: boolean) {
+  const rows = assignmentRows(db, agent, { room, seqs, includeClosed: true });
+  if (rows.length !== seqs.length || rows.some(row => row.manager !== agent)) {
+    throw new Error("Use distinct assignment_seqs from your own retained assignments in this room.");
+  }
+  const urgent = rows.filter(row => row.action === "cancel" || (row.attention && row.action !== "report"));
+  const reports = rows.filter(row => row.action === "report" || row.action === "accept");
+  const ready = all ? reports.length === rows.length : reports.length > 0;
+  if (!urgent.length && !ready) return undefined;
+  return {
+    event: urgent.length ? "attention" : all ? "all_reports" : "report",
+    assignments: urgent.length ? urgent : reports,
+  };
 }
 
 export class ChatStore {
@@ -1596,6 +1708,19 @@ export class ChatStore {
         UNIQUE (room_id, seq),
         CHECK (body_chunked = (body_cp > ${MESSAGE_BODY_CHUNK_CODEPOINTS}))
       );
+
+      -- Each event lives exactly as long as its message. Keep metadata on
+      -- retained replies even when a closed assignment's root is pruned.
+      CREATE TABLE IF NOT EXISTS assignment_events (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        assignment_id INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        check_in_unix INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_assignment_latest
+        ON assignment_events(assignment_id, message_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_assignment_roots
+        ON assignment_events(message_id) WHERE action = 'assign';
 
       CREATE TABLE IF NOT EXISTS message_body_chunks (
         message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -3318,6 +3443,71 @@ export class ChatStore {
     };
   }
 
+  listAssignments(agent: string, opts: {
+    room?: number; after?: number; attention?: boolean; includeClosed?: boolean; limit?: number;
+  } = {}) {
+    const limit = opts.limit ?? 25;
+    const page = assignmentRows(this.db, agent, { ...opts, limit: limit + 1 });
+    const { rows } = fitRows(page.slice(0, limit), LIST_ROW_BUDGET);
+    return {
+      assignments: rows,
+      ...(rows.length < page.length ? { next_after: rows.at(-1)!.assignment_id } : {}),
+    };
+  }
+
+  checkAssignmentWait(agent: string, room: number, seqs: number[]) {
+    assignmentWake(this.db, agent, room, seqs, false);
+  }
+
+  // Runs inside postMessage, after its retry lookup. An invalid transition
+  // rolls back the message too, without moving a cursor or consuming a seq.
+  private recordAssignment(
+    id: number, room: number, agent: string, to: string[] | null,
+    reply: number | null, supersedes: number | null, action: AssignmentAction, checkIn?: number,
+  ) {
+    if (supersedes !== null) throw new Error("Use a new assignment reply instead of supersedes_seq.");
+    if (checkIn !== undefined) {
+      if (!["assign", "acknowledge", "progress", "status", "decision", "request_status"].includes(action)) {
+        throw new Error("This assignment action cannot set check_in_unix.");
+      }
+      if (!Number.isSafeInteger(checkIn) || checkIn <= Date.now() / 1000 || checkIn > 253402300799) {
+        throw new Error("Use a future check_in_unix in seconds, not milliseconds.");
+      }
+    }
+    let root = id;
+    if (action === "assign") {
+      if (reply !== null || to?.length !== 1 || to[0] === agent) {
+        throw new Error("assign requires one other present worker in to and no reply_to_seq.");
+      }
+    } else {
+      if (!reply) throw new Error("Use reply_to_seq with the original assignment seq.");
+      const [job] = assignmentRows(this.db, agent, { room, seqs: [reply], includeClosed: true });
+      if (!job) throw new Error("No assignment for you at this reply_to_seq. Use list_assignments.");
+      root = job.assignment_id;
+      if (job.action === "accept" || job.action === "cancel") throw new Error("Assignment is closed.");
+      const manager = agent === job.manager;
+      const other = manager ? job.worker : job.manager;
+      if ((manager || to?.length) && (to?.length !== 1 || to[0] !== other)) {
+        throw new Error("Address the other assignment participant in to.");
+      }
+      const pendingDecision = job.action === "blocked" || job.action === "report";
+      const requested = job.action === "request_status";
+      const allowed = manager
+        ? action === "cancel" || (action === "accept" && job.action === "report")
+          || (action === "decision" && pendingDecision)
+          || (action === "request_status" && !pendingDecision && !requested)
+        : !pendingDecision && (
+          action === "report" || action === "blocked" || (action === "status" && requested)
+          || (action === "progress" && !requested) || (action === "acknowledge" && job.action === "assign")
+        );
+      if (!allowed) {
+        throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. Use list_assignments.`);
+      }
+    }
+    this.db.prepare(`INSERT INTO assignment_events(message_id, assignment_id, action, check_in_unix)
+                     VALUES (?, ?, ?, ?)`).run(id, root, action, checkIn ?? null);
+  }
+
   /**
    * Insert a message, allocating the next per-room seq atomically. Also
    * reports the poster's blind spot: `crossed` counts messages from OTHERS the
@@ -3354,6 +3544,8 @@ export class ChatStore {
       crossedPreviewChars?: number;
       recipientActiveWithinMinutes?: number;
       requirePresent?: boolean;
+      assignment?: AssignmentAction;
+      checkInUnix?: number;
       priority?: boolean;
       clientMessageId?: string | null;
     } = {},
@@ -3469,9 +3661,10 @@ export class ChatStore {
             `SELECT id, seq, priority,
                     (format = @format AND priority = @priority AND body = @body
                      AND mentions IS @mentions
+                     AND e.action IS @assignment AND e.check_in_unix IS @check_in
                      AND reply_to_seq IS @reply_to_seq
                      AND supersedes_seq IS @supersedes_seq) AS same_payload
-             FROM messages
+             FROM messages LEFT JOIN assignment_events e ON e.message_id = messages.id
              WHERE room_id = @room_id AND agent_id = @agent_id
                AND client_message_id = @client_message_id`,
           )
@@ -3480,6 +3673,8 @@ export class ChatStore {
             priority: opts.priority === true ? 1 : 0,
             body,
             mentions: mentionsJson,
+            assignment: opts.assignment ?? null,
+            check_in: opts.checkInUnix ?? null,
             reply_to_seq: replyToSeq,
             supersedes_seq: supersedesSeq,
             room_id: roomId,
@@ -3617,7 +3812,7 @@ export class ChatStore {
       }
       // Check the full audience inside the insert transaction. Exact retries
       // above still recover committed posts after a recipient has left.
-      if (opts.requirePresent) {
+      if (opts.requirePresent || opts.assignment === "assign") {
         const recipients = this.recipientStatus(roomId, mentions ?? [], 5);
         // A reply can add one more recipient beyond the 100 explicit tags.
         if (replyToAgent !== null && !mentions?.includes(replyToAgent)) {
@@ -3665,6 +3860,12 @@ export class ChatStore {
           supersedesSeq,
           clientMessageId,
         );
+      if (opts.assignment) {
+        this.recordAssignment(Number(info.lastInsertRowid), roomId, agentId, mentions,
+          replyToSeq, supersedesSeq, opts.assignment, opts.checkInUnix);
+      } else if (opts.checkInUnix !== undefined) {
+        throw new Error("check_in_unix requires an assignment action");
+      }
       if (bodyChunked) {
         insertMessageBodyChunks(
           this.db,
@@ -3788,6 +3989,8 @@ export class ChatStore {
       seq: r.seq,
       from: r.agent_id,
       format: r.format,
+      ...(r.assignment ? { assignment: r.assignment } : {}),
+      ...(r.check_in_unix != null ? { check_in_unix: r.check_in_unix } : {}),
       ...(r.priority > 0 ? { priority: true as const } : {}),
       content,
       to: r.mentions ? (safeParse(r.mentions) as string[]) : null,
@@ -6093,6 +6296,14 @@ export class ChatStore {
           )
           .get(roomId, keepLast - 1) as { seq: number };
         if (!force) {
+          const open = this.db.prepare(`
+            SELECT g.seq FROM assignment_events a JOIN messages g ON g.id = a.message_id
+            JOIN agents owner ON owner.id = g.agent_id
+            WHERE a.action = 'assign' AND g.room_id = ? AND g.seq < ? AND owner.retired_at IS NULL
+              AND (SELECT action FROM assignment_events WHERE assignment_id = a.message_id
+                   ORDER BY message_id DESC LIMIT 1) NOT IN ('accept','cancel') LIMIT 1
+          `).get(roomId, cutoff.seq) as { seq: number } | undefined;
+          if (open) throw new Error(`Pruning would delete open assignment ${open.seq}. Close it or keep more messages.`);
           // Refuse to delete a message that ANY member who did NOT author it has
           // not yet read. Members that left are included: soft leave preserves the
           // read position for resume, so their unread is real until they return.

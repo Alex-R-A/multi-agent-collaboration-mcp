@@ -33,6 +33,7 @@ import {
 } from "node:fs";
 import { z } from "zod";
 import {
+  ASSIGNMENT_ACTIONS,
   ChatStore,
   CHAT_REPORT_LIMITS,
   CHAT_REPORT_STATUSES,
@@ -49,6 +50,7 @@ import {
   MAX_PRUNE_OPERATION_ID_CHARS,
   MAX_RECIPIENT_IDS,
   MAX_SEARCH_ROOMS,
+  MAX_WAIT_ASSIGNMENTS,
   MIN_CATCH_UP_RESULT_BUDGET,
 } from "./db.js";
 import {
@@ -123,6 +125,8 @@ function pollerLaunch(
     room?: string;
     mentionsOnly?: boolean;
     includeMessages?: boolean;
+    assignmentSeqs?: number[];
+    allReports?: boolean;
     okIfRunning?: boolean;
     timeoutSec?: number;
     intervalSec?: number;
@@ -177,6 +181,8 @@ function pollerLaunch(
   if (opts.okIfRunning) args.push("--ok-if-running");
   if (opts.mentionsOnly) args.push("--mentions-only");
   if (opts.includeMessages) args.push("--include-messages");
+  if (opts.assignmentSeqs) args.push("--assignment-seqs", opts.assignmentSeqs.join(","));
+  if (opts.allReports) args.push("--all-reports");
   return {
     command: POLLER_COMMAND[0],
     args,
@@ -363,6 +369,8 @@ POSTING
 - recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
+- Optional delegation: post_message with assignment="assign" and one worker in to. Use the original assignment seq as reply_to_seq for every action. Workers can report directly, acknowledge, give progress with a next check_in_unix, flag blocked questions or answer request_status with status. Managers tag the worker in to for request_status, decision (resume), accept (close report) or cancel. Ordinary replies never change assignment state.
+- list_assignments recovers your commitments across joined rooms. needs_my_attention lists decisions, reviews, missed check-ins and requests. Use get_watcher_command with room and assignment_seqs for reports or exceptions. A quiet worker may still be working. Request status before considering reassignment.
 - priority:true marks an immutable high-signal checkpoint for priority-only catch-up. Use it sparingly; correct a priority post with a new priority post + supersedes_seq rather than mutating history.
 - claim/release_claim: atomic single-winner advisory locks with TTL expiry (a crashed holder cannot block forever). Claims are room-local by default. To coordinate one resource across rooms in this database, every claim, release, and listing must pass the same explicit shared_scope; scopes are never inferred from paths. A successful claim returns claim_id; live same-holder renewal preserves it, while release/reacquisition creates a new one. Pass that id to release_claim so an uncertain old release cannot delete a later tenure. Claims are mutual exclusion between cooperating writers; they neither fence writes nor prove an expired holder stopped writing.
 
@@ -1432,6 +1440,13 @@ server.server.setRequestHandler = ((
             return fail(`from_agents accepts at most ${MAX_RECIPIENT_IDS} ids`);
           }
         }
+        if (request.params.name === "get_watcher_command") {
+          const seqs = request.params.arguments?.assignment_seqs;
+          if (Array.isArray(seqs) && seqs.length > MAX_WAIT_ASSIGNMENTS) {
+            recordIssue("too_many_assignments", { tool: "get_watcher_command", field: "assignment_seqs" });
+            return fail(`assignment_seqs accepts at most ${MAX_WAIT_ASSIGNMENTS} assignments`);
+          }
+        }
         const result = await sdkHandler(request, extra);
         const text = result && "content" in result && Array.isArray(result.content)
           ? result.content[0]?.text : undefined;
@@ -1537,6 +1552,8 @@ const LIMITS = {
     my_mentions: 50,
     search_messages: 20,
     pending_work: 50,
+    list_assignments: 25,
+    needs_my_attention: 25,
     listings: 200,
   },
   metadata_caps_chars: {
@@ -2431,6 +2448,8 @@ type Draft = {
   isText: boolean;
   rejected: "stale_read" | "recipient_unavailable";
   require_present?: boolean;
+  assignment?: typeof ASSIGNMENT_ACTIONS[number];
+  check_in_unix?: number;
   requires_read_seq: boolean;
   to?: string[];
   reply_to_seq?: number;
@@ -2528,6 +2547,16 @@ server.registerTool(
       "`supersedes_seq` corrects your own post.",
     inputSchema: z.object({
       draft_id: z.string().uuid().optional().describe("Private retry pinned to the original room. Only recipient_unavailable allows correcting recipients."),
+      assignment: z.enum(ASSIGNMENT_ACTIONS).optional().describe(
+        "assign: one present worker in to. For all other actions reply_to_seq must be the original assignment seq. " +
+        "Worker: acknowledge, progress, blocked (needs decision), status (answer request_status), report (ready for review). " +
+        "Manager: include worker in to for request_status, decision (resume blocked work or request revisions), accept (close report), cancel. " +
+        "Use content for the actual instructions, question, status or evidence. Omit for ordinary chat.",
+      ),
+      check_in_unix: z.number().int().positive().optional().describe(
+        "Future Unix seconds for the next update on assign, acknowledge, progress, status, decision or request_status. " +
+        "Use what_time_is_it_right_now. Acknowledge keeps the initial time unless replaced. Other actions clear it unless renewed.",
+      ),
       require_present: z.boolean().optional().describe(
         "Check every to ID and reply author at send time. Reject the entire post for unknown, left or retired recipients. Idle members qualify. Requires a recipient.",
       ),
@@ -2665,6 +2694,8 @@ server.registerTool(
   async ({
     draft_id,
     require_present,
+    assignment,
+    check_in_unix,
     content,
     to,
     reply_to_seq,
@@ -2686,7 +2717,7 @@ server.registerTool(
         if (draft.requires_read_seq && if_last_read_seq === undefined) {
           return fail("This draft requires if_last_read_seq. Review the room with catch_up first.");
         }
-        if ((!correcting && suppliedRecipients) || [room, expected_room, priority, require_present,
+        if ((!correcting && suppliedRecipients) || [room, expected_room, priority, require_present, assignment, check_in_unix,
             supersedes_seq, client_message_id, crossed_preview_chars].some(v => v !== undefined)) {
           return fail(correcting ? "Use only draft_id, corrected to or reply_to_seq, if_last_read_seq and optional content."
             : "Use only draft_id, if_last_read_seq and optional revised content.");
@@ -2694,7 +2725,7 @@ server.registerTool(
         room = String(draft.roomId);
         to ??= draft.to;
         if (reply_to_seq === undefined) reply_to_seq = draft.reply_to_seq;
-        ({ require_present, supersedes_seq, priority, client_message_id } = draft);
+        ({ require_present, supersedes_seq, priority, client_message_id, assignment, check_in_unix } = draft);
       } else if (content === undefined) {
         return fail("Supply content or a draft_id.");
       }
@@ -2743,6 +2774,8 @@ server.registerTool(
         {
           ifLastReadSeq: if_last_read_seq ?? null,
           requirePresent: require_present,
+          assignment,
+          checkInUnix: check_in_unix,
           crossedPreviewChars: crossed_preview_chars,
           recipientActiveWithinMinutes: mentions ? 5 : undefined,
           priority: priority === true,
@@ -2768,7 +2801,7 @@ server.registerTool(
         const id = reuse && !suppliedRecipients && draft.rejected === res.rejected &&
           draft.requires_read_seq === requires_read_seq ? draft_id : saveDraft({
           agentId, roomId, body, isText, to, reply_to_seq: reply_to_seq ?? undefined, supersedes_seq, priority,
-          rejected: res.rejected, require_present, requires_read_seq, client_message_id,
+          rejected: res.rejected, require_present, requires_read_seq, client_message_id, assignment, check_in_unix,
           revised: res.rejected === "stale_read" ? revised ?? false : revised,
           expires: Date.now() + 3_600_000,
         });
@@ -2802,7 +2835,10 @@ server.registerTool(
         });
       }
       if (draft_id) drafts.delete(draft_id);
-      const revision = draft_id ? { draft_id, revised_after_stale_read: revised } : {};
+      const revision = {
+        ...(draft_id ? { draft_id, revised_after_stale_read: revised } : {}),
+        assignment, check_in_unix,
+      };
       if (res.deduplicated) {
         return ok({
           posted: true,
@@ -3489,6 +3525,36 @@ server.registerTool(
   },
 );
 
+for (const name of ["list_assignments", "needs_my_attention"] as const) {
+  const attention = name === "needs_my_attention";
+  server.registerTool(name, {
+    title: attention ? "Assignments needing my attention" : "List my assignments",
+    description: (attention
+      ? "Your tracked assignments needing action, including unanswered status requests, blockers, reports to review, missed updates and departures. "
+      : "Open assignments you sent or received, last action, read positions, next actor and check-in. " +
+        "Pass room to see all assignments there after rejoining. A new nickname cannot act as the old one. ") +
+      "Across current rooms unless room supplied. Previews may be cut. Use get_thread with room_id as room and assignment_seq as seq. " +
+      "Does not advance read markers. Pass next_after as after for the next page.",
+    inputSchema: z.object({
+      room: roomRef.optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      after: z.number().int().positive().optional(),
+      ...(!attention ? { include_closed: z.boolean().optional() } : {}),
+    }).strict(),
+  }, async ({ room, limit, after, include_closed }) => {
+    try {
+      touchSession();
+      const { agentId } = requirePersona();
+      const roomId = room === undefined ? undefined : resolveJoinedRoom(room).roomId;
+      return ok(store.listAssignments(agentId, {
+        room: roomId, limit, after, includeClosed: include_closed === true, attention,
+      }));
+    } catch (e) {
+      return failFrom(e);
+    }
+  });
+}
+
 server.registerTool(
   "pending_work",
   {
@@ -3553,6 +3619,7 @@ server.registerTool(
       "Returns a watcher command for YOU to run. No Codex thread metadata required. " +
       "For example, to watch mentions and replies in room 2 use get_watcher_command({room: 2, mentions_only: true}). " +
       "With mentions_only:true, include_messages:true can return directed messages on stdout. " +
+      "For assigned work use room and assignment_seqs instead to wait for reports or an exception. " +
       "Omit room to watch all joined rooms. This server does not run it. " +
       "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
       "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
@@ -3566,6 +3633,14 @@ server.registerTool(
           .describe(
             "Use room for a single joined room (numeric ID or name). Omit for all. room_id, rooms and all_rooms are invalid.",
           ),
+        assignment_seqs: z.array(z.number().int().positive()).min(1).max(MAX_WAIT_ASSIGNMENTS).optional().describe(
+          "Manager only. Original assignment seqs in one explicit room. Wait for any report, blocker, unread status answer, " +
+          "missed check-in, cancellation or worker departure. Ignores ordinary chat. Prints bounded previews on stdout, which may be logged. " +
+          "Incompatible with mentions_only and include_messages. No read marker changes.",
+        ),
+        all_reports: z.boolean().optional().describe(
+          "With assignment_seqs, wait for every selected report. Exceptions still wake immediately. Accepted reports count.",
+        ),
         mentions_only: z
           .boolean()
           .optional()
@@ -3609,9 +3684,13 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ room, mentions_only, include_messages, ok_if_running, timeout, interval }) => {
+  async ({ room, mentions_only, include_messages, assignment_seqs, all_reports, ok_if_running, timeout, interval }) => {
     try {
       touchSession();
+      if (assignment_seqs && (room === undefined || mentions_only || include_messages)) {
+        return fail("assignment_seqs requires one room without mentions_only or include_messages.");
+      }
+      if (all_reports && !assignment_seqs) return fail("all_reports requires assignment_seqs.");
       if (include_messages && !mentions_only) return fail("include_messages requires mentions_only:true.");
       const { agentId } = requirePersona();
       // Check the binding with one indexed primary-key lookup BEFORE handing out
@@ -3649,6 +3728,7 @@ server.registerTool(
               `every message in every room).`,
           );
         }
+        if (assignment_seqs) store.checkAssignmentWait(agentId, target.id, assignment_seqs);
         roomArg = String(target.id);
       } else {
         const memberships = store.roomMembershipCounts(agentId);
@@ -3670,6 +3750,8 @@ server.registerTool(
         room: roomArg,
         mentionsOnly: mentions_only,
         includeMessages: include_messages,
+        assignmentSeqs: assignment_seqs,
+        allReports: all_reports,
         okIfRunning: ok_if_running,
         timeoutSec: timeout,
         intervalSec: interval,
@@ -3685,7 +3767,8 @@ server.registerTool(
           "`poller_command.shell`. " +
           WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
           " Parse stdout has_updates. On a hit, " +
-          (include_messages ? "read messages if present, else use my_mentions. Call mark_read with a fresh operation_id and the last handled message_id in that room"
+          (assignment_seqs ? "inspect event and assignments. Resolve exceptions and remove finished seqs from future waits"
+            : include_messages ? "read messages if present, else use my_mentions. Call mark_read with a fresh operation_id and the last handled message_id in that room"
             : mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
           " before rearming. Rearm after a quiet deadline to continue. Check stderr on exit 2 before retrying.",
         exit_codes: {
@@ -4455,7 +4538,8 @@ server.registerTool(
     title: "Prune messages",
     description:
       "Delete the oldest messages in the active room, keeping the newest " +
-      "`keep_last` (kept seqs and future numbering unchanged). Destructive, " +
+      "`keep_last` (kept seqs and future numbering unchanged). Open assignments protect their original posts " +
+      "unless the manager retired or pruning is forced. Deletion ends tracking. Destructive, " +
       "not reversible. By default REFUSES (refused:true with " +
       "would_delete_unread/min_read_seq) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
