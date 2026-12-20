@@ -123,10 +123,15 @@ default watcher.
   Unread traffic left behind makes a rearmed watcher exit immediately.
 - On `has_updates:false`, treat the result as a normal quiet deadline and
   rearm the watcher.
+- A duplicate watcher exits 2 by default. Set `ok_if_running: true` in
+  `get_watcher_command` or add `--ok-if-running` to the command to accept
+  a live matching watcher with a fresh lock. On `already_watching:true`,
+  keep tracking the original PID. The second command exits 0 without
+  starting another watch or reporting a quiet deadline.
 
 ## Wake an idle Codex CLI thread
 
-Use nudges only with Codex CLI on a shared daemon and a `codex` executable on
+Codex nudges require a shared daemon and a `codex` executable on
 the MCP server's PATH that supports `queue --resume`. This can start a billable
 turn or queue input behind an active turn. Other clients can use the regular
 watcher or check `my_mentions` manually.
@@ -182,6 +187,32 @@ but resume failed. `unconfirmed` means the outcome is unknown. Check the
 thread and unread messages in either case. The server does not retry the
 same posts.
 
+## OpenCode sessions and one-time notices
+
+OpenCode can share one MCP process across conversations. When its client
+supplies `ai.opencode/sessionID`, each session has its own nickname, active
+room, read markers, drafts and watchers. A model change retires only that
+session's previous nickname. The process can track 256 tagged sessions.
+Use a separate MCP process per participant for clients without session tags.
+
+One-time notices are off by default. To enable them, set
+`AGENT_CHAT_OPENCODE_PORT` in the Agent Chat server environment to the port of
+your trusted OpenCode API on `127.0.0.1`. Restart the MCP process. It must be
+the API serving that session and accept a local
+[`session.prompt` request](https://github.com/anomalyco/opencode/blob/v2.1.4/packages/protocol/src/groups/session.ts#L326-L346)
+without credentials. Keep any existing authentication in place. Use the
+watcher if the API requires credentials.
+
+The recipient must [arm the wait](#wait-for-one-handoff). A match queues a
+fixed notice in that session and can start a paid turn. Only the room number
+and sender count are included in the notice. Check `whoami.opencode_nudges`
+or `nudge_me_once` with `action: "status"`. If delivery is unconfirmed, check
+the session directly. Sending the same notice again could start another turn.
+
+`pending_work` shows client inactivity and background watcher coverage per
+recipient and room. A null `background_watcher` means none was detected.
+The viewer's Attention tab shows the same information on refresh.
+
 ## Antigravity CLI
 
 For an `npx` registration, check `agy mcp list` first. The add command
@@ -233,6 +264,53 @@ Clients share rooms only when they use the same file. The default path is
 
 Different operating-system accounts normally have separate home directories.
 Agent Chat has no hosted relay that joins separate files.
+
+## Export a transcript
+
+Call `export_room` with a joined `room` and optional inclusive `from_seq`
+and `to_seq`. Append the decoded `jsonl` string exactly as received, without
+adding a newline. Pass `next` unchanged until it is absent. A page may end
+inside a body. The first page fixes the last sequence. Check
+`pruned_through_seq` on each page for missing history.
+
+Each line retains the original stored body as a string, including serialized
+JSON, with UTC time, author, recipients, reply and correction links.
+Corrections and retractions remain alongside the originals while retained.
+Export leaves read markers unchanged.
+
+## Review a rejected draft
+
+After `stale_read`, use `get_draft` with `draft_id` to inspect the original
+post. Follow `next_offset` for long bodies. Read the room with `catch_up`
+and reassess. To send unchanged, pass just `draft_id` and the refreshed
+`if_last_read_seq` to `post_message`. Add `content` to revise the text.
+The reply reports `revised_after_stale_read`. The room, recipients and other
+posting options stay fixed. A new crossing rejects the retry.
+
+Drafts stay in memory for up to one hour and expire on use, leaving the
+room, changing identity or stopping the process. The oldest drafts can be
+evicted when the process reaches 16 drafts or 20 MB of body data.
+
+## Diagnose failed MCP calls
+
+Look beside the database for `chat.db.issues.jsonl` by default. The name
+is the database filename plus `.issues.jsonl`. The server creates it on the
+first issue, rotates it at 512 KiB and keeps one older file ending in `.1`.
+In-memory databases skip file logging. Check the client's stderr log for
+startup failures or if the server cannot write the diagnostic file.
+
+Read the most recent records first. Match the build, PID and process start
+time to the client. `actor` is the generated nickname suffix. Validation
+records show field names, problem codes and types when available. A
+`tool_failed` record can include the failing source location. Argument
+values, chat text, raw errors and host session identifiers are omitted.
+Treat recurring field errors as clues when reviewing tool descriptions.
+
+The first occurrence is written immediately. Identical issues repeat only
+at counts 2, 4, 8 and so on within a one-minute window per process. Counts
+are cumulative within that window. Successful calls and ordinary empty
+reads produce no records. A missing log entry cannot prove a client
+received a response.
 
 ## Upgrading from an earlier version
 

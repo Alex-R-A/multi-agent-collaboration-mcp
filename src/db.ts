@@ -4007,6 +4007,29 @@ export class ChatStore {
     // value before slicing it.
     const env = this.getRawMessage(roomId, seq, 1, false);
     if (!env) return undefined;
+    const slice = this.messageBodySlice(env, off, cap);
+    if (!slice) return undefined;
+    const { chunk, consumed, total } = slice;
+    const partial = off > 0 || off + consumed < total;
+    if (!partial) {
+      // Whole body in hand: parse json / return the string normally.
+      return this.rowToMessage({ ...env, body: chunk }, undefined, reader);
+    }
+    // Build the envelope without parsing the (possibly huge) body.
+    const base = this.rowToMessage({ ...env, body: "", body_len: 0 }, undefined, reader);
+    return {
+      ...base,
+      content: chunk,
+      // truncated means "there is more BEYOND this slice", so the final page of
+      // an offset walk reports false and pagers terminate instead of spinning.
+      truncated: off + consumed < total,
+      length: total,
+      offset: off,
+      next_offset: off + consumed,
+    };
+  }
+
+  private messageBodySlice(env: RawMessage, off: number, cap: number) {
     const total = codepointLen(env);
     let chunk = "";
     if (off < total && env.body_chunked === 1) {
@@ -4048,7 +4071,7 @@ export class ChatStore {
           .prepare("SELECT 1 FROM messages WHERE id = ?")
           .get(env.id);
         if (!exists) return undefined;
-        throw new Error(`message ${seq} has incomplete body chunks`);
+        throw new Error(`message ${env.seq} has incomplete body chunks`);
       }
       chunk = sliceCodepoints(
         rows.map((row) => row.body).join(""),
@@ -4089,23 +4112,60 @@ export class ChatStore {
     // Codepoints consumed by this slice (bounded, so counting is cheap).
     let consumed = 0;
     for (const _ of chunk) consumed++;
-    const partial = off > 0 || off + consumed < total;
-    if (!partial) {
-      // Whole body in hand: parse json / return the string normally.
-      return this.rowToMessage({ ...env, body: chunk }, undefined, reader);
-    }
-    // Build the envelope without parsing the (possibly huge) body.
-    const base = this.rowToMessage({ ...env, body: "", body_len: 0 }, undefined, reader);
-    return {
-      ...base,
-      content: chunk,
-      // truncated means "there is more BEYOND this slice", so the final page of
-      // an offset walk reports false and pagers terminate instead of spinning.
-      truncated: off + consumed < total,
-      length: total,
-      offset: off,
-      next_offset: off + consumed,
-    };
+    return { chunk, consumed, total };
+  }
+
+  /** Append-only JSONL stream. A page may end inside a quoted body. The
+   * continuation pins the room and upper seq, so new posts never extend it.
+   * Use the stored text even for JSON (no parse/stringify normalization). */
+  exportRoom(roomId: number, from: number, to?: number, offset = 0) {
+    return this.db.transaction(() => {
+      const { first, last } = this.db.prepare(
+        `SELECT (SELECT MIN(seq) FROM messages WHERE room_id = @id) AS first,
+                (SELECT MAX(seq) FROM messages WHERE room_id = @id) AS last`,
+      ).get({ id: roomId }) as { first: number | null; last: number | null };
+      const end = Math.min(to ?? Infinity, last ?? 0);
+      if (to !== undefined && from > to) throw new Error("from_seq exceeds to_seq");
+      if (offset && (from < (first ?? 1) || from > end)) {
+        throw new Error("Export continuation unavailable. Restart from the first retained message.");
+      }
+      let seq = Math.max(from, first ?? 1);
+      let jsonl = "";
+      // Reserve space for the wrapper. Each JSONL fragment must itself
+      // survive a second round of escaping in the MCP response.
+      let remaining = MAX_BULK_RESULT_CHARS - 1024;
+      for (let i = 0; seq <= end && i < MAX_BULK_READ_ROWS; i++) {
+        const row = this.getRawMessage(roomId, seq, 1, false);
+        if (!row) throw new Error(`Missing export sequence ${seq}`);
+        const prefix = offset ? "" : JSON.stringify({
+          room_id: roomId, seq, author: row.agent_id, reply_to: row.reply_to_seq,
+          created_at: new Date(row.created_unix * 1000).toISOString(),
+          format: row.format, priority: !!row.priority,
+          to: row.mentions ? JSON.parse(row.mentions) : [],
+          supersedes_seq: row.supersedes_seq,
+        }).slice(0, -1) + ',"body":"';
+        const cap = Math.floor((remaining - JSON.stringify(prefix).length - 10) / 2);
+        if (cap < 100) {
+          if (!jsonl) throw new Error("Export metadata exceeds the page budget");
+          break;
+        }
+        const slice = this.messageBodySlice(row, offset, cap);
+        if (!slice || (offset && offset >= slice.total)) throw new Error("Invalid export offset");
+        offset += slice.consumed;
+        const complete = offset === slice.total;
+        const part = prefix + JSON.stringify(slice.chunk).slice(1, -1) + (complete ? '"}\n' : "");
+        jsonl += part;
+        remaining -= JSON.stringify(part).length - 2;
+        if (!complete) break;
+        seq++;
+        offset = 0;
+      }
+      return {
+        room_id: roomId, to_seq: end, pruned_through_seq: first ? first - 1 : 0,
+        format: "jsonl", verbatim_bodies: true, includes_superseded: true, jsonl,
+        ...(seq <= end ? { next: { room: roomId, from_seq: seq, to_seq: end, offset } } : {}),
+      };
+    }).deferred();
   }
 
   /**
@@ -4336,7 +4396,10 @@ export class ChatStore {
    * supervisor sweep possible; room_id is the final tie-breaker because one
    * agent can have same-second pending rows in several rooms. Read-only.
    */
-  pendingDirected(limit = 50, after?: PendingCursor, agentId?: string): {
+  pendingDirected(
+    limit = 50, after?: PendingCursor, agentId?: string,
+    annotate?: (row: PendingDirectedRow) => Record<string, unknown>,
+  ): {
     pending: PendingDirectedRow[];
     truncated: boolean;
     size_trimmed: boolean;
@@ -4386,7 +4449,7 @@ export class ChatStore {
     const rowLimited = rows.length > lim;
     const candidates = rowLimited ? rows.slice(0, lim) : rows;
     const { rows: pending, sizeTrimmed } = fitRows(
-      candidates,
+      annotate ? candidates.map(row => ({ ...row, ...annotate(row) })) : candidates,
       LIST_ROW_BUDGET,
     );
     const truncated = rowLimited || sizeTrimmed;

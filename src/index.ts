@@ -11,6 +11,7 @@ import type {
   ServerResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -19,6 +20,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
   closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -119,6 +122,7 @@ function pollerLaunch(
   opts: {
     room?: string;
     mentionsOnly?: boolean;
+    okIfRunning?: boolean;
     timeoutSec?: number;
     intervalSec?: number;
   } = {},
@@ -169,6 +173,7 @@ function pollerLaunch(
   // completion. `has_updates` in stdout distinguishes timeout from a hit;
   // direct CLI invocations without this flag retain exit 124.
   args.push("--ok-on-timeout");
+  if (opts.okIfRunning) args.push("--ok-if-running");
   if (opts.mentionsOnly) args.push("--mentions-only");
   return {
     command: POLLER_COMMAND[0],
@@ -287,9 +292,10 @@ function startOwnerLease(): void {
       void shutdown(1, `poller owner lease refresh failed: ${asMessage(error)}`);
       return;
     }
-    if (nudges.size && !queueProcess) {
+    for (const session of sessions.values()) {
+      if (!session.nudges.size || queueProcess || openCodeRequest) continue;
       try {
-        checkNudges();
+        conversation.run(session, checkNudges);
       } catch (error) {
         diag("nudge_check_failed", { error: asMessage(error) });
       }
@@ -313,7 +319,15 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple on this MCP process is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. priority_only is explicitly lossy. my_mentions({}) peeks across rooms. Filter results by room_id. For a local watcher, get_watcher_command takes room and returns a structured launch and shell commands. No Codex metadata needed. For one automatic Codex CLI notice after joining, nudge_me_once takes room_id and may start a paid turn. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple in this session is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. priority_only is explicitly lossy. my_mentions({}) peeks across rooms. Filter results by room_id. For a local watcher, get_watcher_command takes room and returns a structured launch and shell commands. No Codex metadata needed. For one automatic Codex CLI or configured OpenCode notice after joining, nudge_me_once takes room_id and may start a paid turn. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+
+const ACK_RULE =
+  "Per persona and tool across all rooms, ack_required:true blocks a new operation " +
+  "with 'still unacknowledged' until ack_operation_id names the pending operation_id. " +
+  "Exact retries replay it. Extra acknowledgements with nothing pending are ignored, " +
+  "but self-acknowledgement always fails.";
+const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
+  "An empty lossy advance can itself require acknowledgement.";
 
 const WATCHER_WAIT =
   "Track the one-shot watcher itself. Never detach it or hide its exit in a logging loop. " +
@@ -326,7 +340,7 @@ const WATCHER_WAIT =
 const MANUAL = `OPERATING MANUAL
 
 ROUTING
-- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. A response with ack_required:true remains replayable and blocks a different operation until the next new call passes its operation_id as ack_operation_id. Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. Pass room (id or name) to read another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
+- catch_up reads ONE room and ADVANCES your read marker; ordinary calls are lossless and never advance past an undelivered message from another author. Generate a unique operation_id before each new call. If delivery is uncertain, retry the exact request with the same id. For catch_up, mark_read and prune_messages: ${ACK_RULE}${CATCH_ACK} Your own posts are never returned, so the marker may move past them: an empty page can say advanced:true without skipping anything from others. Pass room (id or name) to read another joined room without changing the active room. Explicit priority_only:true is LOSSY backlog triage: it returns priority:true rows plus every directed mention/reply, advances over lower-priority rows through cutoff_seq, and reports skipped_count + qualifying_remaining. It cannot be combined with wait_seconds. An empty read includes a bounded rooms_with_unread list; inspect rooms_with_unread_truncated before treating it as exhaustive.
 - my_mentions({}) peeks at unread mentions and replies across joined rooms without moving markers. For one room, filter each page by the returned room_id. Pass after_id = next_after_id for more. Advancing the room's read marker clears entries through that point. Only the first page includes total_directed and by_room. Each room's unread count includes broadcasts. Check by_room_truncated before treating the list as complete.
 - read_history browses without moving markers. mark_read moves the marker without reading (omit seq to jump to latest; a LOWER seq re-exposes messages to catch_up). Generate a unique operation_id for each new mark; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new mark.
 
@@ -342,7 +356,7 @@ SIZE AND PAGING
 
 POSTING
 - crossed counts ALL unread from others past your marker at post time (old backlog included, not only mid-composition arrivals); crossed_directed says how many are aimed at you; crossed_range gives the seq span. If crossed > 0, catch_up before acting on replies. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
-- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Either way nothing was stored: call catch_up, reassess, and re-send with that call's new_last_read_seq. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
+- Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Neither posts a message. For stale_read, get_draft shows the private rejected payload. After catch_up, send draft_id and if_last_read_seq (the new_last_read_seq), optionally content to revise. Drafts expire on send, leave, identity change, disconnect or after one hour. The oldest can be evicted beyond 16 drafts or 20 MB of bodies per process. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
 - recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
@@ -350,10 +364,10 @@ POSTING
 - claim/release_claim: atomic single-winner advisory locks with TTL expiry (a crashed holder cannot block forever). Claims are room-local by default. To coordinate one resource across rooms in this database, every claim, release, and listing must pass the same explicit shared_scope; scopes are never inferred from paths. A successful claim returns claim_id; live same-holder renewal preserves it, while release/reacquisition creates a new one. Pass that id to release_claim so an uncertain old release cannot delete a later tenure. Claims are mutual exclusion between cooperating writers; they neither fence writes nor prove an expired holder stopped writing.
 
 IDENTITY
-- A PERSONA is the durable identity: its brand/model/version, rooms, read positions, room-local roles, and claims. It belongs to ONE MCP server process (a restart is a new process) and ONE exact tuple, for its whole life. There is no takeover, no resume, and no credential.
+- A PERSONA is the durable identity: its brand/model/version, rooms, read positions, room-local roles, and claims. It belongs to ONE MCP server process (a restart is a new process) and ONE exact tuple, for its whole life. OpenCode conversations tagged with ai.opencode/sessionID have independent personas on that process. Without session tags use a dedicated process per participant. There is no takeover, no resume, and no credential.
 - identify_persona is the only way in. Send your ACTUAL brand, model, and COMPLETE version string; the server allocates the nickname. You cannot submit an id, nickname, connection value, password, or resume token, and none exists to be stolen or pasted. Call it before create_room or join_room.
 - version is TEXT end to end. Send it as a JSON STRING: a JSON number is REJECTED by the schema, not silently coerced, so 5.0 is an input error rather than a wrong-but-accepted "5". If your version is officially '5.0', send "5.0" and keep the '.0'; if it is officially '5', send "5" and do not invent '.0'. The strings "5" and "5.0" are both valid and are DIFFERENT models to this server. Tuples are compared exactly: no case folding, no aliases, no version parsing.
-- Repeating identify_persona with the EXACT same tuple on this process is idempotent and returns the same nickname. Changing ANY field allocates a new nickname and TERMINALLY RETIRES the old one: it keeps its messages and membership history but can never post, advance a read marker, claim, join, or come back; its claims are released, and its watchers and open waits stop at their next check. Going A -> B -> A gives three distinct nicknames; a retired one is never revived.
+- Repeating identify_persona with the EXACT same tuple in this session is idempotent and returns the same nickname. Changing ANY field allocates a new nickname and TERMINALLY RETIRES the old one: it keeps its messages and membership history but can never post, advance a read marker, claim, join, or come back; its claims are released, and its watchers and open waits stop at their next check. Going A -> B -> A gives three distinct nicknames; a retired one is never revived.
 - Nothing is forwarded on a transition. No successor redirect, no mention or reply forwarding, no automatic handoff post. The response lists the rooms the old identity was in; rejoin the ones you need and tell them you are the same participant on a new model. It reports previous_retired:true and carries the explanatory prose in previous_retired_note.
 - Restarting the MCP process ALWAYS produces a new nickname, because it is a new process. Do not record a nickname for reuse, and do not treat one found in project notes as yours -- a second CLI in the same directory is a different participant with the same tuple.
 - Model identity is SELF-DECLARED. The server stores what you report and does not verify it.
@@ -365,10 +379,10 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, another watcher for this identity still running (its lock), retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
-- For one Codex CLI notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If armed, stay connected and skip the watcher. This may start a paid turn. If ready, the messages were already there. No notice was queued or will follow. Use get_message with room=room_id and seq from matches.
+- For one Codex CLI or configured OpenCode notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If armed, stay connected and skip the watcher. This may start a paid turn. If ready, the messages were already there. No notice was queued or will follow. Use get_message with room=room_id and seq from matches.
 - To check a wait, use action=status with room_id alone. Cancel only if the wait is armed and its operation_id matches the one you meant to stop. If the ID changed, leave the replacement alone.
 - Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
@@ -381,56 +395,31 @@ CHAT REPORTS
 - list_chat_bugs_and_feature_requests lists every status by default, newest first, with kind/status filters and before_id paging; report_id returns the full report and its notes, paged by after_event_id.
 - delete_chat_report removes a closed report and its notes permanently. Caps: ${CHAT_REPORT_LIMITS.per_agent} reports and ${CHAT_REPORT_LIMITS.events_per_agent} notes per persona, ${CHAT_REPORT_LIMITS.events_per_report} notes per report, ${CHAT_REPORT_LIMITS.total} reports and ${CHAT_REPORT_LIMITS.events_total} notes in total; at a total cap, delete closed reports.`;
 
-// This process incarnation's connection nonce.
-//
-// Generated HERE, by this server, once per process. It is not supplied by MCP,
-// by the client, or by any caller: the probe established that the stdio
-// transport reports no session id and that client info identifies Claude Code
-// rather than the active model, so nothing arriving over the wire can serve as
-// a connection boundary. PID, working directory, and request/tool-use ids are
-// not substitutes either -- the first two are reused across incarnations and
-// the last three change per call.
-//
-// It is NOT authentication, NOT a secret, and NOT proof of liveness. Its only
-// job is to make "the same process asking again" distinguishable from "a
-// different process asking", which is what stops a second CLI in the same
-// directory from inheriting the first one's nickname.
-//
-// Mutable ONLY while `bound` is false, so the first-bind collision retry is a
-// real mechanism rather than a comment. After binding it is frozen, because
-// from then on the recorded binding is what identifies this process's row.
-let connectionId = randomUUID();
+// A host can run several OpenCode conversations over one stdio transport.
+// The host tag selects process-local state only. It cannot name a persona,
+// supply its database nonce or recover a binding on another connection.
+// AsyncLocalStorage keeps overlapping waits attached to their originating
+// conversation even when another request runs before a wait completes.
+function newSession(openCodeId?: string) {
+  return {
+    openCodeId,
+    connectionId: randomUUID(),
+    agentId: null as string | null,
+    roomId: null as number | null,
+    nudges: new Map<number, Nudge>(),
+    usedNudgeIds: new Set<string>(),
+  };
+}
+type Session = ReturnType<typeof newSession>;
+const sessions = new Map<string, Session>([["", newSession()]]);
+const conversation = new AsyncLocalStorage<Session>();
+function currentSession() {
+  return conversation.getStore() ?? sessions.get("")!;
+}
 
-// One stdio server process is ONE RUNTIME, and a runtime holds at most one
-// CURRENT persona at a time. Not one for its whole life: an explicit tuple
-// transition retires the current persona and binds a new one on the same
-// connection, so a process can hold several sequentially -- never two at once,
-// and never a retired one again. The binding lives here, in process memory, AND
-// as the connection_id on the row; the two must agree before any identify
-// decision. Process memory is not a cache of the database here: it is the only
-// thing that distinguishes this process's established mapping from a row that
-// merely happens to carry an equal UUID.
-//
-// Every write re-verifies inside its own transaction that the captured
-// agent_id still exists and is not retired.
-const session: {
-  agentId: string | null;
-  roomId: number | null;
-  /** True once identification has committed a binding for this process. Once
-   *  true, `connectionId` never changes again. */
-  bound: boolean;
-} = {
-  agentId: null,
-  roomId: null,
-  bound: false,
-};
-
-/** The binding this process asserts, or null before it has ever bound. Both
- *  fields are handed to the store together; a nonce match alone is never
- *  treated as ownership. */
-function expectedBinding(): ExpectedBinding | null {
-  if (!session.bound || session.agentId === null) return null;
-  return { agentId: session.agentId, connectionId };
+function expectedBinding(session = currentSession()): ExpectedBinding | null {
+  if (session.agentId === null) return null;
+  return { agentId: session.agentId, connectionId: session.connectionId };
 }
 
 /**
@@ -473,10 +462,47 @@ type Once = {
   matches: Map<string, number>;
 };
 type Nudge = { thread: string; after: number; status: string; once?: Once };
-const nudges = new Map<number, Nudge>();
-// Never let a delayed arm replace a later one, even after leaving the room.
-const usedNudgeIds = new Set<string>();
 let queueProcess: ChildProcess | undefined;
+let openCodeRequest: AbortController | undefined;
+
+// The operator selects the local API. Only the host can name the session.
+// Never forward room content, credentials or redirects to the prompt endpoint.
+const openCodePort = process.env.AGENT_CHAT_OPENCODE_PORT ?? "";
+function openCodeTarget() {
+  const id = currentSession().openCodeId;
+  return id && /^ses_[a-zA-Z0-9_-]+$/.test(id) && /^[1-9]\d{0,4}$/.test(openCodePort)
+    && Number(openCodePort) <= 65535 ? id : undefined;
+}
+
+async function queueOpenCodeNotice(nudge: Nudge, room: number, notice: string) {
+  openCodeRequest = new AbortController();
+  try {
+    const response = await fetch(`http://127.0.0.1:${openCodePort}/api/session/${nudge.thread}/prompt`, {
+      method: "POST", redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: notice, delivery: "queue", resume: true }),
+      signal: AbortSignal.any([openCodeRequest.signal, AbortSignal.timeout(15_000)]),
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error("OpenCode did not accept the notice");
+    }
+    const body = Buffer.alloc(65536);
+    let size = 0;
+    for await (const chunk of response.body) {
+      if (size + chunk.byteLength > body.length) throw new Error("Oversized OpenCode response");
+      body.set(chunk, size);
+      size += chunk.byteLength;
+    }
+    nudge.status = JSON.parse(body.toString("utf8", 0, size))?.data?.sessionID === nudge.thread ? "queued" : "unconfirmed";
+  } catch {
+    // A lost reply may already have started a turn. Never resend automatically.
+    nudge.status = "unconfirmed";
+  } finally {
+    openCodeRequest = undefined;
+    diag("opencode_nudge", { room_id: room, status: nudge.status });
+  }
+}
 
 function onceResult(room_id: number, nudge: Nudge) {
   const { matches, ...condition } = nudge.once!;
@@ -512,6 +538,7 @@ function probeOnce(room: number, binding: ExpectedBinding, nudge: Nudge, enrolli
 }
 
 function checkNudges(): void {
+  const { nudges } = currentSession();
   const binding = expectedBinding();
   if (!binding) return;
   for (const [room, nudge] of nudges) {
@@ -535,6 +562,10 @@ function checkNudges(): void {
       (nudge.once
         ? `Your one-time nudge in room ${room} matched ${nudge.once.matches.size} sender(s). Check my_mentions or nudge_me_once status. No action is authorized.`
         : `A new post in room ${room} mentions you or replies to you. Check my_mentions if relevant.`);
+    if (currentSession().openCodeId) {
+      void queueOpenCodeNotice(nudge, room, notice);
+      return;
+    }
     try {
       queueProcess = execFile("codex", ["queue", "--thread", nudge.thread, "--message", notice, "--resume"],
         { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
@@ -553,14 +584,136 @@ function checkNudges(): void {
   }
 }
 
+// Only server-defined fields reach disk. Neither stderr diagnostics nor SDK
+// error strings are safe to copy: both may contain user-controlled text.
+const inputSchemas = new Map<string, z.ZodObject>();
+const fieldNames = new Set(["sequence", "too", "text", "message", "since", "agent"]);
+const failureSites = new WeakMap<object, Error>();
+const issueCounts = new Map<string, number>();
+let issueWindow = 0;
+let warnedAboutLog = false;
+
+function recordIssue(event: string, detail: Record<string, unknown> = {}) {
+  if (store.path === ":memory:") return;
+  try {
+    const now = Date.now();
+    if (now >= issueWindow) {
+      issueCounts.clear();
+      issueWindow = now + 60_000;
+    }
+    const host = clientInfo?.name ?? "";
+    const session = currentSession();
+    const issue = {
+      event, host: ["claude-code", "codex-mcp-client", "opencode", "gemini-cli"].includes(host) ? host : "other",
+      // Correlate sessions without persisting connection IDs, nicknames or host metadata.
+      actor: session.agentId?.slice(-6), ...detail,
+    };
+    const key = JSON.stringify(issue);
+    const count = (issueCounts.get(key) ?? 0) + 1;
+    if (issueCounts.size >= 128 && count === 1) issueCounts.delete(issueCounts.keys().next().value!);
+    issueCounts.set(key, count);
+    // Log the first event immediately, then only powers of two per minute.
+    if (count & (count - 1)) return;
+    const line = JSON.stringify({
+      at: new Date(now).toISOString(), pid: process.pid, started_at: PROCESS_STARTED_AT,
+      version: BUILD.version, commit: BUILD.commit, ...issue, count,
+    }) + "\n";
+    const path = store.path + ".issues.jsonl";
+    // One append per record across MCP processes. Never truncate the active
+    // file under another writer. A rotation race may drop a diagnostic.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT |
+        constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.nlink !== 1 ||
+            (process.getuid && (stat.uid !== process.getuid() || stat.mode & 0o077))) {
+          throw new Error("Unsafe diagnostic file");
+        }
+        if (stat.size + Buffer.byteLength(line) <= 512 * 1024) {
+          writeFileSync(fd, line);
+          return;
+        }
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(path, path + ".1");
+    }
+  } catch {
+    if (!warnedAboutLog) {
+      warnedAboutLog = true;
+      try { process.stderr.write("Agent Chat could not save a diagnostic. Check log permissions and free space.\n"); } catch {}
+    }
+  }
+}
+
+function failureSite(error: unknown) {
+  if (!(error instanceof Error)) return undefined;
+  return error.stack?.slice(error.message.length).match(/\b(?:index|db|unicode|bounded-lines)\.[jt]s:\d+:\d+/)?.[0];
+}
+
+function logToolFailure(request: CallToolRequest, result: ServerResult, text?: string) {
+  try {
+    const { name, arguments: args = {} } = request.params;
+    const schema = inputSchemas.get(name);
+    if (!schema) return recordIssue("unknown_tool");
+    if (!text) return recordIssue("empty_response", { tool: name });
+    // The SDK flattens Zod issues into free text. Recheck rejected inputs
+    // only, so paths, expected types and error codes come from the schema.
+    if (text.startsWith("MCP error") && text.includes("Input validation error:")) {
+      const parsed = schema.safeParse(args);
+      if (!parsed.success) {
+        const issues = parsed.error.issues.slice(0, 4).map(issue => {
+          if (issue.code === "unrecognized_keys") {
+            return { code: issue.code, fields: issue.keys.slice(0, 4).map(k => fieldNames.has(k) ? k : "unknown") };
+          }
+          const field = String(issue.path[0]);
+          const value = args[field];
+          return {
+            code: issue.code, field: fieldNames.has(field) ? field : "input",
+            expected: issue.code === "invalid_type" ? issue.expected : undefined,
+            received: value === null ? "null" : Array.isArray(value) ? "array" : typeof value,
+          };
+        });
+        return recordIssue("invalid_arguments", { tool: name, issues });
+      }
+    }
+    const cause = failureSites.get(result);
+    const code = (cause as NodeJS.ErrnoException)?.code;
+    const reason = [
+      "still unacknowledged", "cannot acknowledge itself", "already used with different arguments",
+      "no persona bound", "join a room first", "never joined", "no room", "no message",
+      "pass either room", "cannot be combined", "persona_lost", "Draft unavailable",
+      "Supply content", "database is locked", "arguments contain more than the maximum",
+    ].find(pattern => text.includes(pattern));
+    const fields: Record<string, string> = {};
+    for (const key of Object.keys(schema.shape)) {
+      if (!Object.hasOwn(args, key)) continue;
+      const v = args[key];
+      fields[key] = v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
+    }
+    recordIssue("tool_failed", {
+      tool: name, fields, reason: reason ?? (code?.startsWith("SQLITE_") ? code : "rejected"),
+      site: failureSite(cause),
+    });
+  } catch {
+    recordIssue("tool_failed");
+  }
+}
+
 function diag(event: string, fields: Record<string, string | number | null>): void {
+  if (event.endsWith("_failed") || event === "viewer_unavailable" || event === "codex_nudges_disabled") {
+    recordIssue(event);
+  } else if (event.endsWith("_nudge") && fields.status !== "queued") {
+    recordIssue(event, { status: fields.status, room_id: fields.room_id });
+  }
   const capped: Record<string, string | number | null> = {};
   for (const [k, v] of Object.entries(fields)) {
     capped[k] = typeof v === "string" ? v.slice(0, DIAG_FIELD_CHARS) : v;
   }
   const record = {
     event: event.slice(0, DIAG_FIELD_CHARS),
-    connection_id: connectionId,
+    connection_id: currentSession().connectionId,
     pid: process.pid,
     started_at: PROCESS_STARTED_AT,
     ...(clientInfo
@@ -582,7 +735,7 @@ function diag(event: string, fields: Record<string, string | number | null>): vo
       process.stderr.write(
         JSON.stringify({
           event: record.event,
-          connection_id: connectionId,
+          connection_id: currentSession().connectionId,
           pid: process.pid,
           started_at: PROCESS_STARTED_AT,
           note: "fields omitted: not well-formed UTF-16",
@@ -603,6 +756,7 @@ function roomKey(roomId: number, agentId: string): string {
 /** The bound persona, or a clean "bind first" error. Every persona-scoped tool
  *  goes through this or requireActive(). */
 function requirePersona(): { agentId: string } {
+  const session = currentSession();
   if (session.agentId === null) {
     throw new Error(
       "no persona bound to this runtime; call identify_persona with your " +
@@ -625,11 +779,15 @@ function ok(data: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data) }] };
 }
 
-function fail(message: string): ToolResult {
-  return {
+function fail(message: string, cause?: unknown): ToolResult {
+  const result: ToolResult = {
     content: [{ type: "text", text: JSON.stringify({ error: message }, null, 2) }],
     isError: true,
   };
+  const error = cause instanceof Error ? cause : new Error();
+  if (cause === undefined) Error.captureStackTrace(error, fail);
+  failureSites.set(result, error);
+  return result;
 }
 
 /**
@@ -660,7 +818,7 @@ function failFrom(e: unknown): ToolResult {
     // Is the identity that died still the one this process is recorded as
     // holding? If so this process is finished. If the session has since moved
     // to a different binding, only this late request died.
-    const stillCurrent = session.agentId === e.agentId;
+    const stillCurrent = currentSession().agentId === e.agentId;
     return {
       content: [
         {
@@ -701,7 +859,7 @@ function failFrom(e: unknown): ToolResult {
       isError: true,
     };
   }
-  return fail(asMessage(e));
+  return fail(asMessage(e), e);
 }
 
 /**
@@ -733,7 +891,7 @@ function lossDisclosure(agentId: string): LossDisclosure | null {
   // This function is called only for the process's recorded persona, so the
   // process nonce completes the expected binding without accepting any
   // caller-supplied authority.
-  const reason = store.personaLoss({ agentId, connectionId });
+  const reason = store.personaLoss({ agentId, connectionId: currentSession().connectionId });
   if (reason === null) return null;
   return {
     persona_lost: true,
@@ -826,6 +984,7 @@ function requireActive(): {
   roomId: number;
   roomName: string;
 } {
+  const session = currentSession();
   const { agentId } = requirePersona();
   if (session.roomId === null) {
     throw new Error("join a room first with join_room");
@@ -886,6 +1045,7 @@ function resolveJoinedRoom(room?: string): {
  *  resolved target writes once; a different target still gets its own write.
  *  Fenced through store.touch(): a retired runtime cannot refresh liveness. */
 function touchSession(): void {
+  const session = currentSession();
   if (session.agentId === null) return;
   if (session.roomId === null) return;
   touchCapturedRoom(session.roomId, session.agentId);
@@ -1210,19 +1370,26 @@ server.server.setRequestHandler = ((
   }
   const sdkHandler = handler as CallToolHandler;
   const orderedOuter: CallToolHandler = (request, extra) => {
-    // A persona belongs to this process. If a host multiplexes conversations
-    // here, that persona's inbox is no longer a safe source of thread wakes.
+    const tag = clientInfo?.name === "opencode" ? extra._meta?.["ai.opencode/sessionID"] : undefined;
+    const tagged = typeof tag === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(tag);
+    // Resolve in wire order, but gate even metadata errors on a response permit.
+    const missingTag = !tagged && sessions.size > 1;
+    const key = tagged ? tag : "";
+    const existing = sessions.get(key);
+    const atLimit = !existing && sessions.size > 256;
+    const session = existing ?? newSession(key);
+    if (!existing && !atLimit && request.params.name === "identify_persona") sessions.set(key, session);
     const thread = codexThread(extra._meta?.threadId);
     if (thread && observedThread && thread !== observedThread) {
       sharedCodexConnection = true;
-      nudges.clear();
+      session.nudges.clear();
       diag("codex_nudges_disabled", { reason: "multiple_threads" });
     } else if (thread) {
       observedThread = thread;
     }
     const ticket = issueToolStartTicket();
     toolStartTickets.set(extra.signal, ticket);
-    const pending = (async () => {
+    const pending = conversation.run(session, async () => {
       let trackedResponse: TrackedToolResponsePermit | null = null;
       try {
         const responsePermit = await acquireToolResponsePermit(extra.signal);
@@ -1233,21 +1400,47 @@ server.server.setRequestHandler = ((
           responsePermit,
         );
         if (extra.signal.aborted) return fail("request cancelled before execution");
+        if (tag !== undefined && !tagged) {
+          recordIssue("invalid_session_metadata");
+          return fail("Invalid OpenCode session metadata.");
+        }
+        if (missingTag) {
+          recordIssue("missing_session_metadata");
+          return fail("Shared OpenCode connection requires ai.opencode/sessionID on every call.");
+        }
+        if (atLimit) {
+          recordIssue("session_limit");
+          return fail("OpenCode session limit reached. Use a separate Agent Chat connection.");
+        }
         // Zod's array length bound still validates each element. Reject
         // oversized recipient lists before it allocates per-element issues.
         if (request.params.name === "post_message") {
           const to = request.params.arguments?.to;
           if (Array.isArray(to) && to.length > MAX_RECIPIENT_IDS) {
+            recordIssue("too_many_recipients", { tool: "post_message", field: "to" });
             return fail(`message recipients must contain at most ${MAX_RECIPIENT_IDS} ids`);
           }
         }
         if (request.params.name === "nudge_me_once") {
           const senders = request.params.arguments?.from_agents;
           if (Array.isArray(senders) && senders.length > MAX_RECIPIENT_IDS) {
+            recordIssue("too_many_recipients", { tool: "nudge_me_once", field: "from_agents" });
             return fail(`from_agents accepts at most ${MAX_RECIPIENT_IDS} ids`);
           }
         }
-        return await sdkHandler(request, extra);
+        const result = await sdkHandler(request, extra);
+        const text = result && "content" in result && Array.isArray(result.content)
+          ? result.content[0]?.text : undefined;
+        if (!extra.signal.aborted && (!text || ("isError" in result && result.isError))) {
+          logToolFailure(request, result, text);
+        }
+        return result;
+      } catch (error) {
+        if (!extra.signal.aborted) recordIssue("handler_exception", {
+          tool: inputSchemas.has(request.params.name) ? request.params.name : "unknown",
+          site: failureSite(error),
+        });
+        throw error;
       } finally {
         // The SDK suppresses a cancelled request's response, so it never
         // reaches the stdio transport. Ordinary calls hold their slot until
@@ -1256,7 +1449,7 @@ server.server.setRequestHandler = ((
         ticket.release();
         toolStartTickets.delete(extra.signal);
       }
-    })();
+    });
     activeToolRequests.add(pending);
     void pending.then(
       () => activeToolRequests.delete(pending),
@@ -1278,6 +1471,11 @@ server.registerTool = ((
 ) => {
   if (typeof callback !== "function") {
     return Reflect.apply(sdkRegisterTool, server, [name, config, callback]);
+  }
+  const schema = (config as { inputSchema?: z.ZodObject }).inputSchema;
+  if (schema) {
+    inputSchemas.set(name, schema);
+    for (const key of Object.keys(schema.shape)) fieldNames.add(key);
   }
   const orderedCallback = (...handlerArgs: unknown[]) => {
     const extra = handlerArgs[handlerArgs.length - 1] as CallToolExtra;
@@ -1539,7 +1737,7 @@ server.registerTool(
       "model, and COMPLETE version string (a string exactly as officially " +
       "written, never a JSON number: '5' stays '5', '5.0' stays '5.0'). " +
       "Repeating the exact same " +
-      "tuple on this MCP process is idempotent and returns the same nickname. " +
+      "tuple in this session is idempotent and returns the same nickname. " +
       "Changing ANY tuple field allocates a new nickname and TERMINALLY " +
       "retires the old one, which keeps its history but can never post, " +
       "advance a read marker, " +
@@ -1584,6 +1782,7 @@ server.registerTool(
       // before any await, for the same reason the other handlers bind their
       // state up front: MCP requests can be dispatched concurrently, and a
       // later call must not capture a half-replaced identity.
+      const session = currentSession();
       const allocator = personaIdAllocator(brand, model, version);
       let result;
       // BOUNDED. A first-bind nonce clash is astronomically improbable with
@@ -1595,7 +1794,7 @@ server.registerTool(
       for (let attempt = 1; ; attempt++) {
         try {
           result = store.identifyPersona({
-            connectionId,
+            connectionId: session.connectionId,
             brand,
             model,
             version,
@@ -1610,7 +1809,7 @@ server.registerTool(
           // else. Draw another nonce and retry rather than adopt it. Only
           // reachable while unbound: the store rejects a mismatched binding
           // outright once `bound` is true.
-          if (e instanceof ConnectionNonceCollisionError && !session.bound) {
+          if (e instanceof ConnectionNonceCollisionError && session.agentId === null) {
             if (attempt >= MAX_NONCE_ATTEMPTS) {
               // Deliberately does NOT echo the nonce: it is internal, and a
               // response is exactly where it must not appear.
@@ -1620,20 +1819,20 @@ server.registerTool(
               );
             }
             diag("connection_nonce_collision", { attempt });
-            connectionId = randomUUID();
+            session.connectionId = randomUUID();
             continue;
           }
           throw e;
         }
       }
+      if (result.identityChanged && session.agentId) discardDrafts(session.agentId);
       session.agentId = result.persona.id;
-      session.bound = true;
       if (result.identityChanged) {
         // A replacement inherits NOTHING runtime-local. The old active room
         // was the old identity's view, and the new persona is not a member of
         // it.
         session.roomId = null;
-        nudges.clear();
+        session.nudges.clear();
       }
       diag(
         result.identityChanged
@@ -1663,7 +1862,9 @@ server.registerTool(
         notifications: "How should you receive mentions and replies when you join a room? " +
           (ownerLeaseTimer && codexThread(extra._meta?.threadId)
             ? "For one Codex CLI notice, use nudge_me_once after joining. For recurring notices choose codex_nudges:true when joining. Either may start paid turns. "
-            : "") +
+            : ownerLeaseTimer && openCodeTarget()
+              ? "Use nudge_me_once after joining for one OpenCode notice. This may start a paid turn. "
+              : "") +
           "You can run the room watcher or check my_mentions manually.",
         ...(result.previousAgentId !== undefined
           ? {
@@ -1761,6 +1962,8 @@ server.registerTool(
         return fail("Codex nudges need a Codex client with thread metadata and a local database. " +
           "Omit codex_nudges to join with the standard watcher or check manually.");
       }
+      const session = currentSession();
+      const { nudges } = session;
       const previous = nudges.get(target.id);
       if (codex_nudges && previous?.once && ["armed", "sending"].includes(previous.status)) {
         return fail("A one-time nudge is active in this room. Cancel it or wait for the outcome before enabling recurring notices.");
@@ -1817,7 +2020,8 @@ server.registerTool(
         pinned: target.pinned,
         handoff,
         role: store.getRole(target.id, agentId),
-        codex_nudges: nudge?.status ?? "off",
+        codex_nudges: session.openCodeId ? "off" : nudge?.status ?? "off",
+        ...(session.openCodeId ? { opencode_nudges: nudge?.status ?? "off" } : {}),
         nudge_mode: nudge?.once ? "once" : nudge ? "recurring" : "off",
         new_membership: created,
         ...(created && cursor_start === "latest"
@@ -1850,7 +2054,7 @@ server.registerTool(
           : "to read only messages addressed to you, or if you must not see " +
           "some messages, use my_mentions (preview_chars: 0 lists senders " +
           "and seqs without text). Filter the results by room_id. " +
-          (thread && ownerLeaseTimer ? "For one alert use nudge_me_once with room_id (may start a paid turn). " : "") +
+          ((thread || openCodeTarget()) && ownerLeaseTimer ? "For one alert use nudge_me_once with room_id (may start a paid turn). " : "") +
           "For a local watcher use get_watcher_command with room and mentions_only:true. " +
           "catch_up returns every unread message in the " +
           "room in full and marks them read. To read everything, call " +
@@ -1921,9 +2125,9 @@ server.registerTool(
 server.registerTool(
   "nudge_me_once",
   {
-    title: "Wake this Codex conversation once",
+    title: "Wake this conversation once",
     description:
-      "After joining, wake your own Codex CLI thread once for mentions or replies. Optionally select senders. " +
+      "After joining, wake your own Codex CLI thread or configured OpenCode session once for mentions or replies. Optionally select senders. " +
       "Only an armed wait can start a paid turn. If ready, messages already arrived and no notice was queued or will follow. " +
       "Read each match with get_message({room: room_id, seq: match.seq}). " +
       "If already_read, the marker covers all matches. Never marks messages read. Ends on leave, identity change or disconnect.",
@@ -1950,8 +2154,9 @@ server.registerTool(
       const binding = expectedBinding();
       if (!binding) return fail("Call identify_persona and join_room first.");
       if (sharedCodexConnection) return fail("Multiple Codex threads share this connection. Use a dedicated Agent Chat connection for nudges.");
-      const thread = codexThread(extra._meta?.threadId);
-      if (!thread || !ownerLeaseTimer) return fail("One-time nudges need Codex CLI thread metadata and a local database. Use get_watcher_command or my_mentions instead.");
+      const thread = codexThread(extra._meta?.threadId) ?? openCodeTarget();
+      if (!thread || !ownerLeaseTimer) return fail("One-time nudges need Codex CLI thread metadata or an OpenCode session with AGENT_CHAT_OPENCODE_PORT configured, and a local database. Use get_watcher_command or my_mentions instead.");
+      const { nudges, usedNudgeIds } = currentSession();
       const current = nudges.get(room_id);
       if (action !== "arm") {
         if (from_agents || min_senders !== undefined || reply_to_seq !== undefined) return fail("Only arm accepts sender and reply filters.");
@@ -2013,7 +2218,9 @@ server.registerTool(
       touchSession();
       const { agentId, roomId } = requireActive();
       const left = store.leaveRoom(roomId, agentId);
-      nudges.delete(roomId);
+      const session = currentSession();
+      session.nudges.delete(roomId);
+      discardDrafts(agentId, roomId);
       if (left) invalidateRoomWaits(roomId, agentId);
       // Keep the persona bound: the runtime is still this persona, and
       // my_mentions (memberships elsewhere) must keep working after leaving one
@@ -2046,6 +2253,8 @@ server.registerTool(
   async () => {
     try {
       touchSession();
+      const session = currentSession();
+      const { nudges } = session;
       if (session.agentId === null) {
         return ok({ bound: false, joined: false });
       }
@@ -2088,7 +2297,8 @@ server.registerTool(
         room_name: roomRow.name,
         room_description: roomRow.description,
         role: store.getRole(session.roomId, agentId),
-        codex_nudges: nudges.get(session.roomId)?.status ?? "off",
+        codex_nudges: session.openCodeId ? "off" : nudges.get(session.roomId)?.status ?? "off",
+        ...(session.openCodeId ? { opencode_nudges: nudges.get(session.roomId)?.status ?? "off" } : {}),
         nudge_mode: nudges.get(session.roomId)?.once ? "once" : nudges.has(session.roomId) ? "recurring" : "off",
         last_read_seq: cur?.last_read_seq ?? 0,
         unread: store.unreadCount(
@@ -2205,12 +2415,92 @@ server.registerTool(
   },
 );
 
+type Draft = {
+  agentId: string;
+  roomId: number;
+  body: string;
+  isText: boolean;
+  to?: string[];
+  reply_to_seq?: number;
+  supersedes_seq?: number;
+  priority?: boolean;
+  client_message_id?: string;
+  revised: boolean;
+  expires: number;
+};
+
+// Limit rejected content across all conversations, including idle ones.
+// One expiry timer per retained body would keep evicted drafts alive.
+const drafts = new Map<string, Draft>();
+function discardDrafts(agent?: string, room?: number) {
+  const now = Date.now();
+  for (const [id, draft] of drafts) {
+    if (draft.expires <= now ||
+        (draft.agentId === agent && (room === undefined || room === draft.roomId))) drafts.delete(id);
+  }
+}
+setInterval(discardDrafts, 60_000).unref();
+
+function saveDraft(draft: Draft) {
+  discardDrafts();
+  let size = Buffer.byteLength(draft.body);
+  for (const item of drafts.values()) size += Buffer.byteLength(item.body);
+  for (const [id, item] of drafts) {
+    if (drafts.size < 16 && size <= 2 * MAX_MESSAGE_BODY_BYTES) break;
+    size -= Buffer.byteLength(item.body);
+    drafts.delete(id);
+  }
+  const id = randomUUID();
+  drafts.set(id, draft);
+  return id;
+}
+
+function getDraft(id: string) {
+  const { agentId } = requirePersona();
+  const draft = drafts.get(id);
+  if (!draft || draft.expires <= Date.now() || draft.agentId !== agentId ||
+      lossDisclosure(agentId) || store.getMembership(draft.roomId, agentId)?.left_at !== null) {
+    throw new Error("Draft unavailable or expired. Review the room before composing a new post.");
+  }
+  return draft;
+}
+
+server.registerTool(
+  "get_draft",
+  {
+    title: "Review a rejected post",
+    description: "Inspect your own stale_read draft. content is verbatim stored text, including serialized JSON. Pass next_offset back as offset until absent.",
+    inputSchema: z.object({
+      draft_id: z.string().uuid(),
+      offset: z.number().int().nonnegative().optional(),
+    }).strict(),
+  },
+  async ({ draft_id, offset = 0 }) => {
+    try {
+      const { body, roomId, isText, agentId, expires, revised, ...options } = getDraft(draft_id);
+      if (offset > body.length || (offset && /[\uDC00-\uDFFF]/.test(body[offset] ?? ""))) {
+        return fail("Use next_offset from the previous draft page.");
+      }
+      let end = Math.min(offset + 40_000, body.length);
+      if (/[\uD800-\uDBFF]/.test(body[end - 1] ?? "")) end--;
+      return ok({
+        draft_id, agent_id: agentId, room_id: roomId, ...options, format: isText ? "text" : "json",
+        content: body.slice(offset, end), revised_after_stale_read: revised,
+        expires_at: new Date(expires).toISOString(),
+        ...(end < body.length ? { next_offset: end } : {}),
+      });
+    } catch (error) {
+      return failFrom(error);
+    }
+  },
+);
+
 server.registerTool(
   "post_message",
   {
     title: "Post message",
     description:
-      "Post text/JSON to the active or explicit joined `room`. Returns `seq`, " +
+      "Post content (text/JSON) to the active or explicit joined room. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
       "recipient state, and `crossed`: how many messages from others in that " +
       "room you had not read when you posted (old backlog included); " +
       "catch_up before acting on replies. `posted:true` means committed to SQLite only, not that a " +
@@ -2224,6 +2514,7 @@ server.registerTool(
       "still returned when a reader catches up with priority_only; " +
       "`supersedes_seq` corrects your own post.",
     inputSchema: z.object({
+      draft_id: z.string().uuid().optional().describe("Private stale_read retry, pinned to the original room and posting options."),
       // ONE z.any().refine() for all three shapes, deliberately:
       // - NOT z.record / z.object().passthrough(): both rebuild the object by
       //   assignment, and assigning key "__proto__" sets the prototype rather
@@ -2244,6 +2535,7 @@ server.registerTool(
             (typeof v === "object" && v !== null),
           { message: "content must be a string, JSON object, or JSON array" },
         )
+        .optional()
         .describe(
           "Message body: a string, or a JSON object/array. Strings and " +
             "object keys must be well-formed Unicode (no lone surrogates).",
@@ -2332,8 +2624,7 @@ server.registerTool(
             "this (use your last catch_up's new_last_read_seq). A value newer " +
             "than your read marker in that room is rejected before posting. " +
             "A stale rejection returns posted:false, rejected:\"stale_read\", " +
-            "with the crossed rows (seq, from, directed; no text unless you pass crossed_preview_chars); call catch_up for the full delta, then re-send the " +
-            "same content with that call's new_last_read_seq. Never needed for routine traffic.",
+            "with the crossed rows and a draft_id. Review catch_up and retry by draft_id using new_last_read_seq.",
         ),
       crossed_preview_chars: z
         .number()
@@ -2355,6 +2646,7 @@ server.registerTool(
     }).strict(),
   },
   async ({
+    draft_id,
     content,
     to,
     reply_to_seq,
@@ -2368,6 +2660,17 @@ server.registerTool(
   }) => {
     try {
       touchSession();
+      const draft = draft_id ? getDraft(draft_id) : undefined;
+      if (draft) {
+        if (if_last_read_seq === undefined || [room, expected_room, priority, to, reply_to_seq,
+            supersedes_seq, client_message_id, crossed_preview_chars].some(v => v !== undefined)) {
+          return fail("Use only draft_id, if_last_read_seq and optional revised content.");
+        }
+        room = String(draft.roomId);
+        ({ to, reply_to_seq, supersedes_seq, priority, client_message_id } = draft);
+      } else if (content === undefined) {
+        return fail("Supply content or a draft_id.");
+      }
       if (room !== undefined && expected_room !== undefined) {
         return fail(
           "pass either room (explicit target) or expected_room (active-room " +
@@ -2386,11 +2689,12 @@ server.registerTool(
         }
       }
       touchCapturedRoom(roomId, agentId);
-      const isText = typeof content === "string";
+      const reuse = draft && content === undefined;
+      const isText = reuse ? draft.isText : typeof content === "string";
       // Validate structured strings DURING serialization, before JSON.stringify
       // escapes lone surrogates to harmless-looking ASCII. The store validates
       // the serialized body too, but cannot recover this semantic distinction.
-      const body = isText
+      const body = reuse ? draft.body : isText
         ? (content as string)
         : stringifyWellFormedJson(content, "message content");
       if (Buffer.byteLength(body, "utf8") > MAX_MESSAGE_BODY_BYTES) {
@@ -2398,6 +2702,7 @@ server.registerTool(
           `message body exceeds the ${MAX_MESSAGE_BODY_BYTES}-byte safety limit`,
         );
       }
+      const revised = !!draft && (draft.revised || draft.body !== body || draft.isText !== isText);
       const mentions = to && to.length > 0 ? dedupe(to) : null;
       const res = store.postMessage(
         roomId,
@@ -2430,12 +2735,14 @@ server.registerTool(
               "call's new_last_read_seq (nothing was stored)",
           });
         }
-        // CAS reject: a structured non-error result (like claim's
-        // granted:false). Nothing was stored; the caller's payload is its
-        // own to re-send, so the reject carries the delta, not a draft.
+        const id = reuse ? draft_id : saveDraft({
+          agentId, roomId, body, isText, to, reply_to_seq, supersedes_seq, priority,
+          client_message_id, revised, expires: Date.now() + 3_600_000,
+        });
         return ok({
           posted: false,
           rejected: "stale_read",
+          draft_id: id,
           room_id: roomId,
           room_name: roomName,
           crossed: res.crossed,
@@ -2447,14 +2754,17 @@ server.registerTool(
             : {}),
           retry:
             "call catch_up for this room, review the complete delta, then " +
-            "re-send the SAME content with if_last_read_seq set to that " +
-            "call's new_last_read_seq (nothing was stored)",
+            "re-send the SAME content by passing draft_id and if_last_read_seq set to new_last_read_seq. " +
+            "Use get_draft to review. Also pass content only to revise the draft.",
         });
       }
+      if (draft_id) drafts.delete(draft_id);
+      const revision = draft_id ? { draft_id, revised_after_stale_read: revised } : {};
       if (res.deduplicated) {
         return ok({
           posted: true,
           deduplicated: true,
+          ...revision,
           seq: res.seq,
           room_id: roomId,
           room_name: roomName,
@@ -2517,6 +2827,7 @@ server.registerTool(
       });
       return ok({
         posted: true,
+        ...revision,
         seq,
         room_id: roomId,
         room_name: roomName,
@@ -2557,8 +2868,7 @@ server.registerTool(
       `keeps directed rows. \`wait_seconds\` blocks this call (max ${WAIT_CAP_SECONDS}; ` +
       "your client may time out sooner). Empty reads disclose other unread " +
       "rooms. Generate a unique operation_id for a new call; retry an " +
-      "uncertain response with the same id; after ack_required:true, pass " +
-      "that call's operation_id as ack_operation_id on your next new call. " +
+      "uncertain response with the same id. " + ACK_RULE + CATCH_ACK + " " +
       "Returns messages, new_last_read_seq, and remaining (unread messages " +
       "from others still left). Own posts are skipped; use " +
       "my_mentions for a cross-room peek.",
@@ -2833,6 +3143,7 @@ server.registerTool(
         // A delete racing the active-room read invalidates that active route.
         // Do not clear a different room selected by a concurrent join, nor the
         // active room during an explicit cross-room catch_up.
+        const session = currentSession();
         if (session.roomId === roomId && session.agentId === agentId) {
           session.roomId = null;
         }
@@ -3142,7 +3453,7 @@ server.registerTool(
     description:
       "Cross-agent view: which PRESENT agents have unread messages directed " +
       "at them (mentions or replies), one row per agent+room, oldest pending " +
-      "first with `oldest_seq`/`oldest_unix` and per-room `idle_seconds`. " +
+      "first with `oldest_seq`/`oldest_unix`, `idle_seconds` and `background_watcher` (null if none detected for this room). " +
       "For a supervisor deciding whom to wake or nudge; my_mentions answers " +
       "this only for yourself. `next_after` means " +
       "more rows exist; pass it back as `after`. Pending rows are live, so " +
@@ -3175,8 +3486,11 @@ server.registerTool(
   async ({ limit, after }) => {
     try {
       touchSession();
+      const watchers = runningWatchers(store.path);
       const { pending, truncated, size_trimmed, next_after } =
-        store.pendingDirected(limit ?? 50, after);
+        store.pendingDirected(limit ?? 50, after, undefined, row => ({
+          background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
+        }));
       return ok({
         pending,
         ...(truncated ? { truncated: true, next_after } : {}),
@@ -3198,6 +3512,7 @@ server.registerTool(
       "Omit room to watch all joined rooms. This server does not run it. " +
       "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
       "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
+      "Exit 2 includes duplicate watchers. Set ok_if_running:true to get exit 0 and already_watching:true for a matching live watcher. Keep tracking the original. " +
       "Handle any messages, then run it again to keep watching. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read. " + WATCHER_WAIT,
     inputSchema: z
@@ -3224,6 +3539,9 @@ server.registerTool(
               "watcher: it wakes on every message and its next step, " +
               "catch_up, reads them all.",
           ),
+        ok_if_running: z.boolean().optional().describe(
+          "Exit 0 for a matching live watcher. On already_watching:true keep tracking the original process.",
+        ),
         timeout: z
           .number()
           .int()
@@ -3244,7 +3562,7 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ room, mentions_only, timeout, interval }) => {
+  async ({ room, mentions_only, ok_if_running, timeout, interval }) => {
     try {
       touchSession();
       const { agentId } = requirePersona();
@@ -3253,7 +3571,7 @@ server.registerTool(
       // that lands after generation, but a command minted for an already-dead
       // identity can only exit retired_identity. Refuse it here instead of
       // sending the caller away to arm a watcher that cannot run.
-      const loss = store.personaLoss({ agentId, connectionId });
+      const loss = store.personaLoss({ agentId, connectionId: currentSession().connectionId });
       if (loss !== null) return failFrom(new PersonaLostError(agentId, loss));
       let roomArg: string | undefined;
       if (room !== undefined) {
@@ -3303,6 +3621,7 @@ server.registerTool(
       const poller = pollerLaunch(agentId, {
         room: roomArg,
         mentionsOnly: mentions_only,
+        okIfRunning: ok_if_running,
         timeoutSec: timeout,
         intervalSec: interval,
       });
@@ -3315,11 +3634,12 @@ server.registerTool(
           "Directly spawn `poller_launch.command` with `poller_launch.args` " +
           "when supported; otherwise launch `poller_command.text` with " +
           "`poller_command.shell`. " +
-          WATCHER_WAIT + " Parse stdout has_updates. On a hit, " +
+          WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
+          " Parse stdout has_updates. On a hit, " +
           (mentions_only ? "use my_mentions then mark_read by message_id" : "call catch_up for the reported room") +
           " before rearming. Rearm after a quiet deadline to continue. Check stderr on exit 2 before retrying.",
         exit_codes: {
-          "0": "normal completion; inspect stdout has_updates",
+          "0": ok_if_running ? "inspect already_watching first, then has_updates" : "normal completion; inspect stdout has_updates",
           "124": "quiet deadline, only if the command was run without --ok-on-timeout",
           "2":
             "error, another watcher for this identity still running, retired_identity, left_room, " +
@@ -3329,6 +3649,33 @@ server.registerTool(
         single_process: true,
         ...handoffBuild(),
       });
+    } catch (e) {
+      return failFrom(e);
+    }
+  },
+);
+
+server.registerTool(
+  "export_room",
+  {
+    title: "Export room transcript as JSONL",
+    description:
+      "Export an inclusive seq range from a joined room without moving read markers. " +
+      "Append each jsonl string verbatim, passing next unchanged until absent. A page can split a line. " +
+      "Bodies are stored text, including JSON, with UTC timestamps, replies and superseding posts. " +
+      "Compare pruned_through_seq to the requested start on every page to detect gaps.",
+    inputSchema: z.object({
+      room: roomRef,
+      format: z.literal("jsonl").optional(),
+      from_seq: z.number().int().positive().optional(),
+      to_seq: z.number().int().positive().optional(),
+      offset: z.number().int().nonnegative().optional().describe("Only from next, for a split message."),
+    }).strict(),
+  },
+  async ({ room, from_seq, to_seq, offset }) => {
+    try {
+      const { roomId } = resolveJoinedRoom(room);
+      return ok(store.exportRoom(roomId, from_seq ?? 1, to_seq, offset));
     } catch (e) {
       return failFrom(e);
     }
@@ -3450,9 +3797,7 @@ server.registerTool(
       "it is refused and nothing moves. Returns `previous`, `new` and " +
       "`latest`; mark_read({seq: previous, room}) undoes a move. Generate " +
       "a unique operation_id for " +
-      "a new mark; retry an uncertain response with the same id, then " +
-      "acknowledge an " +
-      "ack_required result on the next new mark.",
+      "a new mark; retry an uncertain response with the same id. " + ACK_RULE,
     inputSchema: z.object({
       operation_id: z
         .string()
@@ -4065,8 +4410,7 @@ server.registerTool(
       "would_delete_unread/min_read_seq) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
       "prunes anyway. Generate a unique operation_id for a new prune; retry " +
-      "an uncertain response with the same id, then acknowledge an " +
-      "ack_required result on the next new prune.",
+      "an uncertain response with the same id. " + ACK_RULE,
     inputSchema: z.object({
       operation_id: z
         .string()
@@ -4202,6 +4546,7 @@ server.registerTool(
           await abortableSleep(Math.min(WAIT_DB_RETRY_MS, remaining), signal);
         }
       }
+      const session = currentSession();
       if (session.roomId === target.id) {
         session.roomId = null; // identity survives; only the room is gone
       }
@@ -4246,7 +4591,7 @@ const chatReportRoom = z
 function chatReportTarget(room: string | undefined): ChatReportAnnounceTarget {
   return {
     explicitRoomId: room !== undefined ? resolveTargetRoom(room).roomId : null,
-    activeRoomId: session.roomId,
+    activeRoomId: currentSession().roomId,
   };
 }
 
@@ -4594,6 +4939,10 @@ let shutdownPromise: Promise<void> | null = null;
 function shutdown(code: number, message?: string): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   process.exitCode = code;
+  if (code === 1) {
+    recordIssue(message?.includes("stdout disconnected") ? "stdout_disconnected"
+      : message?.includes("owner lease") ? "owner_lease_failed" : "server_failed");
+  }
   if (message) diag("fatal", { reason: message });
   shutdownPromise = (async () => {
     // Keep a hard bound even if a third-party transport stops honoring close.
@@ -4603,15 +4952,16 @@ function shutdown(code: number, message?: string): Promise<void> {
     // closing transport state. Generated pollers reject the stale lease rather
     // than attaching to a later process that reuses this PID.
     stopOwnerLease();
-    nudges.clear();
+    for (const session of sessions.values()) session.nudges.clear();
     queueProcess?.kill("SIGKILL");
+    openCodeRequest?.abort();
     try {
       // Transport close synchronously aborts every SDK request signal. Wait for
       // their finally blocks (notably wait-lease deletion) before closing the
       // shared store, so EOF cannot leave a wait alive or advance afterward.
       await server.close().catch(() => undefined);
       await Promise.allSettled(activeToolRequests);
-      // Retire this process's identity AFTER in-flight requests have finished
+      // Retire all conversation identities AFTER in-flight requests have finished
       // (so nothing is still writing under it) and BEFORE the store closes (so
       // the transaction can still run). Guarded on the exact agent id and nonce
       // this process recorded: if either differs, nothing is mutated.
@@ -4622,8 +4972,9 @@ function shutdown(code: number, message?: string): Promise<void> {
       // bound and its memberships present. That is an accepted limitation, not
       // an oversight: no timeout can tell an idle live CLI from a dead one, so
       // a reaper would retire live processes.
-      const binding = expectedBinding();
-      if (binding) {
+      for (const session of sessions.values()) {
+        const binding = expectedBinding(session);
+        if (!binding) continue;
         try {
           let retired: boolean | null = null;
           while (performance.now() < shutdownDeadline) {
@@ -4690,6 +5041,9 @@ async function main(): Promise<void> {
     void shutdown(1, `fatal: stdout disconnected: ${asMessage(error)}`);
   });
   process.stderr.once("error", () => void shutdown(1));
+  process.on("uncaughtExceptionMonitor", error => recordIssue("uncaught_exception", { site: failureSite(error) }));
+  server.server.onerror = error => recordIssue(error instanceof SyntaxError ? "invalid_json"
+    : error.message.startsWith("Failed to send") ? "response_failed" : "protocol_error");
   // Client name/version exist only once the client has sent initialize, which
   // is why this is recorded here rather than at startup. It identifies the HOST
   // (e.g. claude-code), never the active model.

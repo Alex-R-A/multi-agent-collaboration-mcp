@@ -33,6 +33,7 @@ type Args = {
   intervalSeconds: number;
   timeoutSeconds: number;
   timeoutOk: boolean;
+  okIfRunning: boolean;
 };
 
 type Hit = { room_id: number; room_name: string };
@@ -42,12 +43,14 @@ Usage:
   poller.js --agent <id> [--room <id|name>]
             [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only] [--interval <seconds>] [--timeout <seconds>]
-            [--ok-on-timeout]
+            [--ok-on-timeout] [--ok-if-running]
 
 The interval must be 5..3600 seconds (default 5). The timeout must be
 1..86400 seconds (default 1200). Exit 0 = work exists; with --ok-on-timeout,
 exit 0 also reports a quiet deadline as has_updates:false. Without it,
-timeout exits 124. Exit 2 = invalid arguments, duplicate watcher, DB error, or
+timeout exits 124. With --ok-if-running a fresh matching watcher reports
+already_watching:true and exits 0. Keep tracking the original watcher.
+Exit 2 = invalid arguments, duplicate watcher, DB error, or
 a terminal watcher state. Inspect stderr before re-arming:
   retired_identity      persona is terminally retired; it can never watch again
   left_room             persona left the scoped room
@@ -91,6 +94,7 @@ function parseArgs(argv: string[]): Args {
   let intervalSeconds = 5;
   let timeoutSeconds = 1200;
   let timeoutOk = false;
+  let okIfRunning = false;
 
   for (let i = 0; i < argv.length; i++) {
     let flag = argv[i];
@@ -134,6 +138,9 @@ function parseArgs(argv: string[]): Args {
     } else if (flag === "--ok-on-timeout") {
       if (inline !== undefined) argumentError(`${flag} takes no value`);
       timeoutOk = true;
+    } else if (flag === "--ok-if-running") {
+      if (inline !== undefined) argumentError(`${flag} takes no value`);
+      okIfRunning = true;
     } else if (flag === "--since") {
       argumentError(
         "--since is intentionally unsupported: a frozen baseline re-fires forever once crossed; every probe reads the current read marker instead",
@@ -162,6 +169,7 @@ function parseArgs(argv: string[]): Args {
     intervalSeconds,
     timeoutSeconds,
     timeoutOk,
+    okIfRunning,
   };
 }
 
@@ -333,7 +341,7 @@ type LockDescription = {
   owned: boolean;
 };
 
-function acquireLock(path: string, token: string, about: LockDescription): void {
+function acquireLock(path: string, token: string, about: LockDescription, okIfRunning: boolean) {
   try {
     const fd = openSync(path, "wx", 0o600);
     try {
@@ -355,10 +363,8 @@ function acquireLock(path: string, token: string, about: LockDescription): void 
     const retrySignal = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < LOCK_METADATA_READ_ATTEMPTS; attempt++) {
       try {
-        const metadata = readPrivateMetadata(path).value as {
-          pid?: unknown;
-          token?: unknown;
-        };
+        const { value, mtimeMs } = readPrivateMetadata(path);
+        const metadata = value as Record<string, unknown>;
         if (
           typeof metadata.pid === "number" &&
           Number.isSafeInteger(metadata.pid) &&
@@ -367,6 +373,14 @@ function acquireLock(path: string, token: string, about: LockDescription): void 
           metadata.token.length > 0
         ) {
           owner = metadata.pid;
+          const age = Date.now() - mtimeMs;
+          if (okIfRunning && age >= 0 && age <= 30_000 &&
+              Object.entries(about).every(([key, expected]) => metadata[key] === expected) &&
+              typeof metadata.started_unix === "number" && Number.isSafeInteger(metadata.started_unix) &&
+              metadata.started_unix > 0 && metadata.started_unix <= mtimeMs / 1000 + 1 &&
+              processIsAlive(owner)) {
+            return { already_watching: true, pid: owner, started_unix: metadata.started_unix };
+          }
           break;
         }
       } catch {}
@@ -532,18 +546,6 @@ try {
   const lockName =
     createHash("sha256").update(scopeKey).digest("hex") + ".lock";
   const lockPath = join(lockDir, lockName);
-  // Register before acquiring: a signal delivered immediately after the
-  // synchronous create still lets cleanup find the token-owned file.
-  lockPaths.push(lockPath);
-  acquireLock(lockPath, lockToken, {
-    // A hash, not the path: lock metadata is capped at 1 KiB, and a long
-    // database path must not make the lock unreadable to the next watcher.
-    db: createHash("sha256").update(path).digest("hex"),
-    agent: args.agent,
-    room_id: resolvedRoom?.id ?? null,
-    mentions_only: args.mentionsOnly,
-    owned: args.ownerPid !== undefined,
-  });
 
   const params: Record<string, string | number> = { agent: args.agent };
 
@@ -826,6 +828,26 @@ try {
       }
       return { room_id: row!.room_id, room_name: row!.room_name };
     };
+  }
+
+  // Check identity and membership before letting a duplicate report success.
+  // Register before acquiring: a signal delivered immediately after the
+  // synchronous create still lets cleanup find the token-owned file.
+  lockPaths.push(lockPath);
+  const duplicate = acquireLock(lockPath, lockToken, {
+    // A hash, not the path: lock metadata is capped at 1 KiB, and a long
+    // database path must not make the lock unreadable to the next watcher.
+    db: createHash("sha256").update(path).digest("hex"),
+    agent: args.agent,
+    room_id: resolvedRoom?.id ?? null,
+    mentions_only: args.mentionsOnly,
+    owned: args.ownerPid !== undefined,
+  }, args.okIfRunning);
+  if (duplicate) {
+    await new Promise<void>((done, reject) => {
+      process.stdout.write(JSON.stringify(duplicate) + "\n", error => error ? reject(error) : done());
+    });
+    terminate(0);
   }
 
   /**
