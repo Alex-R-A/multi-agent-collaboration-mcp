@@ -804,6 +804,7 @@ test("viewer records server failures without storing URLs or routine client erro
     writeFileSync(path, "not a database");
     const child = spawn(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
       env: { ...env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: "0" },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     try {
       const [chunk] = await once(child.stdout, "data");
@@ -817,8 +818,13 @@ test("viewer records server failures without storing URLs or routine client erro
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
         const done = once(child, "exit");
-        child.kill();
-        await done;
+        const fallback = setTimeout(() => child.kill("SIGKILL"), 3000);
+        try {
+          child.disconnect();
+          await done;
+        } finally {
+          clearTimeout(fallback);
+        }
       }
     }
   });

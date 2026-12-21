@@ -3818,7 +3818,7 @@ server.registerTool(
     description:
       "Cross-agent view: which PRESENT agents have unread messages directed " +
       "at them (mentions or replies), one row per agent+room, oldest pending " +
-      "first with oldest_seq, oldest_unix, oldest_unread_seconds, idle_seconds, watching (blocking wait), " +
+      "first by oldest_unix (chronological minimum). oldest_seq is the first unread directed sequence. oldest_seq_unix and oldest_unread_seconds describe that post. Includes idle_seconds, watching (blocking wait), " +
       "background_watcher and armed_nudge (filtered_once may exclude you, null means undetected). " +
       "Wait until the agreed check-in. Check identity and progress before escalation. For a Codex or Claude Code peer with no listener, see nudge_peer. my_mentions answers " +
       "this only for yourself. `next_after` means " +
@@ -3855,7 +3855,7 @@ server.registerTool(
       const watchers = runningWatchers(store.path);
       const { pending, truncated, size_trimmed, next_after } =
         store.pendingDirected(limit ?? 50, after, undefined, row => ({
-          oldest_unread_seconds: Math.max(0, Math.floor(Date.now() / 1000) - row.oldest_unix),
+          oldest_unread_seconds: Math.max(0, Math.floor(Date.now() / 1000) - row.oldest_seq_unix),
           armed_nudge: armedNudgeFor(watchers, row.agent_id, row.room_id),
           background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
         }));

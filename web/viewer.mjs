@@ -218,30 +218,47 @@ function listPendingAttention(limit, after = null) {
          OR (oldest_unix = @oldest_unix AND agent_id = @agent_id
              AND room_id > @room_id)`
     : "";
+  // A few unread memberships are cheaper to seek individually. When
+  // several lag, expand each candidate's recipients once per room.
+  const expand = d.prepare(
+    `SELECT 1 FROM memberships mb WHERE mb.left_at IS NULL
+       AND EXISTS (SELECT 1 FROM messages g INDEXED BY idx_messages_directed_candidates
+         WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq
+           AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL))
+     LIMIT 1 OFFSET 2`,
+  ).get();
   const rows = d
     .prepare(
       `WITH pending_rows AS (
          SELECT mb.agent_id AS agent_id, mb.room_id AS room_id, r.name AS room_name,
-                COUNT(*) AS directed_unread,
+                ${expand ? "COUNT(DISTINCT g.seq)" : "COUNT(*)"} AS directed_unread,
                 MIN(g.seq) AS oldest_seq,
                 MIN(unixepoch(g.created_at)) AS oldest_unix,
                 (unixepoch('now') - unixepoch(mb.last_seen)) AS idle_seconds,
                 mb.last_read_seq AS last_read_seq
-         FROM memberships mb
+         ${expand ? `FROM (SELECT room_id, MIN(last_read_seq) AS marker
+               FROM memberships WHERE left_at IS NULL GROUP BY room_id) lag
+         CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
+           ON g.room_id = lag.room_id AND g.seq > lag.marker
+          AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+         CROSS JOIN json_each(CASE WHEN g.reply_to_agent IS NULL THEN g.mentions
+             ELSE json_insert(COALESCE(g.mentions, '[]'), '$[#]', g.reply_to_agent) END) recipient
+         CROSS JOIN memberships mb ON mb.room_id = g.room_id AND mb.agent_id = recipient.value
+         JOIN rooms r ON r.id = mb.room_id
+         WHERE mb.left_at IS NULL AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id` : `FROM memberships mb
          JOIN rooms r ON r.id = mb.room_id
          CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
          WHERE mb.left_at IS NULL
-           AND g.room_id = mb.room_id
-           AND g.seq > mb.last_read_seq
-           AND g.agent_id != mb.agent_id
+           AND g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id
            AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
            AND (g.reply_to_agent = mb.agent_id OR EXISTS (
-             SELECT 1 FROM json_each(g.mentions) j
-             WHERE j.type = 'text' AND CAST(j.value AS TEXT) = mb.agent_id
-           ))
+             SELECT 1 FROM json_each(g.mentions) j WHERE j.value = mb.agent_id
+           ))`}
          GROUP BY mb.agent_id, mb.room_id
        )
-       SELECT * FROM pending_rows
+       SELECT p.*, (SELECT unixepoch(first.created_at) FROM messages first
+               WHERE first.room_id = p.room_id AND first.seq = p.oldest_seq) AS oldest_seq_unix
+       FROM pending_rows p
        ${cursorClause}
        ORDER BY oldest_unix ASC, agent_id ASC, room_id ASC
        LIMIT @limit`,
@@ -1074,20 +1091,28 @@ function searchMessages(roomId, q, limit) {
   // Fetch one MORE than asked (parity with the MCP search): a page of exactly
   // `limit` matches otherwise carried no "more exist" signal at all -- the
   // trimmed flag only fired on a byte cut.
-  const rank = d.prepare(
-    `SELECT g.id FROM messages_fts f JOIN messages g ON g.id = f.rowid
-     WHERE f.body MATCH ? AND g.room_id = ? ORDER BY rank, g.id LIMIT ?`,
-  );
   const preview = d.prepare(
     `SELECT ${MSG_COLS} FROM messages g LEFT JOIN agents a ON a.id = g.agent_id WHERE g.id = ?`,
   );
   const taken = d.transaction(() => {
+    const { lo, hi, span } = d.prepare(
+      `SELECT (SELECT id FROM messages WHERE room_id = ? ORDER BY id LIMIT 1) AS lo,
+              (SELECT id FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 1) AS hi,
+              (SELECT MAX(id) FROM messages) - (SELECT MIN(id) FROM messages) AS span`,
+    ).safeIntegers().get(roomId, roomId);
+    const range = lo !== null && (hi - lo) * 8n < span ? [lo, hi] : [];
+    const rank = d.prepare(
+      `SELECT g.id FROM messages_fts f CROSS JOIN messages g ON g.id = f.rowid
+       WHERE f.body MATCH ? AND g.room_id = ?
+       ${range.length ? "AND f.rowid BETWEEN ? AND ?" : ""}
+       ORDER BY rank, g.id LIMIT ?`,
+    );
     let ids;
     try {
-      ids = rank.all(q, roomId, limit + 1);
+      ids = rank.all(q, roomId, ...range, limit + 1);
     } catch (error) {
       if (error?.code !== "SQLITE_ERROR") throw error;
-      rank.get('"agentchatvalidftsprobe"', roomId, 1);
+      rank.get('"agentchatvalidftsprobe"', roomId, ...range, 1);
       return { bad_query: String(error.message || error) };
     }
     function* previews() {

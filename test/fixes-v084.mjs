@@ -529,7 +529,7 @@ await (async () => {
   const entryPlan = entrySql
     ? prepare
         .call(s.db, `EXPLAIN QUERY PLAN ${entrySql}`)
-        .all(0, "me", "me", "me", "me", 2)
+        .all(0, "[3,4,5]", "me", "me", "me", "me", 2)
     : [];
   const countPlan = countSql
     ? prepare

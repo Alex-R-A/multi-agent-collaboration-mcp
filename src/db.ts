@@ -795,6 +795,7 @@ type PendingDirectedRow = {
   room_name: string;
   directed_unread: number;
   oldest_seq: number;
+  oldest_seq_unix: number;
   oldest_unix: number;
   idle_seconds: number | null;
   last_read_seq: number;
@@ -1221,8 +1222,10 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
                   WHEN m.left_at IS NOT NULL THEN 'left' ELSE 'present' END AS manager_state,
              e.action, e.message_id, last.seq AS latest_seq, unixepoch(last.created_at) AS latest_unix,
              COALESCE(e.check_in_unix, CASE WHEN e.action = 'acknowledge' THEN a.check_in_unix END) AS check_in_unix
-      FROM assignment_events a
-      JOIN messages root ON root.id = a.message_id
+      FROM memberships me INDEXED BY idx_memberships_agent_present
+      CROSS JOIN messages root INDEXED BY idx_messages_directed_candidates
+        ON root.room_id = me.room_id AND (root.mentions IS NOT NULL OR root.reply_to_agent IS NOT NULL)
+      CROSS JOIN assignment_events a ON a.message_id = root.id
       JOIN rooms r ON r.id = root.room_id
       JOIN memberships w ON w.room_id = root.room_id AND w.agent_id = json_extract(root.mentions, '$[0]')
       JOIN memberships m ON m.room_id = root.room_id AND m.agent_id = root.agent_id
@@ -1233,11 +1236,10 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
       )
       JOIN messages last ON last.id = e.message_id
       WHERE a.action = 'assign' AND a.message_id > @after
-        AND EXISTS (SELECT 1 FROM memberships me WHERE me.room_id = root.room_id
-                    AND me.agent_id = @agent AND me.left_at IS NULL)
+        AND me.agent_id = @agent AND me.left_at IS NULL
         ${opts.room !== undefined && !opts.attention && !opts.seqs
           ? "" : "AND @agent IN (m.agent_id, w.agent_id)"}
-        ${opts.room === undefined ? "" : "AND root.room_id = @room"}
+        ${opts.room === undefined ? "" : "AND me.room_id = @room"}
         ${opts.seqs ? "AND root.seq IN (SELECT value FROM json_each(@seqs))" : ""}
         ${opts.includeClosed ? "" : "AND e.action NOT IN ('accept', 'cancel')"}
     ), todo AS (
@@ -1880,6 +1882,9 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS idx_messages_directed_candidates
         ON messages(room_id, seq)
         WHERE mentions IS NOT NULL OR reply_to_agent IS NOT NULL;
+      -- SQLite appends the integer primary key to this index. Seek the
+      -- first/last global id in a room without assuming seq follows id.
+      CREATE INDEX IF NOT EXISTS idx_messages_room_ids ON messages(room_id);
       -- my_mentions pages across rooms by the global message id. The room-first
       -- candidate index above cannot satisfy that order, so SQLite otherwise
       -- sorts the whole remaining directed inbox for every page.
@@ -4623,7 +4628,7 @@ export class ChatStore {
            SELECT CAST(value AS INTEGER)
            FROM json_each(@room_ids)
            WHERE type = 'integer'
-         )
+         ), pending_rows AS (
          SELECT mb.agent_id AS agent_id, mb.room_id AS room_id, r.name AS room_name,
                 COUNT(*) AS directed_unread,
                 MIN(g.seq) AS oldest_seq,
@@ -4646,7 +4651,10 @@ export class ChatStore {
              WHERE j.type = 'text' AND CAST(j.value AS TEXT) = mb.agent_id
            ))
          GROUP BY mb.agent_id, mb.room_id
-         ORDER BY oldest_unix ASC, room_id ASC`,
+         )
+         SELECT p.*, (SELECT unixepoch(first.created_at) FROM messages first
+               WHERE first.room_id = p.room_id AND first.seq = p.oldest_seq) AS oldest_seq_unix
+         FROM pending_rows p ORDER BY oldest_unix ASC, room_id ASC`,
       )
       .all({
         room_ids: JSON.stringify(roomIds),
@@ -4684,30 +4692,45 @@ export class ChatStore {
            OR (oldest_unix = @oldest_unix AND agent_id = @agent_id
                AND room_id > @room_id)`
       : "";
+    // A few unread memberships are cheaper to seek individually. When
+    // several lag, expand each candidate's recipients once per room.
+    const expand = agentId === undefined && this.db.prepare(
+      `SELECT 1 FROM memberships mb WHERE mb.left_at IS NULL
+         AND EXISTS (SELECT 1 FROM messages g INDEXED BY idx_messages_directed_candidates
+           WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq
+             AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL))
+       LIMIT 1 OFFSET 2`,
+    ).get();
     const statement = this.db.prepare(
       `WITH pending_rows AS (
          SELECT mb.agent_id AS agent_id, mb.room_id AS room_id, r.name AS room_name,
-                COUNT(*) AS directed_unread,
+                ${expand ? "COUNT(DISTINCT g.seq)" : "COUNT(*)"} AS directed_unread,
                 MIN(g.seq) AS oldest_seq,
                 MIN(unixepoch(g.created_at)) AS oldest_unix,
                 (unixepoch('now') - unixepoch(mb.last_seen)) AS idle_seconds,
                 mb.last_read_seq AS last_read_seq
-         FROM memberships mb
+         ${expand ? `FROM (SELECT room_id, MIN(last_read_seq) AS marker
+               FROM memberships WHERE left_at IS NULL GROUP BY room_id) lag
+         CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
+           ON g.room_id = lag.room_id AND g.seq > lag.marker
+          AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+         CROSS JOIN json_each(CASE WHEN g.reply_to_agent IS NULL THEN g.mentions
+             ELSE json_insert(COALESCE(g.mentions, '[]'), '$[#]', g.reply_to_agent) END) recipient
+         CROSS JOIN memberships mb ON mb.room_id = g.room_id AND mb.agent_id = recipient.value
+         JOIN rooms r ON r.id = mb.room_id
+         WHERE mb.left_at IS NULL AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id` : `FROM memberships mb
          JOIN rooms r ON r.id = mb.room_id
          CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
-         WHERE mb.left_at IS NULL
-           ${agentId === undefined ? "" : "AND mb.agent_id = @target_agent"}
-           AND g.room_id = mb.room_id
-           AND g.seq > mb.last_read_seq
-           AND g.agent_id != mb.agent_id
+         WHERE mb.left_at IS NULL ${agentId === undefined ? "" : "AND mb.agent_id = @target_agent"}
+           AND g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id
            AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
            AND (g.reply_to_agent = mb.agent_id OR EXISTS (
-             SELECT 1 FROM json_each(g.mentions) j
-             WHERE j.type = 'text' AND CAST(j.value AS TEXT) = mb.agent_id
-           ))
+             SELECT 1 FROM json_each(g.mentions) j WHERE j.value = mb.agent_id
+           ))`}
          GROUP BY mb.agent_id, mb.room_id
        )
-       SELECT p.*${annotate ? `, EXISTS(SELECT 1 FROM wait_leases wl
+       SELECT p.*, (SELECT unixepoch(first.created_at) FROM messages first
+               WHERE first.room_id = p.room_id AND first.seq = p.oldest_seq) AS oldest_seq_unix${annotate ? `, EXISTS(SELECT 1 FROM wait_leases wl
          WHERE wl.room_id = p.room_id AND wl.agent_id = p.agent_id
            AND wl.expires_at > datetime('now')) AS watching` : ""}
        FROM pending_rows p
@@ -5115,28 +5138,29 @@ export class ChatStore {
     truncated: boolean;
   } {
     const lim = Math.max(1, Math.floor(limit));
-    const excl = excludeRoomId !== undefined ? " AND g.room_id != ?" : "";
-    // Placeholders in SQL text order: the directedAt pair (SELECT), the
-    // membership join, the author exclusion, the optional room exclusion, then
-    // the LIMIT.
-    const params: (string | number)[] = [agentId, agentId, agentId, agentId];
-    if (excludeRoomId !== undefined) params.push(excludeRoomId);
-    params.push(lim + 1);
-    const rows = this.db
-      .prepare(
-        `SELECT g.room_id AS room_id, r.name AS name, COUNT(*) AS unread,
-                SUM(CASE WHEN ${directedAt("g")} THEN 1 ELSE 0 END) AS directed
-         FROM messages g
-         JOIN memberships mb ON mb.room_id = g.room_id
-              AND mb.agent_id = ? AND mb.left_at IS NULL
-         JOIN rooms r ON r.id = g.room_id
-         WHERE g.seq > mb.last_read_seq
-           AND g.agent_id != ?${excl}
-         GROUP BY g.room_id, r.name
-         ORDER BY directed DESC, unread DESC, g.room_id ASC
-         LIMIT ?`,
-      )
-      .all(...params) as {
+    return ChatStore.unreadByRoom(this.db, agentId, lim, excludeRoomId);
+  }
+
+  static unreadByRoom(db: Database.Database, agentId: string, lim: number, excludeRoomId?: number, mentionsOnly = false) {
+    // Skip quiet memberships with one index probe before counting. Only
+    // directed candidates need a JSON walk. Sort one row per active room.
+    const rows = db.prepare(
+      `WITH counts AS MATERIALIZED (
+         SELECT mb.room_id, r.name,
+           (SELECT COUNT(*) FROM messages g
+            WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id) AS unread,
+           (SELECT COUNT(*) FROM messages g INDEXED BY idx_messages_directed_candidates
+            WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id
+              AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+              AND ${directedAt("g")}) AS directed
+         FROM memberships mb JOIN rooms r ON r.id = mb.room_id
+         WHERE mb.agent_id = ? AND mb.left_at IS NULL
+           ${excludeRoomId === undefined ? "" : "AND mb.room_id != ?"}
+           AND EXISTS (SELECT 1 FROM messages z WHERE z.room_id = mb.room_id AND z.seq > mb.last_read_seq)
+       )
+       SELECT * FROM counts WHERE ${mentionsOnly ? "directed" : "unread"} > 0
+       ORDER BY directed DESC, unread DESC, room_id ASC LIMIT ?`,
+    ).all(agentId, agentId, agentId, ...(excludeRoomId === undefined ? [] : [excludeRoomId]), lim + 1) as {
       room_id: number;
       name: string;
       unread: number;
@@ -5601,6 +5625,17 @@ export class ChatStore {
       // Keep the candidate predicate in sync with directedAt and the two
       // partial directed indexes. It is redundant for results but required for
       // SQLite to prove the global paging index is eligible.
+      // Seek exact ids when the caller has few unread candidates, even if
+      // those rooms are interleaved with a busy unrelated room. Never walk
+      // back through a deep global cursor to assemble a large id list.
+      const ids = this.db.prepare(
+        `SELECT g.id FROM memberships mb
+         CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
+         WHERE mb.agent_id = ? AND mb.left_at IS NULL AND g.room_id = mb.room_id
+           AND g.seq > mb.last_read_seq AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+         LIMIT 65`,
+      ).pluck().all(agentId) as number[];
+      const sparse = ids.length < 65;
       const { rows: fetched, exhausted } = this.fetchBounded<
         RawMessage & { gid: number; room_id: number; room_name: string }
       >(
@@ -5609,7 +5644,8 @@ export class ChatStore {
            FROM messages g INDEXED BY idx_messages_directed_global
            LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
            JOIN rooms r ON r.id = g.room_id
-           WHERE g.id > ? AND g.agent_id != ?
+           WHERE g.id > ? ${sparse ? "AND g.id IN (SELECT value FROM json_each(?))" : ""}
+             AND g.agent_id != ?
              AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
              AND ${directedAt("g")}
              AND EXISTS (
@@ -5619,7 +5655,7 @@ export class ChatStore {
              )
            ORDER BY g.id ASC LIMIT ?`,
         ),
-        [afterId, agentId, agentId, agentId, agentId, limit + 1],
+        [afterId, ...(sparse ? [JSON.stringify(ids.filter(id => id > afterId))] : []), agentId, agentId, agentId, agentId, limit + 1],
         maxBytes,
       );
       const hasExtra = fetched.length > limit;
@@ -6156,17 +6192,29 @@ export class ChatStore {
       // query makes SQLite prepare every row in the LIMIT window before the JS
       // byte budget can stop iteration. The transaction keeps this id window
       // and the lazy row fetches on one read snapshot.
+      // Restrict FTS only when most of the global id range is outside
+      // the selected rooms. Wide bounds slow interleaved room searches.
+      // Keep SQLite integer bounds as bigints. FTS5 scans far more matches
+      // with floating-point parameters even under the same EXPLAIN plan.
+      const { lo, hi, span } = this.db.prepare(
+        `SELECT MIN((SELECT id FROM messages WHERE room_id = j.value ORDER BY id LIMIT 1)) AS lo,
+                MAX((SELECT id FROM messages WHERE room_id = j.value ORDER BY id DESC LIMIT 1)) AS hi,
+                (SELECT MAX(id) FROM messages) - (SELECT MIN(id) FROM messages) AS span
+         FROM json_each(?) j`,
+      ).safeIntegers().get(JSON.stringify(normalizedRoomIds)) as { lo: bigint | null; hi: bigint | null; span: bigint | null };
+      const range = lo !== null && hi !== null && span !== null && (hi - lo) * 8n < span ? [lo, hi] : [];
       const ranked = this.db
         .prepare(
           `SELECT g.id AS id
            FROM messages_fts f
-           JOIN messages g ON g.id = f.rowid
+           CROSS JOIN messages g ON g.id = f.rowid
            WHERE f.body MATCH ? AND g.room_id IN (${normalizedRoomIds
              .map(() => "?")
              .join(", ")})
+           ${range.length ? "AND f.rowid BETWEEN ? AND ?" : ""}
            ORDER BY rank, g.id LIMIT ? OFFSET ?`,
         )
-        .all(query, ...normalizedRoomIds, limit + 1, off) as { id: number }[];
+        .all(query, ...normalizedRoomIds, ...range, limit + 1, off) as { id: number }[];
       const hasExtra = ranked.length > limit;
       const pageIds = (hasExtra ? ranked.slice(0, limit) : ranked).map(
         (row) => row.id,

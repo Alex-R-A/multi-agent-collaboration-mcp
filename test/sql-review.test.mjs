@@ -138,6 +138,71 @@ test("claims and assignments validate direct limits and latest joins disclose tr
   });
 });
 
+test("personal tasks and mention cursors follow active rooms across unrelated global ids", () => {
+  fixture(({ s, room, a, b }) => {
+    const other = mkRoom(s, "other").id;
+    s.joinRoom(other, a);
+    const c = mkMember(s, other, "other-worker");
+    const task = (r, to) => s.postMessage(r, a, "task", "text", [to], null, null, { assignment: "assign" });
+    const first = task(room, b);
+    task(other, c);
+    s.joinRoom(other, b);
+    const second = task(other, b);
+    const third = task(room, b);
+    const page = s.listAssignments(b, { limit: 1 });
+    expect(page.next_after).toBe(first.id);
+    expect(s.listAssignments(b, { after: page.next_after, attention: true }).assignments
+      .map(r => r.assignment_id)).toEqual([second.id, third.id]);
+    expect(s.listAssignments(b, { room: other }).assignments).toHaveLength(2);
+    const mentions = s.myMentions(b, 1);
+    expect(mentions.next_after_id).toBe(first.id);
+    expect(s.myMentions(b, 10, undefined, undefined, first.id).messages.map(m => m.room_id))
+      .toEqual([other, room]);
+    s.leaveRoom(other, b);
+    expect(s.myMentions(b, 10).total_directed).toBe(2);
+    expect(s.listAssignments(b, {}).assignments.map(r => r.assignment_id)).toEqual([first.id, third.id]);
+  });
+});
+
+test("directed fanout deduplicates mentions and replies and pairs ages with the earliest sequence", () => {
+  fixture(({ s, room, a, b, post }) => {
+    const readers = Array.from({ length: 12 }, (_, i) => mkMember(s, room, "peer" + i));
+    const parent = post(b);
+    const first = post(a, "reply", [b], parent);
+    const last = post(a, "again", [b]);
+    s.db.prepare("UPDATE messages SET mentions = ?, created_at = '2024-01-01' WHERE seq = ?").run(JSON.stringify([b, b]), first);
+    s.db.prepare("UPDATE messages SET created_at = '2021-01-01' WHERE seq = ?").run(last);
+    const expected = { agent_id: b, directed_unread: 2, oldest_seq: first,
+      oldest_seq_unix: 1704067200, oldest_unix: 1609459200 };
+    expect(s.pendingDirected(1).pending).toMatchObject([expected]);
+    for (const reader of readers) s.markRead(room, reader, last);
+    expect(s.pendingDirected(1).pending).toMatchObject([expected]);
+    expect(s.pendingDirected(1, undefined, b).pending).toMatchObject([expected]);
+    expect(s.pendingDirectedForRooms(b, [room])).toMatchObject([expected]);
+    expect(s.unreadByRoom(b, 10, room).rooms).toEqual([]);
+  });
+});
+
+test("narrow and interleaved FTS windows keep global rank, ties and continuation order", () => {
+  fixture(({ s, room, a, post }) => {
+    post(a, "matching");
+    post(a, "matching");
+    const other = mkRoom(s, "other").id;
+    s.joinRoom(other, a);
+    for (let i = 0; i < 32; ++i) s.postMessage(other, a, "matching", "text", null, null, null);
+    const first = s.searchMessages(room, "matching", 1);
+    expect(first.matches.map(m => m.seq)).toEqual([1]);
+    expect(s.searchMessages(room, "matching", 1, first.next_offset, undefined, first.search_snapshot)
+      .matches.map(m => m.seq)).toEqual([2]);
+    expect(s.searchMessages(room, "absent", 1).matches).toEqual([]);
+    post(a, "matching");
+    expect(s.searchMessages(room, "matching", 5).matches.map(m => m.seq)).toEqual([1, 2, 3]);
+    expect(s.searchMessages([other, room], "matching", 3).matches.map(m => m.room_id)).toEqual([room, room, other]);
+    s.pruneMessages(room, a, 1, true);
+    expect(s.searchMessages(room, "matching", 5).matches.map(m => m.seq)).toEqual([3]);
+  });
+});
+
 test("prune chooses the earliest other reader, including ties and soft departures", () => {
   fixture(({ s, room, a, b, post }) => {
     const c = mkMember(s, room, "third");

@@ -271,7 +271,7 @@ const check = (n, c, x) => {
   const w1row = view.pending.find((p) => p.agent_id === "w1");
   check(
     "A4 oldest_seq points at the earliest pending directed message",
-    w1row.oldest_seq === first.seq,
+    w1row.oldest_seq === first.seq && w1row.oldest_seq_unix === 1577934245,
     w1row,
   );
   check(

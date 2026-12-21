@@ -649,7 +649,7 @@ if (process.platform !== "win32") {
   }
   const web = spawn("node", [join(ROOT, "web", "server.mjs")], {
     env: { ...process.env, AGENT_CHAT_DB: DB, AGENT_CHAT_VIEWER_PORT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   try {
     const port = await new Promise((res, rej) => {
@@ -694,9 +694,11 @@ if (process.platform !== "win32") {
     // The same-origin probe below must reach the marker write to get a 200, so a
     // participant has to be allocated through the web API first. Canonical
     // rejoin rejects the LLM author because only human identities may use it.
+    const { database_key } = await (await fetch(base + "/api/context")).json();
+    const headers = { "Content-Type": "application/json", "X-Agent-Chat-Database": database_key };
     const llmCollision = await fetch(`${base}/api/join`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ room: roomId, agent_id: "author" }),
     });
     check(
@@ -706,7 +708,7 @@ if (process.platform !== "win32") {
     );
     const wjoin = await fetch(`${base}/api/join`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         room: roomId,
         base_name: "reader",
@@ -721,7 +723,7 @@ if (process.platform !== "win32") {
     );
     const foreign = await fetch(`${base}/api/read`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: "http://localhost:9999" },
+      headers: { ...headers, Origin: "http://localhost:9999" },
       body: JSON.stringify({
         room: roomId,
         agent_id: webIdentity.agent_id,
@@ -731,7 +733,7 @@ if (process.platform !== "win32") {
     check("a DIFFERENT localhost port's Origin is rejected", foreign.status === 403, foreign.status);
     const same = await fetch(`${base}/api/read`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: base },
+      headers: { ...headers, Origin: base },
       body: JSON.stringify({
         room: roomId,
         agent_id: webIdentity.agent_id,
@@ -741,9 +743,14 @@ if (process.platform !== "win32") {
     check("the viewer's own exact origin is accepted", same.status === 200, same.status);
   } finally {
     if (web.exitCode === null && web.signalCode === null) {
-      const closed = new Promise((resolve) => web.once("close", resolve));
-      web.kill("SIGKILL");
-      await closed;
+      const exited = new Promise((resolve) => web.once("exit", resolve));
+      const fallback = setTimeout(() => web.kill("SIGKILL"), 3000);
+      try {
+        web.disconnect();
+        await exited;
+      } finally {
+        clearTimeout(fallback);
+      }
     }
     rmSync(dir, { recursive: true, force: true });
   }

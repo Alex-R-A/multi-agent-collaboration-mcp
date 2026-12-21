@@ -18,7 +18,7 @@ import { openDatabase } from "../web/sqlite-native.mjs";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { checkedDatabasePath, directedAt } from "./db.js";
+import { ChatStore, checkedDatabasePath, directedAt } from "./db.js";
 
 type Args = {
   room?: string;
@@ -206,36 +206,9 @@ try {
           | null = null;
         let roomsWithUpdatesTruncated = false;
         if (args.mentionsOnly ? unreadMentions > 0 : unread > 0) {
-          const mentionsHaving = args.mentionsOnly
-            ? " HAVING directed > 0"
-            : "";
-          const grouped = db
-            .prepare(
-              `SELECT g.room_id AS room_id, r.name AS name, COUNT(*) AS unread,
-                      SUM(CASE WHEN ${directedAt("g")} THEN 1 ELSE 0 END) AS directed
-               FROM messages g
-               JOIN memberships mb ON mb.room_id = g.room_id
-                    AND mb.agent_id = ? AND mb.left_at IS NULL
-               JOIN rooms r ON r.id = g.room_id
-               WHERE g.seq > mb.last_read_seq AND g.agent_id != ?
-               GROUP BY g.room_id, r.name
-               ${mentionsHaving}
-               ORDER BY directed DESC, unread DESC, g.room_id ASC
-               LIMIT 21`,
-            )
-            .all(agent, agent, agent, agent) as {
-              room_id: number;
-              name: string;
-              unread: number;
-              directed: number;
-            }[];
-          // The summary drives which rooms callers read next. Silently
-          // dropping its tail made firing rooms look quiet; in mentions-only
-          // mode, broadcast-only groups did not fire and must not appear.
-          roomsWithUpdatesTruncated = grouped.length > 20;
-          roomsWithUpdates = roomsWithUpdatesTruncated
-            ? grouped.slice(0, 20)
-            : grouped;
+          const page = ChatStore.unreadByRoom(db, agent, 20, undefined, args.mentionsOnly);
+          roomsWithUpdates = page.rooms;
+          roomsWithUpdatesTruncated = page.truncated;
         }
         return {
           rooms: memberships.present,

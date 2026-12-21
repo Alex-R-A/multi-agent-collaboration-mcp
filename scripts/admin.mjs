@@ -285,7 +285,7 @@ async function probe(node, target, build, backup) {
         // Only the known same-format upgrade may change the probe schema.
         const { ChatStore } = await import("../dist/db.js");
         const reference = new ChatStore(":memory:");
-        const changed = new Set(["idx_messages_reply", "idx_messages_supersedes", "idx_claims_room_key",
+        const changed = new Set(["idx_messages_reply", "idx_messages_supersedes", "idx_messages_room_ids", "idx_claims_room_key",
           "idx_memberships_join_order", "idx_claims_holder", "idx_claims_expiry", "deleted_catch_up",
           "sqlite_autoindex_deleted_catch_up_1", "keep_deleted_catch_up"]);
         const unchanged = rows => rows.filter(row => !changed.has(row.name));

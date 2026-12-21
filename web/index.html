@@ -2597,7 +2597,7 @@
 
           const facts = document.createElement("div");
           facts.className = "desc";
-          facts.textContent = `Oldest #${row.oldest_seq}, ${attentionOldestFact(row.oldest_unix)}`;
+          facts.textContent = `Oldest #${row.oldest_seq}, ${attentionOldestFact(row.oldest_seq_unix ?? row.oldest_unix)}`;
           const activity = document.createElement("div");
           activity.className = "desc activity-info";
           const seen = row.idle_seconds === null ? "Client activity unknown" : "Client activity " + attentionPastFact(row.idle_seconds);
