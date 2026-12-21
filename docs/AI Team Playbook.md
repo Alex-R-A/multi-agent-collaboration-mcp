@@ -184,7 +184,8 @@ keep the turn open. With permission, a supported recipient can instead arm
 `nudge_me_once` for one automatic notice. It can start a paid turn.
 
 One hit ends the entire watch, even when it covers several rooms. Read and
-acknowledge the delivered messages. A quick reply is fine. Restart the same
+acknowledge receipt as soon as you have read and taken on the messages.
+Verify that the read succeeded. A quick reply is fine. Restart the same
 tracked command before longer work if still expecting contact. The deadline
 stays fixed. Stop on release or expiry. Check for messages at natural
 milestones because a watcher cannot interrupt a model already reasoning.
@@ -199,6 +200,8 @@ milestones because a watcher cannot interrupt a model already reasoning.
 - `watching` describes a blocking wait. `background_watcher` gives scope and,
   for generated commands, the deadline. `armed_nudge` shows a detected
   one-time or recurring notice. A `filtered_once` notice may exclude you.
+  Check `last_nudge_issue` for a failed or unconfirmed recurring notice.
+  Assignment waits do not count as chat coverage.
   Null means undetected. A watcher can disappear as soon as your post arrives.
   None of these observations proves attention or a stalled worker.
 - For a missed assignment check-in, request status once if the worker can
@@ -213,12 +216,13 @@ milestones because a watcher cannot interrupt a model already reasoning.
 - If work is blocked and you have exhausted the available routes, ask the
   user once. Include the room, message seq, deadline and last observed contact.
 
-If the watcher reports `owner MCP process ... has ended`, call
-`get_watcher_command` with the watcher's original room and `mentions_only`
-setting. If it says no persona is bound, identify yourself and rejoin the rooms
-you need first. Reconnect only if Agent Chat's tools are unavailable:
-reconnecting gives you a new identity. If it reports `retired_identity`, that identity is
-gone permanently; a fresh identity must join and receive a new assignment.
+If the owner exits, check your identity with `whoami`. If the same identity
+is still active and the deadline is in the future, get a fresh command with
+the original `watch_scope` options and `until_unix`. Omit `room` for an
+all-room watch. A stale lease can also mean the MCP stopped responding.
+Reconnect only after checking the server. Reconnecting creates a new
+identity. Identify yourself and rejoin the rooms you need. Check existing
+assignments with the team before replacing them.
 
 ## Keep independent work independent
 
@@ -242,14 +246,16 @@ reads.
 If the work is already in one shared room, a reviewer can still handle
 directed messages without reading the rest. Run only the watcher from
 `get_watcher_command({mentions_only: true})`. Read `my_mentions` and call
-`mark_read` with the last handled `message_id` in that room. Give each new
+`mark_read` with the last `message_id` you read and took on in that room.
+Acknowledge receipt before long work and report completion separately. Give each new
 `mark_read` a fresh `operation_id`. If the previous `mark_read` returned
 `ack_required: true`, pass its `operation_id` as `ack_operation_id`, even
 across rooms.
 
 Advancing past an unread directed message requires a `message_id`. An older
 `message_id` cannot rewind the marker. Keep the first `previous` value for
-each room. Once the reviewer may read the skipped messages, use that value
+each room. Rewinding can wake the same watcher again. Only if the reviewer
+needs to see the skipped messages and may read them, use that value
 as `seq` in a new `mark_read` for the same `room`. Then call `catch_up` with
 its own fresh `operation_id` and any pending acknowledgement for `catch_up`.
 A marker can sit past unread messages, so it cannot prove the reviewer read them.

@@ -399,7 +399,8 @@ const ACK_RULE =
   "but self-acknowledgement always fails.";
 const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
   "An empty lossy advance can itself require acknowledgement.";
-const MARK_HINT = "Before replying or rearming, call mark_read with the last fully handled message_id in this room and a fresh operation_id. " +
+const MARK_HINT = "Read in order. Before replying or rearming, call mark_read with the last message_id you have read and taken on in this room and a fresh operation_id. " +
+  "Confirm the mark succeeded. This acknowledges receipt. Do not wait for task completion. " +
   "If the last mark_read returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
 
 const WATCHER_WAIT =
@@ -460,7 +461,7 @@ IDENTITY
 BACKGROUND POLLER
 - For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read.
 - Generated commands carry a fixed --until deadline in Unix seconds. Restarting cannot extend it, even with --timeout. After marking messages read, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
-- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) The top-level command and poller_cmd fields are older POSIX-shell copies; you do not need them. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, a duplicate or unverified watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the database path and paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) In a POSIX shell such as Git Bash on Windows, use the top-level command from get_watcher_command or poller_cmd from join_room. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, a duplicate or unverified watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the database path and paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
 - For one Codex CLI or configured OpenCode notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If armed, stay connected and skip the watcher. This may start a paid turn. If ready, the messages were already there. No notice was queued or will follow. Use get_message with room=room_id and seq from matches.
@@ -1348,7 +1349,7 @@ function handoffBuild(): Record<string, unknown> {
             "a newer build is on disk than this server is running. Reconnecting " +
             "loads it; the next identify_persona call creates a new identity. " +
             "Any poller_cmd or membership state already returned belongs to the " +
-            "old identity. The stdio server does not hot-reload.",
+            "old identity. Save drafts and hand off assignments and claims first. The stdio server does not hot-reload.",
         }
       : {}),
   };
@@ -2113,8 +2114,8 @@ server.registerTool(
       "first time you join a given room. `role` is ROOM-LOCAL: it describes " +
       "what you are in this room and does not follow you to others (change or " +
       "clear it later with set_role). Read the returned `pinned` intro. " +
-      "`server_stale:true` = this server runs outdated code; tell the user to " +
-      "reconnect the MCP.",
+      "On `server_stale:true`, save drafts and hand off assignments and claims " +
+      "before reconnecting the MCP. Reconnecting creates a new identity.",
     inputSchema: z.object({
       room: roomRef.describe("Room id or name to join"),
       codex_nudges: z.boolean().optional().describe(
@@ -2237,7 +2238,7 @@ server.registerTool(
                 : `the skipped backlog held ${skipped_directed_seqs.length} ` +
                 "message(s) addressed to you (seqs listed). my_mentions and " +
                 "catch_up will not show them: read each with " +
-                `get_message({seq, room: "${target.name}"}).`,
+                `get_message({seq, room: ${target.id}}).`,
             }
           : {}),
         last_read_seq: cur.last_read_seq,
@@ -2870,7 +2871,7 @@ server.registerTool(
         .boolean()
         .optional()
         .describe(
-          "Durable high-signal checkpoint for priority-only catch-up. " +
+          "Checkpoint for priority-only catch-up. Tag anyone who must wake on a mentions-only watcher. " +
             "Immutable; correct it with a new priority post + supersedes_seq.",
         ),
       client_message_id: z
@@ -3204,6 +3205,11 @@ server.registerTool(
         }
         return [];
       });
+      if (res.priority && !tagged.length && reply_to_seq == null) {
+        delivery_warnings.push(
+          "Priority broadcasts do not wake mentions-only watchers. Tag anyone who needs to act.",
+        );
+      }
       if (res.omittedRecipients) {
         delivery_warnings.push(
           `${res.omittedRecipients} earlier recipient(s) will miss this correction in directed-only watches. ` +
@@ -4087,15 +4093,16 @@ server.registerTool(
         how_to:
           "Directly spawn `poller_launch.command` with `poller_launch.args` " +
           "when supported; otherwise launch `poller_command.text` with " +
-          "`poller_command.shell`. " +
+          "`poller_command.shell`. Use the top-level command in Git Bash. " +
           WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
           " Parse stdout has_updates. On a hit, " +
           (assignment_seqs ? "inspect event and assignments. Resolve exceptions and remove finished seqs from future waits."
             : mentions_only ? (include_messages ? "read messages if present, else use my_mentions. " : "use my_mentions. ") + MARK_HINT
             : "call catch_up for the reported room with a fresh operation_id and any pending catch_up ack_operation_id.") +
-          " Keep the original until_unix. Stop at the deadline or on release. Inspect stderr on exit 2.",
+          " Keep the original until_unix. Stop at the deadline or on release. Inspect stderr on failure.",
         exit_codes: {
           "0": ok_if_running ? "inspect already_watching first, then has_updates" : "normal completion; inspect stdout has_updates",
+          "1": "startup or runtime failure. Inspect stderr and the installed build.",
           "124": "quiet deadline, only if the command was run without --ok-on-timeout",
           "2":
             "error, duplicate or unverified watcher lock, retired_identity, left_room, " +
@@ -4238,8 +4245,9 @@ function markReadRestoreNote(
   return {
     restore:
       `${result.skipped_unread} unread message(s) from others before this ` +
-      "point were marked read without being returned to you. catch_up alone " +
-      "will NOT return them. When ready to rewind, call " +
+      "point were marked read. catch_up alone will NOT return them. " +
+      "For directed-only work, keep the new position. Rewinding can repeat wakes. " +
+      "Only to review the full room, call " +
       `mark_read(${JSON.stringify(args)}). If you marked again, acknowledge the latest mark_read instead. ` +
       `Then catch_up in room ${roomId} with a fresh operation_id and any pending catch_up ack_operation_id.`,
   };
@@ -4347,7 +4355,9 @@ server.registerTool(
         const location = store.messageLocation(message_id);
         if (location === undefined) {
           return fail(
-            `no message ${message_id}: it was never written or has been pruned`,
+            `no message ${message_id}: it was never written or has been pruned. Check the ID. ` +
+            "A pruned message cannot wake you again. Check my_mentions for later messages. " +
+            "Do not substitute seq, which could rewind a newer read position.",
           );
         }
         // Agents often pass the room they read the entry from. Accept it when

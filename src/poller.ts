@@ -72,7 +72,7 @@ timeout exits 124. With --ok-if-running a fresh matching watcher reports
 already_watching:true and exits 0. Keep tracking the original watcher.
 --include-messages prints complete directed messages on stdout, which may
 be logged. Use my_mentions if the first message is too large. No automatic
-mark_read. Acknowledge the last handled message_id before rearming.
+mark_read. Acknowledge receipt in order before rearming, even if work continues.
 ${READ_ACK}
 --assignment-seqs requires --room. Wait for any selected report (or all
 with --all-reports), or a blocker, unread status answer, missed check-in,
@@ -1116,7 +1116,7 @@ try {
     // cannot jump past an omitted directed message.
     const batch = conn.prepare(
       `SELECT g.id AS message_id, g.seq, g.agent_id AS "from", unixepoch(g.created_at) AS unix,
-              g.format, g.reply_to_seq, g.supersedes_seq, g.priority,
+              g.format, g.mentions AS "to", g.reply_to_seq, g.supersedes_seq, g.priority,
               (SELECT MAX(s.seq) FROM messages s INDEXED BY idx_messages_supersedes
                WHERE s.room_id = g.room_id AND s.supersedes_seq = g.seq) AS superseded_by,
               e.action AS assignment, e.check_in_unix,
@@ -1132,13 +1132,13 @@ try {
       const hit = findRoom();
       if (!hit) return undefined;
       const rows = batch.all({ agent: args.agent, room_id: hit.room_id }) as
-        { content: string | null; priority: number; assignment: string | null;
+        { content: string | null; to: string | null; priority: number; assignment: string | null;
           check_in_unix: number | null; superseded_by: number | null }[];
       const messages = [];
       let remaining = 8192 - 2; // Serialized array, including brackets.
       for (const row of rows) {
         if (messages.length === 5 || row.content === null) break;
-        const message = { ...row, priority: !!row.priority,
+        const message = { ...row, to: row.to === null ? null : JSON.parse(row.to), priority: !!row.priority,
           superseded_by: row.superseded_by ?? undefined,
           assignment: row.assignment ?? undefined, check_in_unix: row.check_in_unix ?? undefined };
         remaining -= Buffer.byteLength(JSON.stringify(message)) + (messages.length ? 1 : 0);
@@ -1208,8 +1208,9 @@ try {
                 (hit.messages?.some(m => m.superseded_by)
                   ? "Do not act on a replaced message. Follow superseded_by with get_message in this room before acting. "
                   : "") +
-                "Call mark_read with the last fully handled message_id in this room. " +
-                "This also marks earlier broadcasts read. Keep previous to restore them." +
+                "Call mark_read with the last message_id read and taken on in this room. " +
+                "Confirm it succeeded before rearming. Acknowledge receipt before doing long work. " +
+                "This also marks earlier broadcasts read. Keep previous for deliberate rewinds." +
                 (hit.messages && hit.more_directed ? " More directed messages remain. Read them with my_mentions." : "")
               : args.mentionsOnly
               ? `A message directed at you is unread in room ${hit.room_id}. ` +
@@ -1217,11 +1218,11 @@ try {
                 "or stops falling (this returns EVERY unread message in the " +
                 "room, not only directed ones), or, to handle only directed " +
                 "messages, read them with my_mentions, then " +
-                "call mark_read with the last message_id you handled in " +
+                "call mark_read with the last message_id you read and took on in " +
                 "that room (reading with my_mentions does not clear the wake: " +
                 "until that mark_read, every new watcher exits at once for " +
-                "the same message). Keep the first `previous` value to restore " +
-                "skipped messages later with seq and room."
+                "the same message). Confirm receipt before long work. Keep the first " +
+                "`previous` value for deliberate rewinds only."
               : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
                 "stops falling (it returns every unread message in full; if " +
                 "you must not see some messages, use my_mentions and a " +

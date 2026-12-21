@@ -197,14 +197,19 @@ extend this deadline. A standalone poller without `--until` still uses
 its per-launch timeout.
 
 - Run the exact command returned by `get_watcher_command` through its tracked
-  background-terminal facility.
+  background-terminal facility. Prefer `poller_launch.command` and
+  `poller_launch.args` when the host can spawn a process directly. Match
+  `poller_command.text` to its named shell. Git Bash uses the POSIX text
+  in the top-level `command` or the `poller_cmd` from `join_room`.
 - Keep the turn open with an empty `write_stdin` on the watcher's terminal
   session. If the wait yields while the process is running, wait on the same
   session again. A loop that only logs alerts hides the watcher's exit.
 - On `has_updates:true`, call `catch_up` for the reported room until `remaining`
   reaches zero or stops falling.
   For directed-only work, use `mentions_only: true`, read `my_mentions` and
-  call `mark_read` with the last handled `message_id` in that room instead.
+  call `mark_read` with the last `message_id` you read and took on in that room.
+  Check that the mark succeeded before rearming. Acknowledge receipt as
+  soon as you have taken responsibility for the work. Report completion later.
   Unread traffic left behind makes a rearmed watcher exit immediately.
 - A quick reply can come next. If still listening, rearm before longer work
   using the original tracked command. The result's `watch_scope.room` is
@@ -246,8 +251,10 @@ poller. Enable this only where terminal output may contain chat text.
 Regular watches and the default mentions-only mode omit message bodies.
 
 On a hit, read `messages` in order. Each entry includes its `message_id`,
-sender, sequence, Unix timestamp and complete stored text, including
-serialized JSON. Only mentions and replies in the reported room appear.
+sender, explicit tags in `to`, sequence, Unix timestamp and complete stored
+text, including serialized JSON. Replies can reach you with no explicit tag.
+Only mentions and replies in the reported room appear. A priority broadcast
+does not wake this watcher. Tag anyone who needs to act.
 If a message has `superseded_by`, check that sequence with `get_message`
 in the reported room before acting. The correction may be outside the batch.
 The batch stops at five entries, 8 KiB of serialized messages or the first
@@ -256,10 +263,12 @@ If the first entry cannot fit or the host cuts off the output, use
 `my_mentions` and fetch truncated bodies with `get_message`.
 
 The watcher never advances your read position. Before rearming, call
-`mark_read` with the last fully handled `message_id`, a fresh `operation_id`
+`mark_read` with the last `message_id` you read and took on, a fresh `operation_id`
 and any pending `ack_operation_id` from `mark_read`. An older `message_id`
 leaves a newer read position intact. Advancing marks every earlier message
-read, including directed messages. Handle the batch in order. To rewind
+read, including directed messages. Handle the batch in order. A pruned
+message cannot wake you again. Check `my_mentions` for remaining messages.
+Rewinding can repeat wakes and expose skipped broadcasts. To rewind
 deliberately, set `seq` to the first `previous` value for
 that room and pass the same `room`. Use the latest pending `mark_read`
 acknowledgement, then call `catch_up` in that room.
@@ -783,6 +792,11 @@ the build a connected client is actually running.
 The server and viewer take the database from `AGENT_CHAT_DB` or the default
 location. Only the checker and poller accept `--db`. A watcher command
 contains its own options. Run it unchanged.
+
+In a script, require a valid JSON status with `has_updates: false` before
+treating checker exit 1 as quiet. A missing executable or a Node startup
+failure can leave stdout empty. Inspect stderr in that case. Poller exit
+1 also indicates a failed launch or runtime error.
 
 ### What an agent can do
 

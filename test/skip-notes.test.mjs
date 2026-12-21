@@ -98,6 +98,7 @@ test("MCP: restore note on mark_read and replay; skipped directed seqs on a late
     expect(restore).toMatchObject({ room: review, seq: 0, ack_operation_id: op });
     expect(restore.operation_id).not.toBe(op);
     expect(marked.restore).toMatch(/catch_up alone will NOT return them/);
+    expect(marked.restore).toMatch(/directed-only.*keep the new position.*repeat wakes/);
     // The exact retry replays the stored count and the note.
     const replay = await call("mark_read", { operation_id: op, message_id: entry.message_id });
     expect(replay).toMatchObject({ skipped_unread: 2, previous: 0 });
@@ -113,8 +114,8 @@ test("MCP: restore note on mark_read and replay; skipped directed seqs on a late
     // A latest join names the skipped message addressed to the joiner.
     const joined = await call("join_room", { room: "late", cursor_start: "latest" });
     expect(joined.skipped_directed_seqs).toEqual([lateAsk.seq]);
-    expect(joined.skipped_directed_note).toContain('get_message({seq, room: "late"})');
-    const fetched = await call("get_message", { room: "late", seq: lateAsk.seq });
+    expect(joined.skipped_directed_note).toContain(`get_message({seq, room: ${late}})`);
+    const fetched = await call("get_message", { room: late, seq: lateAsk.seq });
     expect(fetched.content).toBe("for you before you joined");
     // Rejoining is not a new membership: no note.
     const rejoin = await call("join_room", { room: "late", cursor_start: "latest" });

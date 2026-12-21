@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -48,6 +48,16 @@ it.each(Object.entries(pkg.bin))("%s handles help and version without starting a
     expect(invalid.stdout).toBe("");
   }
   expect(readdirSync(dir)).toEqual([]);
+});
+
+it("an incomplete checker installation fails instead of reporting a quiet exit", () => {
+  const dir = mkdtempSync(join(sandbox, "partial-"));
+  const command = join(dir, "check.mjs");
+  copyFileSync(CHECK, command);
+  const result = run(command, ["--agent", "test"], dir);
+  expect(result.status).toBe(2);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toMatch(/could not load Agent Chat.*installation/);
 });
 
 it.each([CHECK, POLLER])("rejects conflicting --db values before selecting a file in %s", command => {

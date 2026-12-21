@@ -744,6 +744,20 @@ test("rejected assignments preserve draft metadata, enforce roles and protect op
   });
 });
 
+test("only unaddressed priority posts warn about mentions-only delivery", async () => {
+  await fixture(async ({ a, post }) => {
+    const normal = await a("post_message", { content: "ordinary broadcast" });
+    expect(normal.delivery_warnings).toBeUndefined();
+    const priority = { content: "stop", priority: true };
+    expect((await a("post_message", priority)).delivery_warnings).toEqual([
+      expect.stringMatching(/do not wake mentions-only watchers/),
+    ]);
+    expect((await a("post_message", { ...priority, to: ["peer"] })).delivery_warnings).toBeUndefined();
+    const seq = post("question");
+    expect((await a("post_message", { ...priority, reply_to_seq: seq })).delivery_warnings).toBeUndefined();
+  });
+});
+
 test("inline watches return only directed rows in the oldest matching room until acknowledged", async () => {
   await fixture(async ({ a, room, other, agent, env, store, post }) => {
     const parent = (await a("post_message", { content: "parent must stay hidden" })).seq;
@@ -753,7 +767,7 @@ test("inline watches return only directed rows in the oldest matching room until
     const earlier = store.postMessage(other, "peer", "other room", "text", [agent], null, null);
     const reply = store.postMessage(room, "peer", "direct reply", "text", null, parent, null);
     const hidden = post("a different audience", ["somebody"]);
-    const direct = store.postMessage(room, "peer", '{"n": 1.00}', "json", [agent], hidden, null);
+    const direct = store.postMessage(room, "peer", '{"n": 1.00}', "json", [agent, "reviewer"], hidden, null);
     const launch = async options => (await a("get_watcher_command", { timeout: 1, ...options })).poller_launch;
     const run = command => {
       const r = spawnSync(command.command, command.args, { env, encoding: "utf8", timeout: 3500 });
@@ -773,9 +787,10 @@ test("inline watches return only directed rows in the oldest matching room until
     const scoped = await launch({ ...options, room });
     const hit = run(scoped);
     expect(hit).toMatchObject({ has_updates: true, room_id: room, more_directed: false, messages: [
-      { message_id: reply.id, seq: reply.seq, from: "peer", content: "direct reply", reply_to_seq: parent, unix: expect.any(Number) },
-      { message_id: direct.id, seq: direct.seq, format: "json", content: '{"n": 1.00}' },
+      { message_id: reply.id, seq: reply.seq, from: "peer", to: null, content: "direct reply", reply_to_seq: parent, unix: expect.any(Number) },
+      { message_id: direct.id, seq: direct.seq, to: [agent, "reviewer"], format: "json", content: '{"n": 1.00}' },
     ] });
+    expect(hit.next).toMatch(/Confirm it succeeded before rearming.*receipt before doing long work/);
     expect(JSON.stringify(hit)).not.toMatch(/unrelated|different audience|parent must stay hidden|other room/);
     expect(store.getCursor(room, agent).last_read_seq).toBe(parent);
     expect(run(scoped).messages).toEqual(hit.messages);
@@ -783,6 +798,24 @@ test("inline watches return only directed rows in the oldest matching room until
     await a("mark_read", { operation_id: "handled", message_id: hit.messages.at(-1).message_id });
     expect(run(scoped).messages.map(m => m.seq)).toEqual([later]);
     expect(store.getCursor(other, agent).last_read_seq).toBe(0);
+  });
+});
+
+test("a pruned watcher hit gives recovery guidance without rewinding a later read", async () => {
+  await fixture(async ({ a, room, agent, store, post, env }) => {
+    post("first", [agent]);
+    const watch = await a("get_watcher_command", { room, mentions_only: true, include_messages: true, timeout: 1 });
+    expect(watch.exit_codes["1"]).toMatch(/failure/);
+    expect(watch.how_to).toContain("top-level command in Git Bash");
+    const { command, args } = watch.poller_launch;
+    const result = spawnSync(command, args, { env, encoding: "utf8", timeout: 3500 });
+    expect(result.status, result.stderr).toBe(0);
+    const message_id = JSON.parse(result.stdout).messages[0].message_id;
+    const later = post("second", [agent]);
+    await a("catch_up", { operation_id: "newer" });
+    await a("prune_messages", { expected_room: room, operation_id: "prune", keep_last: 1, force: true });
+    await a("mark_read", { operation_id: "old", message_id }, /pruned.*my_mentions.*Do not substitute seq/);
+    expect(store.getCursor(room, agent).last_read_seq).toBe(later);
   });
 });
 

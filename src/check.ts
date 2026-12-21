@@ -14,12 +14,9 @@
 // process asks. It still refuses an explicitly named identity that is unknown
 // or terminally retired, because there is no meaningful answer for those. The
 // watcher that speaks FOR a process is poller.ts.
-import { openDatabase } from "../web/sqlite-native.mjs";
-import { checkLaunchArgs } from "../web/config.mjs";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { ChatStore, checkedDatabasePath, directedAt } from "./db.js";
 
 type Args = {
   room?: string;
@@ -132,6 +129,10 @@ function resolveDbPath(override?: string): string {
   return join(homedir(), ".agent-chat-mcp", "chat.db");
 }
 
+// An incomplete installation must not look like the quiet exit code (1).
+const [{ checkLaunchArgs }, { openDatabase }, { ChatStore, checkedDatabasePath, directedAt }] =
+  await Promise.all([import("../web/config.mjs"), import("../web/sqlite-native.mjs"), import("./db.js")])
+    .catch((error: unknown) => fail(`could not load Agent Chat. Check the installation. ${error instanceof Error ? error.message : String(error)}`));
 checkLaunchArgs();
 const args = parseArgs(process.argv.slice(2));
 if (!args.room && !args.agent) {
