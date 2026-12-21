@@ -15,6 +15,8 @@ const TEST_TIMEOUT_MS = 30_000;
 // watcher children whose reactions are gated by the poller's five-second probe
 // interval, so its higher bound is product-driven rather than a blanket escape.
 const TIMEOUT_OVERRIDES_MS = {
+  // Sequential CLI invocations include real backup and stdio release probes.
+  "test/admin.test.mjs": 60_000,
   "test/features-persona.mjs": 90_000,
   // Watcher reliability cases wait out product timings: the 6 s stale-owner
   // grace, the 5 s heartbeat retry and the 5 s probe interval.

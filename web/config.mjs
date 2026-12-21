@@ -11,9 +11,9 @@
 //
 // Plain ESM (no build step) so the viewer can import it without the
 // TypeScript build; the MCP server imports the same file.
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const DEFAULT_VIEWER_PORT = 47821;
 export const DEFAULT_MAX_WAIT_SECONDS = 25;
@@ -48,9 +48,15 @@ const KEYS = {
 function readFile(path) {
   let text;
   try {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return {};
+    // Only a missing setting file uses defaults. A dangling link means
+    // settings such as viewer_enabled could not be read.
+    if (!(entry.isSymbolicLink() ? statSync(path) : entry).isFile()) {
+      throw new Error("expected a regular settings file");
+    }
     text = readFileSync(path, "utf8");
   } catch (error) {
-    if (error && error.code === "ENOENT") return {};
     throw new Error(`cannot read ${path}: ${error.message}`);
   }
   let data;
@@ -105,6 +111,12 @@ function envInteger(env, name, min, max) {
  * commands keep the watcher's own defaults (1200 s, 5 s).
  */
 export function loadConfig(env = process.env) {
+  const dbPath = resolveDbPath(env);
+  const name = basename(dbPath).toLowerCase();
+  if (name === "config.json" || name === ".agent-chat-pollers" ||
+      /(?:-(?:wal|shm|journal)|\.issues\.jsonl(?:\.1|\.rotate)?|\.allow-terminal-nudges)$/.test(name)) {
+    throw new Error("Choose a separate database file. This name is reserved for Agent Chat settings, runtime or recovery files.");
+  }
   const path = configPath(env);
   const file = path === null ? {} : readFile(path);
   const rawMode = (env.AGENT_CHAT_VIEWER ?? "").trim().toLowerCase();
@@ -118,7 +130,7 @@ export function loadConfig(env = process.env) {
   }
   return {
     configPath: path,
-    dbPath: resolveDbPath(env),
+    dbPath,
     viewerMode,
     viewerPort:
       envInteger(env, "AGENT_CHAT_VIEWER_PORT", 0, 65535) ??

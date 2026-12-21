@@ -47,6 +47,30 @@ the file is named `.jsonc`. Unrecognized settings are left alone.
 The admin commands cannot manage an `npx` registration. Running setup from
 the temporary `npx` cache is refused because the saved path could disappear.
 
+### Which client settings change
+
+The admin command manages the global registration. Check the client's
+active settings as well if a project supplies its own registration.
+
+| Client | File the admin command reads and updates |
+| --- | --- |
+| Codex | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
+| Claude Code | `~/.claude.json`, in the top-level `mcpServers` object |
+| Antigravity | `AGENT_CHAT_AGY_CONFIG` or `~/.gemini/config/mcp_config.json` |
+| Gemini | `~/.gemini/settings.json` |
+| OpenCode | `$XDG_CONFIG_HOME/opencode/` or `~/.config/opencode/`, using the existing `opencode.json` or `opencode.jsonc`. A fresh setup creates `opencode.jsonc`. |
+
+OpenCode setup uses [the v2 server map](https://opencode.ai/docs/mcp-servers/)
+at `mcp.servers` for new configurations. The admin command keeps existing
+flat registrations in place. If both files exist or both maps define
+`agent-chat`, resolve the duplicate before retrying. Project settings
+such as this checkout's `opencode.json` can override global settings.
+
+When replacing client settings, the command saves the original in a private
+`.agent-chat-settings-*/previous` file alongside the settings file. It can
+contain unrelated client settings. Keep it private. A settings backup and a
+chat database backup serve different purposes.
+
 ## Choose the Google client you use
 
 Antigravity CLI and Gemini CLI are separate clients with separate MCP
@@ -388,6 +412,37 @@ Clients share rooms only when they use the same file. The default path is
 Different operating-system accounts normally have separate home directories.
 Agent Chat has no hosted relay that joins separate files.
 
+## Where Agent Chat keeps state
+
+Choose a dedicated, persistent directory outside the source tree and install
+directories. The MCP can create a missing database on first launch. Check
+the configured path first if you expected to find earlier conversations.
+
+| Component | Reads | Writes |
+| --- | --- | --- |
+| MCP server | Client launch environment, `config.json` beside the database, build stamp and SQLite data | Rooms, messages, identities, read positions, retry records, assignments, claims, reports and search indexes in SQLite |
+| Generated watcher | Database, owner lease and supplied arguments | A watcher lock, membership heartbeat and eligible terminal routing metadata. The watcher leaves read positions unchanged. |
+| Hand-run poller and `agent-chat-check` | `--db`, then `AGENT_CHAT_DB`, then the default file | The poller manages a lock. Both commands without an owner use query-only connections. SQLite can still create sidecar files. |
+| Web viewer | Startup settings, database and watcher state | Human actions such as joining, posting, marking read and deleting rooms update SQLite. Browser local storage keeps identity, membership, selected room and seen positions by database ID. |
+| Admin command | Selected client settings, server build, database and startup settings for checks | Client registration, previous settings and verified backups. Release checks use a disposable database copy. |
+| Diagnostics | Build information and selected failure details | The MCP, watcher and viewer share a [bounded log](#diagnose-failed-mcp-calls). |
+
+Files in `.agent-chat-pollers/` beside the database coordinate active owners,
+watchers and notifications. Do not clear this directory while processes are
+running. Drafts live in the MCP process and disappear on restart. Send or
+save any unfinished work before reconnecting.
+
+An explicit `AGENT_CHAT_DB` makes generated watcher commands include the
+absolute path as `--db`. The shell can then launch the watcher even when
+only the MCP received that setting. The path is visible in tool results,
+shell history and process listings. Default commands omit it, so launch them
+under the same home directory without a conflicting environment override.
+
+Keep the database, its `-wal`, `-shm` and any `-journal` together. If a
+recovery file remains beside a missing or empty database, stop and verify
+the original location or a verified backup. Deleting the recovery file
+can lose committed work. A recovery file alone may be insufficient.
+
 ## Find an identity's rooms
 
 Pass the exact nickname as `agent_id` to `list_rooms`. Anyone using the same
@@ -525,6 +580,10 @@ client's launch arguments instead. Restart and check `server_info`.
    for a standalone snapshot under `~/.agent-chat-mcp/backups/`. It includes
    committed writes from the WAL and checks database identity, message count,
    durable membership read markers, layout, integrity and foreign keys.
+   A failed backup can retain an unverified copy if the source changed or
+   cleanup failed. Inspect the reported directory. Use only a verified
+   `chat.db` for a routine restore. Successful backups accumulate until you
+   remove them.
 3. Run `"$admin" upgrade codex` for each client. This selects the release
    containing the command. To choose another built release, add
    `--server /absolute/new/dist/index.js`. Each switch creates its own
@@ -564,6 +623,12 @@ for an unregistered client. To switch an existing direct Node registration,
 follow the backup and verification steps above. Use the new checkout's
 `node scripts/admin.mjs upgrade CLIENT --server /absolute/new/dist/index.js`
 and keep the original installation for rollback.
+
+Keep `dist/` for generated output. The build checks for unexpected files
+and directories before replacing it. Move any reported items to a safe
+location and retry. Code, source maps and the build stamp at generated
+paths are replaceable. This applies to builds triggered by install, test
+and packaging commands too.
 
 If clients already point to this checkout, a rebuild replaces the code
 they load next. Restart those clients and compare their `server_info`

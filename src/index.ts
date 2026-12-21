@@ -117,9 +117,8 @@ function renderPollerCommand(
 /**
  * The background-poller executable, ordered arguments, and a copyable command
  * for the host's native shell. Self-asserted values stay separate until final
- * shell rendering. ONE hardcoded database is the rule: the poller resolves the
- * same built-in default on its own, and the testing-only override
- * (AGENT_CHAT_DB / --db) is deliberately NEVER advertised to clients.
+ * shell rendering. A client can set AGENT_CHAT_DB only for the MCP, leaving
+ * the shell that launches its watcher unaware of the custom database.
  */
 function pollerLaunch(
   agentId: string,
@@ -151,6 +150,7 @@ function pollerLaunch(
     "--owner-token",
     OWNER_INSTANCE_TOKEN,
   ];
+  if (process.env.AGENT_CHAT_DB?.trim()) args.push("--db", CONFIG.dbPath);
   // Generated commands belong to this MCP runtime. If the client reconnects
   // and this server exits, the watcher retires within five seconds instead of
   // accumulating until a long timeout. Direct CLI commands omit both owner
@@ -5274,7 +5274,7 @@ function asMessage(e: unknown): string {
 // command. One process wins the port; the rest retry on a slow timer and take
 // over when it exits (all of them read the same database, so any winner shows
 // the same chat). Off with AGENT_CHAT_VIEWER=off or "viewer_enabled": false.
-// Off by default when the database path is overridden (tests), so a test run
+// Off by default when the database path is overridden, so a test run
 // cannot serve its throwaway database on the user's port; an explicit on
 // (environment or the config file beside that database) forces it.
 // Test hook (undocumented): a shorter takeover retry, floored at 100 ms.

@@ -18,7 +18,7 @@
 //  13 lone surrogates are rejected at write
 import { ChatStore } from "../dist/db.js";
 import Database from "better-sqlite3";
-import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -335,9 +335,9 @@ if (process.platform !== "win32") {
   check("a directory we created is 0700", (statSync(join(base, "made")).mode & 0o777) === 0o700, null);
 
   const faultDb = join(base, "fault.db");
-  new Database(faultDb).close();
-  writeFileSync(faultDb + "-wal", "");
-  writeFileSync(faultDb + "-shm", "");
+  // Keep real SQLite sidecars live. Recovery files beside an empty main
+  // file must stop startup before any permission changes.
+  const owner = new ChatStore(faultDb);
   const faultProbe = spawnSync(
     process.execPath,
     [
@@ -386,6 +386,7 @@ if (process.platform !== "win32") {
       },
     },
   );
+  owner.close();
   const chmodCalls = faultProbe.status === 0 ? JSON.parse(faultProbe.stdout) : [];
   check(
     "one chmod failure does not skip later database sidecars",

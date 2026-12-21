@@ -54,13 +54,14 @@ if (args.length > 0) {
 
 let commit = "unknown";
 try {
+  const gitOptions = { cwd: root, encoding: "utf8", timeout: 10_000, stdio: "pipe" };
   // A containing repository is valid provenance only when it actually tracks
   // this package's manifest and source. An ignored vendored copy otherwise
   // inherits an unrelated clean HEAD that contains none of its implementation.
   const tracked = execFileSync(
     "git",
     ["ls-files", "--", "package.json", "src"],
-    { cwd: root, encoding: "utf8", timeout: 10_000 },
+    gitOptions,
   )
     .split(/\r?\n/)
     .filter(Boolean);
@@ -70,20 +71,12 @@ try {
   ) {
     throw new Error("the enclosing Git repository does not track this package");
   }
-  const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-    cwd: root,
-    encoding: "utf8",
-    timeout: 10_000,
-  }).trim();
+  const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], gitOptions).trim();
   const dirty =
     execFileSync(
       "git",
       ["status", "--porcelain=v1", "--untracked-files=all"],
-      {
-        cwd: root,
-        encoding: "utf8",
-        timeout: 10_000,
-      },
+      gitOptions,
     ).trim().length > 0;
   commit = dirty ? `${head}-dirty` : head;
 } catch {
@@ -186,6 +179,8 @@ const info = {
   commit,
   built_at: new Date().toISOString(),
   artifact_hash: hash.digest("hex"),
+  // Only a clean compiler staging directory establishes output ownership.
+  outputs: dist === defaultDist ? undefined : readdirSync(dist).sort(),
 };
 const stampPath = join(dist, "build-info.json");
 const temporaryStamp = join(

@@ -625,7 +625,7 @@ await (async () => {
     info.data.limits,
   );
   const openCode = JSON.parse(readFileSync(join(ROOT, "opencode.json"), "utf8"));
-  const openCodeTimeout = openCode.mcp?.["agent-chat"]?.timeout;
+  const openCodeTimeout = openCode.mcp?.servers?.["agent-chat"]?.timeout?.execution;
   check(
     "B3 OpenCode request timeout exceeds the server's default blocking wait",
     Number.isSafeInteger(openCodeTimeout) &&

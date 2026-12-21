@@ -11,8 +11,6 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
 import { openDatabase, requireNodeApi } from "../web/sqlite-native.mjs";
 import { checkDbFiles } from "../web/viewer.mjs";
@@ -81,6 +79,7 @@ function registration(client) {
   check(Buffer.from(source).equals(bytes), "Invalid UTF-8. Settings left unchanged.");
   const local = client === "opencode";
   const key = local ? "mcp" : "mcpServers";
+  const keys = [key];
   let config, entry, disabled;
   if (client === "codex") {
     const saved = codexEntry(source);
@@ -90,7 +89,18 @@ function registration(client) {
     try { config = before ? JSON.parse(source) : {}; }
     catch { throw new Error("Expected plain JSON without comments or trailing commas. Left unchanged: " + path); }
     check(object(config) && (!Object.hasOwn(config, key) || object(config[key])), "Unsupported settings layout.");
-    entry = config[key]?.[name];
+    let servers = config[key] ?? {};
+    if (local) {
+      // V2 uses mcp.servers. Keep an existing flat registration in place.
+      check(!Object.hasOwn(servers, "servers") || object(servers.servers), "Unsupported OpenCode servers layout.");
+      check(!Object.hasOwn(servers, name) || !Object.hasOwn(servers.servers ?? {}, name),
+        "Found two OpenCode Agent Chat registrations. Resolve the ambiguity first.");
+      if (!Object.hasOwn(servers, name) && (servers.servers || Object.keys(servers).every(k => k === "timeout"))) {
+        keys.push("servers");
+        servers = servers.servers ?? {};
+      }
+    }
+    entry = servers[name];
     disabled = entry?.enabled === false || entry?.disabled === true;
   }
   let node = process.execPath, server, env;
@@ -126,16 +136,45 @@ function registration(client) {
     environment.AGENT_CHAT_DB = join(savedHome, ".agent-chat-mcp", "chat.db");
   }
   const database = resolveDbPath(environment);
-  return { path, before, source, client, key, config, entry, local, node, server, database, override: db, environment, disabled };
+  return { path, before, source, client, keys, config, entry, local, node, server, database, override: db, environment, disabled };
+}
+
+// Locate just the requested object in already validated JSON. Project
+// settings can contain the same map and even the same executable path.
+// Editing the original text preserves whitespace and large numeric tokens.
+function objectRange(source, keys) {
+  const stack = [];
+  let key, start, end;
+  for (const { 0: token, index } of source.matchAll(/"(?:\\.|[^"\\])*"|[{}[\]]/g)) {
+    if (token[0] === '"') {
+      key = token;
+      continue;
+    }
+    if (token === "{" || token === "[") {
+      stack.push(key && JSON.parse(key));
+      if (token === "{" && stack.length === keys.length + 1 && keys.every((k, i) => stack[i + 1] === k)) {
+        check(start === undefined, "Duplicate server settings. File left unchanged.");
+        start = index + 1;
+      }
+    } else {
+      if (start !== undefined && end === undefined && stack.length === keys.length + 1) end = index;
+      stack.pop();
+    }
+    key = undefined;
+  }
+  check(end !== undefined, "Cannot isolate the server settings. File left unchanged.");
+  return [start, end];
 }
 
 function proposed(item, target) {
-  const { client, key, config, entry, local, node, server, database } = item;
+  const { client, keys, config, entry, local, node, server, database } = item;
   let source = item.source;
   if (server) {
     const token = JSON.stringify(server);
-    check(source.split(token).length === 2, "Cannot isolate the old server path. Settings left unchanged.");
-    source = source.replace(token, () => JSON.stringify(target));
+    const [start, end] = client === "codex" ? [0, source.length] : objectRange(source, [...keys, name]);
+    const section = source.slice(start, end);
+    check(section.split(token).length === 2, "Cannot isolate the old server path. Settings left unchanged.");
+    source = source.slice(0, start) + section.replace(token, () => JSON.stringify(target)) + source.slice(end);
     if (local) entry.command[1] = target;
     else entry.args[0] = target;
   } else if (client === "codex") {
@@ -145,16 +184,17 @@ function proposed(item, target) {
   } else {
     // Explicitly setting even the default DB turns off the automatic viewer.
     const env = item.override ? { AGENT_CHAT_DB: database } : {};
-    const value = local ? { type: "local", command: [node, target], environment: env }
+    let value = local ? { type: "local", command: [node, target], environment: env }
       : { command: node, args: [target], env };
     if (!item.before) source = "{}";
-    const container = config[key] ?? config;
-    const field = config[key] ? name : key;
-    const matches = [...source.matchAll(config[key] ? new RegExp('"' + key + '"\\s*:\\s*\\{', "g") : /^\s*\{/g)];
-    check(matches.length === 1, "Cannot isolate the server settings. File left unchanged.");
-    const at = matches[0].index + matches[0][0].length;
+    let container = config, depth = 0;
+    while (depth < keys.length && Object.hasOwn(container, keys[depth])) container = container[keys[depth++]];
+    const [at] = objectRange(source, keys.slice(0, depth));
+    const fields = [...keys, name];
+    for (let i = fields.length - 1; i > depth; i--) value = { [fields[i]]: value };
+    const field = fields[depth];
     const comma = Object.keys(container).length ? "," : "";
-    container[field] = config[key] ? value : { [name]: value };
+    container[field] = value;
     source = source.slice(0, at) + "\n  " + JSON.stringify(field) + ": " +
       JSON.stringify(container[field]) + comma + "\n" + source.slice(at);
   }
@@ -229,6 +269,7 @@ async function snapshot(path, save, expected) {
     "Database replaced during verification. Settings left unchanged.");
   checkDbFiles({ path, dev: before.dev, ino: before.ino });
   const db = openDatabase(path, { readonly: true, fileMustExist: true });
+  let pending;
   try {
     db.exec("BEGIN");
     const state = identity(db);
@@ -236,6 +277,7 @@ async function snapshot(path, save, expected) {
     const base = join(home, ".agent-chat-mcp/backups");
     mkdirSync(base, { recursive: true, mode: 0o700 });
     const dir = mkdtempSync(join(base, "chat-" + Date.now() + "-"));
+    pending = dir;
     const partial = join(dir, "chat.partial");
     writeFileSync(partial, "", { flag: "wx", mode: 0o600 });
     await db.backup(partial, { progress: () => 1024 });
@@ -250,13 +292,29 @@ async function snapshot(path, save, expected) {
     check(current?.dev === before.dev && current.ino === before.ino, "Database replaced during backup.");
     const file = join(dir, "chat.db");
     renameSync(partial, file);
+    pending = undefined;
     console.error(`Backed up ${path} (database ${state.id}, ${state.messages} ${state.messages === 1 ? "message" : "messages"}).`);
     console.log("Verified Agent Chat backup: " + file);
     return { state, file, source: before };
-  } finally { db.close(); }
+  } finally {
+    db.close();
+    if (pending) {
+      // A replaced source could make the partial copy the only one left.
+      try {
+        const current = lstatSync(path, { bigint: true });
+        if (current.dev === before.dev && current.ino === before.ino && current.size >= before.size) {
+          rmSync(pending, { recursive: true });
+          pending = undefined;
+        }
+      } catch {}
+      if (pending) console.error("Unverified backup retained for inspection at " + pending);
+    }
+  }
 }
 
 async function probe(node, target, build, backup) {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-probe-"));
   const db = join(dir, "chat.db");
   const client = new Client({ name: "agent-chat-admin", version: "1" });
@@ -361,7 +419,6 @@ async function main() {
     throw new Error("Missing registered server at " + server + ". Keep the settings. Close " + client +
       " and run agent-chat-admin rollback " + client + " --server /working/release/dist/index.js.");
   }
-  check(!/-(wal|shm|journal)$/i.test(database), "Choose a separate database file. This name belongs to a SQLite recovery file.");
   const dbPath = installationPath(database);
   for (const path of [...Object.values(paths), paths.opencode + "c", configPath(item.environment)]) {
     const settingsFile = installationPath(path);

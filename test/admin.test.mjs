@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import {
-  cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { ChatStore } from "../dist/db.js";
 import { openDatabase } from "../web/sqlite-native.mjs";
@@ -23,7 +23,7 @@ afterEach(() => rmSync(home, { recursive: true, force: true }));
 
 function run(args, env = {}, status = 0) {
   const result = spawnSync(process.execPath, [cli, ...args], {
-    env: { HOME: home, PATH: process.env.PATH, ...env }, encoding: "utf8", timeout: 20000,
+    env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, ...env }, encoding: "utf8", timeout: 20000,
   });
   expect(result.status, result.stdout + result.stderr).toBe(status);
   return status === 0 ? result.stdout : result.stderr;
@@ -98,7 +98,7 @@ test("doctor and backup follow the client's home without turning it into a datab
     database: clientDb, database_id: id(clientDb), config_path: settings, viewer_enabled: true, viewer_port: 3333,
   });
   const backup = spawnSync(process.execPath, [cli, "backup", "claude"], {
-    env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8", timeout: 20000,
+    env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, encoding: "utf8", timeout: 20000,
   });
   expect(backup.status, backup.stderr).toBe(0);
   expect(backup.stderr).toContain(`Backed up ${clientDb} (database ${id(clientDb)}, 0 messages)`);
@@ -111,6 +111,24 @@ test("doctor and backup follow the client's home without turning it into a datab
   env.AGENT_CHAT_DB = database;
   save();
   expect(JSON.parse(run(["doctor", "claude"]))).toMatchObject({ database_id: id(database), viewer_enabled: false });
+});
+
+test("failed backup verification removes only the failed copy", () => {
+  run(["setup", "claude"]);
+  new ChatStore(database).close();
+  const backups = join(home, ".agent-chat-mcp/backups");
+  run(["backup", "claude"]);
+  const previous = readdirSync(backups);
+  expect(previous).toHaveLength(1);
+  const source = openDatabase(database);
+  try {
+    source.pragma("foreign_keys = OFF");
+    source.exec("INSERT INTO memberships(room_id,agent_id) VALUES(123,'missing')");
+  } finally { source.close(); }
+  expect(run(["backup", "claude"], {}, 2)).toContain("Backup failed verification");
+  expect(readdirSync(backups)).toEqual(previous);
+  expect(existsSync(join(backups, previous[0], "chat.db"))).toBe(true);
+  expect(existsSync(database)).toBe(true);
 });
 
 test("checks the actual startup settings but keeps backup available when the viewer is misconfigured", () => {
@@ -145,12 +163,52 @@ test("checks the actual startup settings but keeps backup available when the vie
   expect(readFileSync(config, "utf8")).toBe(before);
 });
 
-test("disabled registrations stay disabled through backup and release recovery", () => {
+test("global setup and upgrade leave matching project registrations untouched", () => {
+  const project = JSON.stringify({ projects: { 'a"{': { mcpServers: {
+    "agent-chat": { command: process.execPath, args: [original] },
+  } } } }).slice(1, -1);
+  writeFileSync(config, '{"mcpServers":{},' + project + ',"extra":[{"n":1740000000000000001}]}');
+  run(["setup", "claude"]);
+  const installed = readFileSync(config, "utf8");
+  expect(installed).toContain(project);
+  expect(installed).toContain("1740000000000000001");
+  expect(JSON.parse(installed).mcpServers["agent-chat"].args).toEqual([original]);
+  new ChatStore(database).close();
+  const next = candidate();
+  run(["upgrade", "claude", "--server", next]);
+  expect(readFileSync(config, "utf8")).toBe(installed.replace(JSON.stringify(original), () => JSON.stringify(next)));
+});
+
+test("OpenCode setup respects existing server maps and refuses two registrations", () => {
+  const dir = join(home, ".config/opencode");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "opencode.json");
+  const other = { type: "local", command: ["other"] };
+  for (const mcp of [{ timeout: { startup: 10000 } }, { servers: { other } }, { other }]) {
+    writeFileSync(path, JSON.stringify({ mcp }));
+    run(["setup", "opencode"]);
+    const updated = JSON.parse(readFileSync(path, "utf8")).mcp;
+    const servers = mcp.other ? updated : updated.servers;
+    expect(servers["agent-chat"].command).toEqual([process.execPath, original]);
+    delete servers["agent-chat"];
+    expect(updated).toEqual(mcp.timeout ? { ...mcp, servers: {} } : mcp);
+  }
+  const both = JSON.stringify({ mcp: { "agent-chat": other, servers: { "agent-chat": other } } });
+  writeFileSync(path, both);
+  expect(run(["setup", "opencode"], {}, 2)).toContain("two OpenCode");
+  expect(readFileSync(path, "utf8")).toBe(both);
+});
+
+test.each(["nested", "flat"])("disabled %s registrations stay disabled through backup and release recovery", layout => {
   run(["setup", "opencode"]);
   new ChatStore(database).close();
   const path = join(home, ".config/opencode/opencode.jsonc");
   const data = JSON.parse(readFileSync(path, "utf8"));
-  data.mcp["agent-chat"].enabled = false;
+  expect(data.mcp.servers["agent-chat"].command).toEqual([process.execPath, original]);
+  if (layout === "flat") {
+    data.mcp = data.mcp.servers;
+    data.mcp["agent-chat"].enabled = false;
+  } else data.mcp.servers["agent-chat"].disabled = true;
   const before = JSON.stringify(data);
   writeFileSync(path, before);
   for (const action of ["setup", "doctor"]) expect(run([action, "opencode"], {}, 2)).toContain("disabled");
@@ -160,7 +218,7 @@ test("disabled registrations stay disabled through backup and release recovery",
   const output = run(["upgrade", "opencode", "--server", next]);
   expect(output).toContain("remains disabled");
   expect(output).not.toContain("Restart");
-  expect(readFileSync(path, "utf8")).toBe(before.replace(original, next));
+  expect(readFileSync(path, "utf8")).toBe(before.replace(JSON.stringify(original), () => JSON.stringify(next)));
   rmSync(next);
   run(["rollback", "opencode", "--server", original]);
   expect(readFileSync(path, "utf8")).toBe(before);
@@ -189,7 +247,7 @@ test("switch and rollback preserve custom settings and messages added after the 
     finally { copy.close(); }
     const next = candidate();
     run(["upgrade", "claude", "--server", next]);
-    expect(readFileSync(config, "utf8")).toBe(before.replace(original, next));
+    expect(readFileSync(config, "utf8")).toBe(before.replace(JSON.stringify(original), () => JSON.stringify(next)));
     expect(run(["doctor", "claude", "--running-commit", "other"], {}, 2)).toContain("Restart");
     send("after switch");
     run(["rollback", "claude", "--server", original]);
@@ -247,7 +305,7 @@ test("refuses a database replacement even when the copy has the same chat identi
     };
     syncBuiltinESMExports();
   `);
-  const result = run(["upgrade", "claude", "--server", candidate()], { NODE_OPTIONS: "--import=" + hook }, 2);
+  const result = run(["upgrade", "claude", "--server", candidate()], { NODE_OPTIONS: "--import=" + pathToFileURL(hook).href }, 2);
   expect(existsSync(replacement)).toBe(false);
   expect(result).toContain("Database replaced during verification");
   expect(readFileSync(config, "utf8")).toBe(before);
@@ -304,7 +362,7 @@ test("a settings save during publication survives and the old settings are recov
     };
     syncBuiltinESMExports();
   `);
-  const failure = run(["setup", "claude"], { NODE_OPTIONS: "--import=" + hook }, 2);
+  const failure = run(["setup", "claude"], { NODE_OPTIONS: "--import=" + pathToFileURL(hook).href }, 2);
   expect(failure).toContain("Settings changed during publication");
   expect(readFileSync(config, "utf8")).toBe('{"concurrent":true}');
   expect(readFileSync(failure.trim().split(" with ")[1], "utf8")).toBe(before);

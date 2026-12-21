@@ -1064,6 +1064,11 @@ const SQLITE_APPLICATION_ID_OFFSET = 68;
 // written before WAL mode or schema creation, so an unrelated SQLite file can
 // be rejected from raw bytes before SQLite or chmod sees it.
 const AGENT_CHAT_APPLICATION_ID = 0x41494348;
+const RECOVERY_SUFFIXES = ["-wal", "-shm", "-journal"];
+
+function recoveryFile(path: string): string | undefined {
+  return RECOVERY_SUFFIXES.find(suffix => lstatSync(path + suffix, { throwIfNoEntry: false }));
+}
 
 /** Preflight before SQLite can open or clean up neighboring files. */
 export function checkedDatabasePath(path: string, allowEmpty = false): string {
@@ -1076,11 +1081,26 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
   const fd = openSync(filename, CHECK_OPEN_FLAGS);
   verifiedFds.push(fd);
   try {
-    const file = fstatSync(fd, { bigint: true });
+    let file = fstatSync(fd, { bigint: true });
     if (!file.isFile() || file.dev !== named.dev || file.ino !== named.ino) {
       throw new Error("database path changed during preflight");
     }
     if (file.nlink !== 1n) throw new Error("database file must not be hard-linked");
+    if (allowEmpty && file.size === 0n) {
+      const suffix = recoveryFile(filename);
+      if (suffix) {
+        // Another first launch can be committing the ownership marker in
+        // rollback mode. Give it the same two seconds as the SQLite lock.
+        const deadline = performance.now() + 2000;
+        const delay = new Int32Array(new SharedArrayBuffer(4));
+        while ((file = fstatSync(fd, { bigint: true })).size === 0n) {
+          if (suffix !== "-journal" || performance.now() >= deadline) {
+            throw new Error(`Empty database with recovery file ${filename + suffix}. Keep the files together and verify the database path.`);
+          }
+          Atomics.wait(delay, 0, 0, 10);
+        }
+      }
+    }
     const header = Buffer.alloc(SQLITE_DATABASE_HEADER_BYTES);
     const bytes = readSync(fd, header, 0, header.length, 0);
     if (file.size === 0n) {
@@ -1096,7 +1116,7 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
     ) {
       throw new Error("file is not an Agent Chat database");
     }
-    for (const suffix of ["-wal", "-shm", "-journal"]) {
+    for (const suffix of RECOVERY_SUFFIXES) {
       const sidecarPath = filename + suffix;
       const namedSidecar = lstatSync(sidecarPath, {
         bigint: true,
@@ -1312,6 +1332,13 @@ export class ChatStore {
       // hardening layer, not a startup gate (and a no-op concept on Windows).
       const created = mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
       if (created) chmodBestEffort(created, 0o700);
+      if (!lstatSync(filePath, { throwIfNoEntry: false })) {
+        const suffix = recoveryFile(filePath);
+        // A concurrent initializer may have created the main file first.
+        if (suffix && !lstatSync(filePath, { throwIfNoEntry: false })) {
+          throw new Error(`Missing database with recovery file ${filePath + suffix}. Keep the files together and verify the database path.`);
+        }
+      }
       // Create a missing file privately before SQLite can write anything.
       // Existing paths are validated before their permissions are changed.
       try {

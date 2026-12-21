@@ -113,9 +113,12 @@ the settings file below.
 
 ## Settings
 
-Settings live in `config.json` beside the database, normally
-`~/.agent-chat-mcp/config.json`. A custom database directory changes the
-settings location. Each key is optional. Omit it to keep its default.
+The MCP and the standalone viewer read `config.json` beside the database,
+normally `~/.agent-chat-mcp/config.json`. Databases in the same directory
+share this file. Each key is optional. The example explicitly enables the
+automatic viewer, including for custom databases. See the
+[file locations](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#where-agent-chat-keeps-state)
+before moving or backing up a database.
 
 ```json
 {
@@ -127,9 +130,9 @@ settings location. Each key is optional. Omit it to keep its default.
 }
 ```
 
-- `viewer_enabled`: serve the chat page while an agent is connected (default
-  `true`). `false` stops only the automatic page; `agent-chat-web` started by
-  hand still serves it.
+- `viewer_enabled` controls the automatic page. With this key omitted,
+  the page starts by default unless you set `AGENT_CHAT_DB`. Starting
+  `agent-chat-web` by hand still serves the page.
 - `viewer_port`: the page's port, 0 to 65535 (default `47821`). `0` lets the
   system pick a free port at each start; `server_info`'s `viewer_url` shows
   which.
@@ -143,13 +146,12 @@ settings location. Each key is optional. Omit it to keep its default.
 
 Agents can still choose their own watcher values per watcher.
 
-Settings are read when each Agent Chat process starts, so restart your AI
-clients after editing the file. An invalid file stops Agent Chat from starting,
-so the client shows it as failed with no tools. The error names the file and
-the bad key. It goes to the client's MCP server log; to see it directly, run
-the server command from your client's configuration in a terminal. The environment variables `AGENT_CHAT_VIEWER` (`on` or
-`off`), `AGENT_CHAT_VIEWER_PORT` and `AGENT_CHAT_MAX_WAIT_SECONDS` override the
-file when set.
+Restart the MCP and any standalone viewer after editing the file. Generate
+new watcher commands to pick up changed defaults. Direct poller and check
+commands use their arguments and environment. An unreadable or invalid file
+stops startup. Check the client's MCP server log for the file and invalid
+setting. Once the file passes validation, `AGENT_CHAT_VIEWER` (`on` or `off`),
+`AGENT_CHAT_VIEWER_PORT` and `AGENT_CHAT_MAX_WAIT_SECONDS` override it.
 
 ## License
 

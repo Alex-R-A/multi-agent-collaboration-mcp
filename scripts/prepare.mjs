@@ -7,8 +7,10 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -201,7 +203,31 @@ for (const step of steps) {
 
 function publishStagedDist() {
   renameSync(stagingDist, nextDist);
+  let previous;
   try {
+    previous = readdirSync(dist, { withFileTypes: true });
+    const generated = new Set(readdirSync(nextDist));
+    // A deleted module or a previous source-map build can leave legitimate
+    // output absent from the new build. Never infer ownership from .js alone.
+    if (previous.some(entry => entry.name === "build-info.json" && entry.isFile())) {
+      try {
+        const stamp = JSON.parse(readFileSync(join(dist, "build-info.json"), "utf8"));
+        if (Array.isArray(stamp?.outputs)) {
+          for (const file of stamp.outputs) if (typeof file === "string" && file.endsWith(".js")) generated.add(file);
+        }
+      } catch (error) {
+        // A rebuild can repair malformed metadata, but cannot use it to
+        // establish ownership of any additional files.
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+    for (const entry of previous) {
+      const sourceMap = entry.name.endsWith(".js.map") && generated.has(entry.name.slice(0, -4));
+      if (!entry.isFile() || !(sourceMap || generated.has(entry.name))) {
+        throw new Error("Unexpected file or directory in dist: " + entry.name +
+          ". Move it outside dist before rebuilding. Previous build preserved.");
+      }
+    }
     renameSync(dist, backupDist);
   } catch (error) {
     rmSync(nextDist, { recursive: true, force: true });
@@ -223,7 +249,9 @@ function publishStagedDist() {
     throw publishError;
   }
   try {
-    rmSync(backupDist, { recursive: true, force: true });
+    // If another process created a new file after inspection, retain it.
+    for (const entry of previous) unlinkSync(join(backupDist, entry.name));
+    rmdirSync(backupDist);
   } catch (error) {
     process.stderr.write(
       `warning: new build published but old output cleanup failed at ` +

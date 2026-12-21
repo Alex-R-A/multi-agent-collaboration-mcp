@@ -88,6 +88,8 @@ test("runtime web changes affect build identity while restamps and docs do not",
       expect(result.status, result.stderr).toBe(0);
       // npm pack --json reserves stdout for its machine-readable result.
       expect(result.stdout).toBe("");
+      expect(result.stderr).not.toContain("fatal:");
+      expect(readBuildInfo(root).commit).toBe("unknown");
       return readBuildInfo(root).artifact_hash;
     };
     const module = join(root, "web/config.mjs");
@@ -262,11 +264,29 @@ fs.writeFileSync("compiler-args.json", JSON.stringify(args));
     expect(ordinaryArgs.slice(2)).toEqual([]);
     expect(readBuildInfo(app).artifact_hash).toMatch(/^[0-9a-f]{64}$/);
 
+    for (const name of ["notes.db", "manual.js", "private", "unknown.js.map"]) {
+      if (name === "unknown.js.map") writeFileSync(join(app, "dist/build-info.json"), "interrupted");
+      const previous = readFileSync(join(app, "dist/build-info.json"));
+      const extra = join(app, "dist", name);
+      if (name === "private") mkdirSync(extra);
+      const data = name === "private" ? join(extra, "keep") : extra;
+      writeFileSync(data, "preserve");
+      const refused = runNode(join(app, "scripts", "prepare.mjs"), { cwd: app });
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain("Unexpected file or directory in dist: " + name);
+      expect(readFileSync(data, "utf8")).toBe("preserve");
+      expect(readFileSync(join(app, "dist/build-info.json"))).toEqual(previous);
+      expect(existsSync(join(app, ".aichat-build.lock"))).toBe(false);
+      rmSync(extra, { recursive: true });
+    }
+
+    writeFileSync(join(app, "dist/index.js.map"), "{}");
     const mapped = runNode(join(app, "scripts", "prepare.mjs"), {
       cwd: app,
       args: ["--source-maps"],
     });
     expect(mapped.status, mapped.stderr).toBe(0);
+    expect(readBuildInfo(app).outputs).toEqual(["index.js"]);
     const mappedArgs = JSON.parse(
       readFileSync(join(app, "compiler-args.json"), "utf8"),
     );

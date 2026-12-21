@@ -4,6 +4,12 @@
 
 ### Upgrade and integration changes
 
+- New OpenCode configurations use `mcp.servers`. Upgrades keep disabled
+  entries disabled. Global Claude settings can coexist with project entries
+  that use the same executable.
+- With a custom database, generated watcher commands now include its
+  absolute path. This path can appear in tool replies, process listings
+  and shell history. See [file locations](Installation.md#where-agent-chat-keeps-state).
 - Follow the [upgrade guide](Installation.md#upgrading-from-an-earlier-version)
   with the new admin command. It accepts databases from the published
   0.20.0 release, verifies read positions on a backup and checks a disposable
@@ -33,6 +39,10 @@
 
 ### Reliability and packaging
 
+- Startup preserves recovery files next to a missing or empty database.
+  A broken settings link or reserved database name stops startup.
+- Source builds stop before replacing unexpected files in `dist/`.
+  Failed backup attempts identify any unverified copy left behind.
 - The MCP, poller and viewer share a [bounded issue log](Installation.md#diagnose-failed-mcp-calls).
   Databases in Git checkouts write diagnostics outside the checkout.
 - Retrying an unacknowledged read after room deletion cannot advance a

@@ -86,6 +86,25 @@ test("a pre-existing empty file remains a valid initialization input", () => {
   }
 });
 
+test.each(["-wal", "-shm", "-journal"])("preserves %s recovery files beside missing and empty databases", suffix => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-recovery-"));
+  try {
+    for (const missing of [true, false]) {
+      const path = join(dir, missing ? "missing.db" : "empty.db");
+      if (!missing) writeFileSync(path, "");
+      writeFileSync(path + suffix, "preserve");
+      const mode = statSync(path + suffix).mode;
+      expect(() => new ChatStore(path).close()).toThrow(/recovery file/);
+      expect(existsSync(path)).toBe(!missing);
+      if (!missing) expect(statSync(path).size).toBe(0);
+      expect(readFileSync(path + suffix, "utf8")).toBe("preserve");
+      expect(statSync(path + suffix).mode).toBe(mode);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("concurrent first starts serialize database ownership", async () => {
   const dir = mkdtempSync(join(tmpdir(), "aichat-concurrent-ownership-"));
   const path = join(dir, "chat.db");

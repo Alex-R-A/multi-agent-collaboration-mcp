@@ -1,8 +1,8 @@
 // config.json beside the database: built-in defaults when absent, every key
 // honored, environment variables beat the file, and any bad value fails with
 // the file path and key instead of silently falling back.
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -80,6 +80,36 @@ test("loadConfig: defaults, file values, environment precedence, and errors", ()
   }
 });
 
+test("rejects database names that overlap startup and recovery files", () => {
+  const { dir } = withConfig();
+  try {
+    for (const name of ["config.json", "CONFIG.JSON", ".agent-chat-pollers", "chat.db-wal",
+      "chat.db-shm", "chat.db-journal", "chat.issues.jsonl", "chat.issues.jsonl.1",
+      "chat.issues.jsonl.rotate", "chat.allow-terminal-nudges"]) {
+      expect(() => loadConfig({ AGENT_CHAT_DB: join(dir, name) })).toThrow(/separate database/);
+    }
+    expect(loadConfig({ AGENT_CHAT_DB: join(dir, "config.json.db") }).viewerMode).toBe("default");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("settings links must resolve to a readable regular file", () => {
+  const { dir, env } = withConfig();
+  const target = join(dir, "settings");
+  try {
+    symlinkSync(target, join(dir, "config.json"));
+    expect(() => loadConfig(env)).toThrow(/cannot read .*config\.json/);
+    writeFileSync(target, '{"viewer_enabled":false}');
+    expect(loadConfig(env).viewerMode).toBe("off");
+    rmSync(target);
+    symlinkSync(dir, target);
+    expect(() => loadConfig(env)).toThrow(/regular settings file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function freePort() {
   const s = createServer();
   await new Promise((r) => s.listen(0, "127.0.0.1", r));
@@ -87,6 +117,35 @@ async function freePort() {
   await new Promise((r) => s.close(r));
   return port;
 }
+
+test.each([true, false])("generated watcher uses the MCP database in a separate shell (custom: %s)", async custom => {
+  const home = mkdtempSync(join(tmpdir(), "agent-chat-home-"));
+  const db = join(home, "team's chat", "room.db");
+  const env = { HOME: home, USERPROFILE: home };
+  const client = new Client({ name: "watcher-test", version: "1" });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [SERVER], stderr: "ignore",
+      env: { ...env, AGENT_CHAT_VIEWER: "off", AGENT_CHAT_DB: custom ? db : "" },
+    }));
+    const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+    await call("identify_persona", { brand: "fixture", model: "watcher", version: "1" });
+    await call("create_room", { name: "team" });
+    const joined = await call("join_room", { room: "team" });
+    const watch = await call("get_watcher_command", { room: "team", timeout: 1 });
+    for (const { poller_launch: launch } of [joined, watch]) {
+      expect(launch.args.includes("--db")).toBe(custom);
+      if (custom) expect(launch.args[launch.args.indexOf("--db") + 1]).toBe(db);
+    }
+    const { command, args } = watch.poller_launch;
+    const result = spawnSync(command, args, { env, encoding: "utf8", timeout: 10000 });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ has_updates: false, timed_out: true });
+  } finally {
+    await client.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("MCP: watcher defaults, wait cap, and viewer come from config.json", async () => {
   const port = await freePort();
