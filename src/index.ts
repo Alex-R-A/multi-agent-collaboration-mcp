@@ -58,6 +58,7 @@ import {
   checkLaunchArgs,
   loadConfig,
   resolveDbPath,
+  windowsCodexTarget,
 } from "../web/config.mjs";
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
@@ -657,7 +658,8 @@ function queueCodex(thread: string, room: number, notice: string, resume: boolea
   const args = ["queue", "--thread", thread, "--message", notice];
   if (resume) args.push("--resume");
   try {
-    queueProcess = execFile("codex", args,
+    const target = process.platform === "win32" ? windowsCodexTarget(process.env, args) : { file: "codex", args };
+    queueProcess = execFile(target.file, target.args,
       { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
       (error, _stdout, stderr) => {
         queueProcess = undefined;

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
@@ -9,6 +9,7 @@ import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
 import { NUDGE_PREFIX } from "../dist/terminal-nudge.js";
 import { windowsJobLaunch } from "../scripts/windows-job.mjs";
+import { windowsCodexTarget } from "../web/config.mjs";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -35,10 +36,6 @@ return Dispatcher;`,
 const CodexWorker = Function(
   `"use strict";\n${sourceBetween("class CodexWorker", "function deliveryPrompt(roomId)")}\nreturn CodexWorker;`,
 )();
-const windowsCodexTarget = Function(
-  "existsSync", "win32", "process",
-  `"use strict";\n${sourceBetween("function windowsCodexTarget", "class AppServerClient")}\nreturn windowsCodexTarget;`,
-)(existsSync, win32, process);
 const makeClient = (
   child,
   spawnChild = () => child,

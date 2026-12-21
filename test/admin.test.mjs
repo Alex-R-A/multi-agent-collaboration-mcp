@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { ChatStore } from "../dist/db.js";
 import { openDatabase } from "../web/sqlite-native.mjs";
+import { windowsCodexTarget } from "../web/config.mjs";
 import { mkMember, mkRoom } from "./persona-helpers.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -258,7 +259,9 @@ test("checks the actual startup settings but keeps backup available when the vie
   expect(readFileSync(config, "utf8")).toBe(before);
 });
 
-const hasCodex = process.env.PATH?.split(delimiter).some(dir => existsSync(join(dir, process.platform === "win32" ? "codex.exe" : "codex")));
+const hasCodex = process.platform === "win32"
+  ? windowsCodexTarget(process.env, []).file !== "codex"
+  : process.env.PATH?.split(delimiter).some(dir => existsSync(join(dir, "codex")));
 test.each([
   ["claude", "CLAUDE_CONFIG_DIR", ".claude.json"],
   ["opencode", "XDG_CONFIG_HOME", ".config/opencode/opencode.jsonc"],

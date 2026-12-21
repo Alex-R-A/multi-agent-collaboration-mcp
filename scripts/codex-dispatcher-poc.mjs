@@ -2,13 +2,14 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { join, resolve } from "node:path";
 
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
 import { NUDGE_PREFIX } from "../dist/terminal-nudge.js";
+import { windowsCodexTarget } from "../web/config.mjs";
 import { windowsJobLaunch } from "./windows-job.mjs";
 
 const USAGE = `Usage:
@@ -73,30 +74,6 @@ function parseArgs(argv) {
     fail("--room and --task are required unless --self-test is used");
   }
   return args;
-}
-
-function windowsCodexTarget(env, args, nodePath = process.execPath, fileExists = existsSync) {
-  const pathValue = Object.entries(env ?? {})
-    .find(([key, value]) => key.toLowerCase() === "path" && typeof value === "string")?.[1];
-  if (typeof pathValue !== "string") return { file: "codex", args };
-  for (const rawEntry of pathValue.split(win32.delimiter)) {
-    let directory = rawEntry.trim();
-    if (directory.startsWith('"') && directory.endsWith('"')) {
-      directory = directory.slice(1, -1);
-    }
-    if (!win32.isAbsolute(directory)) continue;
-    const executable = win32.join(directory, "codex.exe");
-    if (fileExists(executable)) return { file: executable, args };
-    if (!fileExists(win32.join(directory, "codex.cmd"))) continue;
-    const packageDirectory = win32.basename(directory).toLowerCase() === ".bin"
-      ? win32.join(directory, "..", "@openai", "codex")
-      : win32.join(directory, "node_modules", "@openai", "codex");
-    const entry = win32.join(packageDirectory, "bin", "codex.js");
-    if (fileExists(entry)) return { file: nodePath, args: [entry, ...args] };
-  }
-  // Preserve CreateProcessW's existing executable search for installations
-  // outside PATH or layouts this npm-specific fallback does not recognize.
-  return { file: "codex", args };
 }
 
 class AppServerClient {

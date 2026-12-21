@@ -11,7 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { checkLaunchArgs, configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
+import { checkLaunchArgs, configPath, loadConfig, resolveDbPath, windowsCodexTarget } from "../web/config.mjs";
 import { openDatabase, requireNodeApi } from "../web/sqlite-native.mjs";
 import { checkDbFiles } from "../web/viewer.mjs";
 import { checkSettingsRecovery } from "./settings-recovery.mjs";
@@ -59,9 +59,12 @@ function codexEntry(source) {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-codex-"));
   try {
     writeFileSync(join(dir, "config.toml"), source, { mode: 0o600 });
-    const result = spawnSync("codex", ["mcp", "get", name, "--json"], {
+    const args = ["mcp", "get", name, "--json"];
+    const target = process.platform === "win32" ? windowsCodexTarget(process.env, args) : { file: "codex", args };
+    const result = spawnSync(target.file, target.args, {
       cwd: dir, env: { ...process.env, CODEX_HOME: dir }, encoding: "utf8", timeout: 15000,
     });
+    check(result.error?.code !== "ENOENT", "Cannot find the Codex CLI. Check the launcher on PATH.");
     if (result.status === 1 && !result.stdout.trim()) {
       // Codex can skip creating helper binaries in our disposable home.
       // No other diagnostic should turn a failed lookup into a new registration.

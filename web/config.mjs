@@ -11,13 +11,39 @@
 //
 // Plain ESM (no build step) so the viewer can import it without the
 // TypeScript build; the MCP server imports the same file.
-import { lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 
 export const DEFAULT_VIEWER_PORT = 47821;
 export const DEFAULT_MAX_WAIT_SECONDS = 25;
 export const HARD_MAX_WAIT_SECONDS = 120;
+
+// npm's Windows command shim needs a shell. Run its JS entry directly so
+// setup, notifications and the dispatcher preserve every argument boundary.
+export function windowsCodexTarget(env, args, nodePath = process.execPath, fileExists = existsSync) {
+  const pathValue = Object.entries(env ?? {})
+    .find(([key, value]) => key.toLowerCase() === "path" && typeof value === "string")?.[1];
+  if (typeof pathValue !== "string") return { file: "codex", args };
+  for (const rawEntry of pathValue.split(win32.delimiter)) {
+    let directory = rawEntry.trim();
+    if (directory.startsWith('"') && directory.endsWith('"')) {
+      directory = directory.slice(1, -1);
+    }
+    if (!win32.isAbsolute(directory)) continue;
+    const executable = win32.join(directory, "codex.exe");
+    if (fileExists(executable)) return { file: executable, args };
+    if (!fileExists(win32.join(directory, "codex.cmd"))) continue;
+    const packageDirectory = win32.basename(directory).toLowerCase() === ".bin"
+      ? win32.join(directory, "..", "@openai", "codex")
+      : win32.join(directory, "node_modules", "@openai", "codex");
+    const entry = win32.join(packageDirectory, "bin", "codex.js");
+    if (fileExists(entry)) return { file: nodePath, args: [entry, ...args] };
+  }
+  // Preserve CreateProcessW's existing executable search for installations
+  // outside PATH or layouts this npm-specific fallback does not recognize.
+  return { file: "codex", args };
+}
 
 // Called only by the five CLI entry points. The servers take no runtime
 // arguments. Admin, check and poller have their own argument parsers.
