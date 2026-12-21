@@ -17,13 +17,10 @@
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import {
-  closeSync, constants, existsSync, fstatSync, lstatSync, openSync,
-  readFileSync, readSync, realpathSync, statSync,
-} from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDatabase } from "./sqlite-native.mjs";
+import { checkDbFiles, openDatabase } from "./sqlite-native.mjs";
 import { loadConfig, resolveDbPath } from "./config.mjs";
 import { issueCode, writeIssue } from "./diagnostics.mjs";
 import { nudgeInfoFor, backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
@@ -45,9 +42,7 @@ export function viewerPort(env = process.env) {
 
 const DB_PATH = resolveDbPath(process.env);
 export const viewerDbPath = DB_PATH;
-const AGENT_CHAT_APPLICATION_ID = 0x41494348;
-const SQLITE_DATABASE_HEADER_BYTES = 72;
-const SQLITE_APPLICATION_ID_OFFSET = 68;
+export { checkDbFiles };
 const DATABASE_ID_RE = /^[0-9a-f]{32}$/;
 
 // Open lazily so the server still starts (and says why it is empty) when no
@@ -70,44 +65,6 @@ function currentDbFile() {
   }
   const { dev, ino } = file;
   return { path, dev, ino };
-}
-
-// Mirror the TypeScript preflight without requiring built output just to
-// start the viewer. The installer uses the same read-only check because
-// SQLite can touch journals even on an invalid open.
-export function checkDbFiles(file) {
-  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(file.path, flags);
-  try {
-    const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== file.dev || stat.ino !== file.ino) {
-      throw new Error("database path changed during preflight");
-    }
-    const signature = Buffer.from("SQLite format 3\0");
-    const header = Buffer.alloc(SQLITE_DATABASE_HEADER_BYTES);
-    const bytes = readSync(fd, header, 0, header.length, 0);
-    if (
-      bytes < signature.length ||
-      !header.subarray(0, signature.length).equals(signature)
-    ) {
-      throw new Error("file is not a database");
-    }
-    if (
-      bytes < SQLITE_DATABASE_HEADER_BYTES ||
-      header.readUInt32BE(SQLITE_APPLICATION_ID_OFFSET) !== AGENT_CHAT_APPLICATION_ID
-    ) {
-      throw new Error("file is not an Agent Chat database");
-    }
-  } finally {
-    closeSync(fd);
-  }
-  const uid = process.getuid?.();
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    const sidecar = lstatSync(file.path + suffix, { throwIfNoEntry: false });
-    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1 || (uid !== undefined && sidecar.uid !== uid))) {
-      throw new Error(`unsafe SQLite sidecar: ${file.path + suffix}`);
-    }
-  }
 }
 
 function requireCurrentDbFile(file) {

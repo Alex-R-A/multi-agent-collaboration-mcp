@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { expect, test } from "vitest";
 import { ChatStore, checkedDatabasePath } from "../src/db.ts";
+import { openDatabase } from "../web/sqlite-native.mjs";
+import { checkDbFiles } from "../web/viewer.mjs";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
 
 const AGENT_CHAT_APPLICATION_ID = 0x41494348;
@@ -245,6 +247,59 @@ test.skipIf(process.platform === "win32")(
       await new Promise(resolve => setTimeout(resolve, 25));
       checkedDatabasePath(store.path);
       expect(stamps()).toEqual(privateTimes);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "store and viewer preflight preserve the main file lock until the writer rolls back",
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "aichat-main-lock-"));
+    const store = new ChatStore(join(dir, "chat.db"));
+    const path = store.path;
+    const { dev, ino } = statSync(path, { bigint: true });
+    const contender = () => {
+      const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+        import { openDatabase } from ${JSON.stringify(new URL("../web/sqlite-native.mjs", import.meta.url).href)};
+        const db = openDatabase(process.argv[1], { timeout: 0, fileMustExist: true });
+        try {
+          db.exec("BEGIN IMMEDIATE; ROLLBACK");
+          process.stdout.write("acquired");
+        } catch (error) {
+          process.stdout.write(error.code);
+        } finally {
+          db.close();
+        }
+      `, path], { encoding: "utf8", timeout: 10_000 });
+      expect(child.status, child.stderr).toBe(0);
+      return child.stdout;
+    };
+    try {
+      // WAL's additional shared-memory locks can mask a lost main-file lock.
+      expect(store.db.pragma("journal_mode = DELETE", { simple: true })).toBe("delete");
+      const second = openDatabase(path, { fileMustExist: true });
+      try {
+        store.db.exec("BEGIN IMMEDIATE");
+        expect(contender()).toBe("SQLITE_BUSY");
+        const other = join(dir, "other.db");
+        writeFileSync(other, "unrelated");
+        const changed = () => checkDbFiles({ path: other, dev, ino });
+        expect(changed).toThrow(/path changed/);
+        checkDbFiles({ path, dev, ino });
+        expect(changed).toThrow(/path changed/);
+        expect(contender()).toBe("SQLITE_BUSY");
+        second.close();
+        second.close();
+        checkedDatabasePath(path);
+        expect(contender()).toBe("SQLITE_BUSY");
+        store.db.exec("ROLLBACK");
+        expect(contender()).toBe("acquired");
+      } finally {
+        second.close();
+      }
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
