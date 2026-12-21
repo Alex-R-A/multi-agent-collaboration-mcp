@@ -164,6 +164,11 @@ export function recoveryFile(path) {
 /** Check ownership before SQLite can open or clean up neighboring files. */
 export function checkDbFiles(named, { allowEmpty = false, tighten = false } = {}) {
   const filename = named.path;
+  // better-sqlite3 trims its filename. A symlink can resolve to a name
+  // whose trimmed form is an entirely different database.
+  if (filename !== filename.trim()) {
+    throw new Error("Resolved database path has leading or trailing whitespace. Use a filename without it.");
+  }
   const uid = process.getuid?.();
   const verifiedFds = [];
   let shmToTighten = null;

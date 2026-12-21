@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,25 @@ test("a file-backed store exposes the canonical path it opened", () => {
     expect(store.path).toBe(realpathSync(requested));
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("a resolved filename cannot be trimmed to a different database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aichat-path-"));
+  const file = join(dir, "two words.db");
+  const alias = join(dir, "current.db");
+  try {
+    new ChatStore(file).close();
+    const padded = file + " ";
+    writeFileSync(padded, readFileSync(file));
+    chmodSync(padded, 0o640);
+    symlinkSync(padded, alias);
+    expect(() => new ChatStore(alias).close()).toThrow(/trailing whitespace/);
+    expect(statSync(padded).mode & 0o777).toBe(0o640);
+    const { dev, ino } = statSync(padded, { bigint: true });
+    expect(() => checkDbFiles({ path: padded, dev, ino })).toThrow(/trailing whitespace/);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
