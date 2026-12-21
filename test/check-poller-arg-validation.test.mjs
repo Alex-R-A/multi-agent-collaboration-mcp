@@ -82,6 +82,20 @@ describe("CLI argument validation for check", () => {
 });
 
 describe("CLI argument validation for poller", () => {
+  it("routes early failures only to a single explicit database", () => {
+    const target = join(sandbox, "target.db");
+    const ambient = join(sandbox, "chat.db.issues.jsonl");
+    const before = existsSync(ambient) ? readFileSync(ambient, "utf8") : "";
+    for (const args of [["--interval", "0", "--db", target], ["--db=" + target, "--interval", "0"],
+      ["--db", target, "--interval", "0", "--db", target + "2"]]) {
+      expect(run(POLLER, args).status).toBe(2);
+    }
+    const entries = readFileSync(target + ".issues.jsonl", "utf8").trim().split("\n").map(JSON.parse);
+    expect(entries.map(e => e.field)).toEqual(["--interval", "--interval"]);
+    expect(existsSync(target + "2.issues.jsonl")).toBe(false);
+    expect(existsSync(ambient) ? readFileSync(ambient, "utf8") : "").toBe(before);
+  });
+
   it("rejects missing and malformed arguments", () => {
     const missingAgent = run(POLLER, ["--timeout", "1"]);
     expect(missingAgent.status).toBe(2);

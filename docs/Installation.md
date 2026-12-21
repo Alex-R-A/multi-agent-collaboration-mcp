@@ -482,9 +482,10 @@ stderr and watcher previews separately. Logging is best effort. A missing
 entry cannot prove that a client received a response.
 
 Writers use a temporary directory ending in `.issues.jsonl.rotate` to
-coordinate rotation. If the error on stderr persists after an abrupt exit,
-stop all writers for that database before removing an empty leftover lock
-directory. A busy or stuck lock can cause a writer to skip a record.
+coordinate rotation. Writers recover an empty lock or a marker whose process
+has exited. They skip rotation if ownership is unclear. If the error on
+stderr persists, stop all writers for that database before inspecting the
+lock. A busy lock can cause a writer to skip a record.
 
 ## Upgrading from an earlier version
 

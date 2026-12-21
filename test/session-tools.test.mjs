@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -863,6 +863,29 @@ test("diagnostics omit successes and private input, summarize repeats and rotate
     expect(statSync(log + ".1").size).toBe(512 * 1024);
     expect(JSON.parse(readFileSync(log, "utf8")).tool).toBe("get_message");
   });
+});
+
+test.each(["empty", "exited"])("rotation recovers a lock left %s", async kind => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-recovery-"));
+  const db = join(dir, "trial.db");
+  const log = db + ".issues.jsonl";
+  const lock = log + ".rotate";
+  try {
+    writeFileSync(log, "x".repeat(512 * 1024), { mode: 0o600 });
+    mkdirSync(lock);
+    if (kind === "exited") {
+      const child = spawnSync(process.execPath, ["-e", ""]);
+      expect(child.status).toBe(0);
+      mkdirSync(join(lock, child.pid + "-a32Bcc"));
+    }
+    const { writeIssue } = await import("../web/diagnostics.mjs");
+    writeIssue(db, "viewer", "recover-" + kind);
+    expect(JSON.parse(readFileSync(log, "utf8")).event).toBe("recover-" + kind);
+    expect(statSync(log + ".1").size).toBe(512 * 1024);
+    expect(existsSync(lock)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("three simultaneous writers retain the previous log and every issue across one rotation", async () => {

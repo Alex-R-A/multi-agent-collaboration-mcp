@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -392,13 +392,16 @@ test.skipIf(process.platform === "win32")("MCP startup rejects a non-regular dat
   try {
     const fifo = join(dir, "pipe.db");
     expect(spawnSync("mkfifo", [fifo], { timeout: 1000 }).status).toBe(0);
-    for (const path of [fifo, dir]) {
+    const invalid = join(dir, "directory");
+    mkdirSync(invalid);
+    for (const path of [fifo, invalid]) {
       const result = spawnSync(process.execPath, [
         fileURLToPath(new URL("../dist/index.js", import.meta.url)),
       ], { env: { ...process.env, AGENT_CHAT_DB: path }, encoding: "utf8", timeout: 2000 });
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("database path must be a regular file");
+      expect(existsSync(dir + ".issues.jsonl")).toBe(false);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,6 +1,55 @@
 // The MCP, poller and standalone viewer share a private append-only issue
 // file. Callers supply server-defined fields only, never raw errors or inputs.
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+
+import { basename, join } from "node:path";
+
+// Publish a nonempty directory atomically. Removing the exact, unique
+// marker cannot revoke a later owner's lock, even with concurrent cleaners.
+function rotationLock(lock) {
+  const stage = mkdtempSync(lock + "-");
+  const marker = process.pid + "-" + basename(stage).slice(-6);
+  let acquired = false;
+  try {
+    mkdirSync(join(stage, marker), { mode: 0o700 });
+    try {
+      renameSync(stage, lock);
+      acquired = true;
+      return () => {
+        rmdirSync(join(lock, marker));
+        removeEmpty(lock);
+      };
+    } catch (error) {
+      if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code)) throw error;
+    }
+    const current = lstatSync(lock, { throwIfNoEntry: false });
+    if (!current?.isDirectory()) return;
+    const entries = readdirSync(lock);
+    if (entries.length === 0) return removeEmpty(lock);
+    if (entries.length !== 1 || !/^\d+-[a-zA-Z0-9]{6}$/.test(entries[0])) return;
+    try {
+      process.kill(Number(entries[0].split("-")[0]), 0);
+    } catch (error) {
+      if (error.code !== "ESRCH") return;
+      rmdirSync(join(lock, entries[0]));
+      removeEmpty(lock);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  } finally {
+    if (!acquired) {
+      removeEmpty(join(stage, marker));
+      removeEmpty(stage);
+    }
+  }
+}
+
+function removeEmpty(path) {
+  try { rmdirSync(path); }
+  catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
 
 export const PROCESS_STARTED_AT = new Date(Date.now() - process.uptime() * 1000).toISOString();
 let version = "0.0.0-dev";
@@ -62,11 +111,8 @@ export function writeIssue(dbPath, source, event, detail = {}) {
           writeFileSync(fd, line);
           return;
         }
-        const lock = path + ".rotate";
-        try {
-          mkdirSync(lock, { mode: 0o700 });
-        } catch (error) {
-          if (error.code !== "EEXIST") throw error;
+        const release = rotationLock(path + ".rotate");
+        if (!release) {
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
           continue;
         }
@@ -78,7 +124,7 @@ export function writeIssue(dbPath, source, event, detail = {}) {
             renameSync(path, path + ".1");
           }
         } finally {
-          rmdirSync(lock);
+          release();
         }
       } finally {
         closeSync(fd);

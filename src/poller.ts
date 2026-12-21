@@ -151,7 +151,6 @@ function parseArgs(argv: string[]): Args {
     }
     else if (flag === "--db") {
       db = take();
-      logDb = dbPath(db);
     }
     else if (flag === "--interval") {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
@@ -488,9 +487,18 @@ async function sleepWhileOwnerAlive(
 }
 
 let database: Database.Database | null = null;
-// Never aim an argument error at the default database when an explicit
-// override hasn't been parsed yet. No argv strings belong in the record.
-let logDb = process.argv.slice(2).some(arg => /^--db(?:=|$)/.test(arg)) ? "" : dbPath();
+// Invalid options can precede --db. Never guess between competing paths
+// or write their values to the issue record.
+function argumentLogDb(argv: string[]): string {
+  const flags = argv.filter(arg => /^--db(?:=|$)/.test(arg));
+  if (!flags.length) return dbPath();
+  if (flags.length !== 1) return "";
+  const index = argv.indexOf(flags[0]);
+  if (index && /^--(agent|room|owner-pid|owner-token|interval|timeout|until|assignment-seqs)$/.test(argv[index - 1])) return "";
+  const value = flags[0] === "--db" ? argv[index + 1] : flags[0].slice(5);
+  return value?.trim() && !value.startsWith("--") ? dbPath(value) : "";
+}
+let logDb = argumentLogDb(process.argv.slice(2));
 let phase = "arguments";
 let ownsLock = false;
 let roomId: number | undefined;
@@ -564,6 +572,7 @@ try {
   const args = parseArgs(process.argv.slice(2));
   phase = "database_preflight";
   const requestedPath = dbPath(args.db);
+  logDb = requestedPath;
   if (requestedPath === ":memory:" || !existsSync(requestedPath)) {
     argumentError(`database not found: ${requestedPath}`);
   }

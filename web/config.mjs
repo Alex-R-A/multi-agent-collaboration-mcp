@@ -63,12 +63,12 @@ function readFile(path) {
     throw new Error(`${path} must contain a JSON object`);
   }
   for (const [key, value] of Object.entries(data)) {
-    const rule = KEYS[key];
-    if (!rule) {
+    if (!Object.hasOwn(KEYS, key)) {
       throw new Error(
         `${path}: unknown key "${key}" (known: ${Object.keys(KEYS).join(", ")})`,
       );
     }
+    const rule = KEYS[key];
     if (rule.type === "boolean" && typeof value !== "boolean") {
       throw new Error(`${path}: "${key}" must be true or false`);
     }
