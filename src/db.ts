@@ -1117,6 +1117,9 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
     ) {
       throw new Error("file is not an Agent Chat database");
     }
+    // Even an identical chmod changes ctime on each watcher launch.
+    const toTighten: number[] = [];
+    if ((file.mode & 0o7777n) !== 0o600n) toTighten.push(fd);
     for (const suffix of RECOVERY_SUFFIXES) {
       const sidecarPath = filename + suffix;
       const namedSidecar = lstatSync(sidecarPath, {
@@ -1140,7 +1143,7 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
       // metadata check above (regular file, one link, owned by us) stands, and
       // permissions are tightened by path after validation.
       if (suffix === "-shm") {
-        shmToTighten = sidecarPath;
+        if ((namedSidecar.mode & 0o7777n) !== 0o600n) shmToTighten = sidecarPath;
         continue;
       }
       const sidecarFd = openSync(sidecarPath, CHECK_OPEN_FLAGS);
@@ -1155,11 +1158,12 @@ export function checkedDatabasePath(path: string, allowEmpty = false): string {
       ) {
         throw new Error(`unsafe SQLite sidecar: ${sidecarPath}`);
       }
+      if ((openedSidecar.mode & 0o7777n) !== 0o600n) toTighten.push(sidecarFd);
     }
     // Tighten only after every path passed validation. All of these
     // descriptors are closed before SQLite opens the database: closing an
     // auxiliary descriptor afterward can release this process's POSIX locks.
-    for (const verifiedFd of verifiedFds) {
+    for (const verifiedFd of toTighten) {
       try {
         fchmodSync(verifiedFd, 0o600);
       } catch {}
@@ -4367,7 +4371,10 @@ export class ChatStore {
     };
   }
 
-  private messageBodySlice(env: RawMessage, off: number, cap: number) {
+  private messageBodySlice(
+    env: RawMessage, off: number, cap: number,
+    reads: { chunks?: Database.Statement; body?: Database.Statement } = {},
+  ) {
     const total = codepointLen(env);
     let chunk = "";
     if (off < total && env.body_chunked === 1) {
@@ -4376,14 +4383,13 @@ export class ChatStore {
       const endChunk = Math.floor(
         (endOffset - 1) / MESSAGE_BODY_CHUNK_CODEPOINTS,
       );
-      const rows = this.db
-        .prepare(
-          `SELECT chunk_no, body, body_cp
-           FROM message_body_chunks
-           WHERE message_id = ? AND chunk_no BETWEEN ? AND ?
-           ORDER BY chunk_no`,
-        )
-        .all(env.id, startChunk, endChunk) as {
+      reads.chunks ??= this.db.prepare(
+        `SELECT chunk_no, body, body_cp
+         FROM message_body_chunks
+         WHERE message_id = ? AND chunk_no BETWEEN ? AND ?
+         ORDER BY chunk_no`,
+      );
+      const rows = reads.chunks.all(env.id, startChunk, endChunk) as {
         chunk_no: number;
         body: string;
         body_cp: number;
@@ -4417,9 +4423,8 @@ export class ChatStore {
         cap,
       );
     } else if (off < total) {
-      const win = this.db
-        .prepare("SELECT body FROM messages WHERE id = ?")
-        .get(env.id) as { body: string } | undefined;
+      reads.body ??= this.db.prepare("SELECT body FROM messages WHERE id = ?");
+      const win = reads.body.get(env.id) as { body: string } | undefined;
       if (!win) return undefined;
       chunk = sliceCodepoints(win.body, off, cap);
     }
@@ -4472,8 +4477,11 @@ export class ChatStore {
       // Reserve space for the wrapper. Each JSONL fragment must itself
       // survive a second round of escaping in the MCP response.
       let remaining = MAX_BULK_RESULT_CHARS - 1024;
+      // Reuse only this page's statements. No rows survive the read snapshot.
+      const metadata = this.rawMessageStatement(1, false);
+      const reads = {};
       for (let i = 0; seq <= end && i < MAX_BULK_READ_ROWS; i++) {
-        const row = this.getRawMessage(roomId, seq, 1, false);
+        const row = metadata.get(roomId, seq);
         if (!row) throw new Error(`Missing export sequence ${seq}`);
         const prefix = offset ? "" : JSON.stringify({
           room_id: roomId, seq, author: row.agent_id, reply_to: row.reply_to_seq,
@@ -4487,7 +4495,7 @@ export class ChatStore {
           if (!jsonl) throw new Error("Export metadata exceeds the page budget");
           break;
         }
-        const slice = this.messageBodySlice(row, offset, cap);
+        const slice = this.messageBodySlice(row, offset, cap, reads);
         if (!slice || (offset && offset >= slice.total)) throw new Error("Invalid export offset");
         offset += slice.consumed;
         const complete = offset === slice.total;
@@ -4837,12 +4845,14 @@ export class ChatStore {
     bodyCap: number = DEFAULT_MAX_BYTES,
     includeBody = true,
   ): RawMessage | undefined {
-    return this.db
-      .prepare(
-        `SELECT ${messageCols(bodyCap, includeBody)} FROM ${MESSAGE_FROM}
-         WHERE g.room_id = ? AND g.seq = ?`,
-      )
-      .get(roomId, seq) as RawMessage | undefined;
+    return this.rawMessageStatement(bodyCap, includeBody).get(roomId, seq);
+  }
+
+  private rawMessageStatement(bodyCap: number, includeBody: boolean) {
+    return this.db.prepare<[number, number], RawMessage>(
+      `SELECT ${messageCols(bodyCap, includeBody)} FROM ${MESSAGE_FROM}
+       WHERE g.room_id = ? AND g.seq = ?`,
+    );
   }
 
   /**
@@ -5093,12 +5103,14 @@ export class ChatStore {
 
   /** Count of messages newer than the marker that the agent did NOT write. */
   unreadCount(roomId: number, lastReadSeq: number, agentId: string): number {
+    // Two covering ranges avoid fetching each message to compare its author.
+    // Count actual rows so gaps from a direct writer cannot inflate totals.
     const { c } = this.db
       .prepare(
-        `SELECT COUNT(*) AS c FROM messages
-         WHERE room_id = ? AND seq > ? AND agent_id != ?`,
+        `SELECT (SELECT COUNT(*) FROM messages WHERE room_id = @room AND seq > @after)
+              - (SELECT COUNT(*) FROM messages WHERE room_id = @room AND agent_id = @agent AND seq > @after) AS c`,
       )
-      .get(roomId, lastReadSeq, agentId) as { c: number };
+      .get({ room: roomId, after: lastReadSeq, agent: agentId }) as { c: number };
     return c;
   }
 
@@ -5208,8 +5220,9 @@ export class ChatStore {
     const rows = db.prepare(
       `WITH counts AS MATERIALIZED (
          SELECT mb.room_id, r.name,
-           (SELECT COUNT(*) FROM messages g
-            WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id) AS unread,
+           (SELECT COUNT(*) FROM messages g WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq)
+           - (SELECT COUNT(*) FROM messages g
+              WHERE g.room_id = mb.room_id AND g.agent_id = mb.agent_id AND g.seq > mb.last_read_seq) AS unread,
            (SELECT COUNT(*) FROM messages g INDEXED BY idx_messages_directed_candidates
             WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq AND g.agent_id != mb.agent_id
               AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
@@ -5680,6 +5693,20 @@ export class ChatStore {
       Number.MAX_SAFE_INTEGER,
     );
     const tx = this.db.transaction(() => {
+      // Reuse the first page's exact count to bound the global index walk.
+      // Use matching ids directly, since room seq need not follow id order.
+      // Recounting on continuations would make a complete walk quadratic.
+      const inbox = afterId === 0 ? this.db.prepare(
+        `SELECT COUNT(*) AS td, MIN(g.id) AS first, MAX(g.id) AS last FROM messages g
+         JOIN memberships mb ON mb.room_id = g.room_id
+              AND mb.agent_id = ? AND mb.left_at IS NULL
+         WHERE g.seq > mb.last_read_seq
+           AND g.agent_id != ?
+           AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+           AND ${directedAt("g")}`,
+      ).get(agentId, agentId, agentId, agentId) as {
+        td: number; first: number | null; last: number | null;
+      } : undefined;
       // Fetch ONE more than `limit` so a page cut by the ROW limit (not the
       // byte budget) is detectable. Without the probe, my_mentions was the only
       // bulk reader with no "more remain" signal when exactly `limit` directed
@@ -5691,7 +5718,7 @@ export class ChatStore {
       // Seek exact ids when the caller has few unread candidates, even if
       // those rooms are interleaved with a busy unrelated room. Never walk
       // back through a deep global cursor to assemble a large id list.
-      const ids = this.db.prepare(
+      const ids = inbox?.td === 0 ? [] : this.db.prepare(
         `SELECT g.id FROM memberships mb
          CROSS JOIN messages g INDEXED BY idx_messages_directed_candidates
          WHERE mb.agent_id = ? AND mb.left_at IS NULL AND g.room_id = mb.room_id
@@ -5699,6 +5726,8 @@ export class ChatStore {
          LIMIT 65`,
       ).pluck().all(agentId) as number[];
       const sparse = ids.length < 65;
+      const start = inbox?.first && !sparse ? Math.max(0, inbox.first - 1) : afterId;
+      const bounds = sparse ? [JSON.stringify(ids.filter(id => id > afterId))] : inbox ? [inbox.last] : [];
       const { rows: fetched, exhausted } = this.fetchBounded<
         RawMessage & { gid: number; room_id: number; room_name: string }
       >(
@@ -5707,7 +5736,7 @@ export class ChatStore {
            FROM messages g INDEXED BY idx_messages_directed_global
            LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
            JOIN rooms r ON r.id = g.room_id
-           WHERE g.id > ? ${sparse ? "AND g.id IN (SELECT value FROM json_each(?))" : ""}
+           WHERE g.id > ? ${sparse ? "AND g.id IN (SELECT value FROM json_each(?))" : inbox ? "AND g.id <= ?" : ""}
              AND g.agent_id != ?
              AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
              AND ${directedAt("g")}
@@ -5718,7 +5747,7 @@ export class ChatStore {
              )
            ORDER BY g.id ASC LIMIT ?`,
         ),
-        [afterId, ...(sparse ? [JSON.stringify(ids.filter(id => id > afterId))] : []), agentId, agentId, agentId, agentId, limit + 1],
+        [start, ...bounds, agentId, agentId, agentId, agentId, limit + 1],
         maxBytes,
       );
       const hasExtra = fetched.length > limit;
@@ -5736,24 +5765,7 @@ export class ChatStore {
             by_room_truncated?: true;
           }
         | undefined;
-      if (afterId === 0) {
-        // The initial page carries one inbox snapshot. Recomputing these full
-        // aggregates on every continuation page makes a complete walk
-        // quadratic in the unread backlog.
-        const { td } = this.db
-          .prepare(
-            `SELECT COUNT(*) AS td FROM messages g
-             JOIN memberships mb ON mb.room_id = g.room_id
-                  AND mb.agent_id = ? AND mb.left_at IS NULL
-             WHERE g.seq > mb.last_read_seq
-               AND g.agent_id != ?
-               AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
-               AND ${directedAt("g")}`,
-          )
-          .get(agentId, agentId, agentId, agentId) as {
-          td: number;
-        };
-
+      if (inbox) {
         // Fetch only the TOP rooms by directed count in SQL (bounded memory),
         // most-directed first, then trim to the byte budget. The query lives in
         // unreadByRoom, shared with catch_up's rooms_with_unread.
@@ -5763,7 +5775,7 @@ export class ChatStore {
         const trimmed = fitRoomSummary(byRoomFetch.rooms, roomBudget);
         const byRoomTruncated = trimmed.sizeTrimmed || byRoomFetch.truncated;
         summary = {
-          total_directed: td,
+          total_directed: inbox.td,
           by_room: trimmed.rooms,
           ...(byRoomTruncated ? { by_room_truncated: true } : {}),
         };
@@ -6106,18 +6118,14 @@ export class ChatStore {
       // retry reports the same number. Agents that skip with message_id were
       // observed losing the passed-over messages for good, because catch_up
       // starts after the marker; the count lets the response say so.
-      const skipped =
-        target > previous
-          ? (
-              this.db
-                .prepare(
-                  `SELECT COUNT(*) AS c FROM messages
-                    WHERE room_id = ? AND seq > ? AND seq ${opts.excludeTarget === true ? "<" : "<="} ?
-                      AND agent_id != ?`,
-                )
-                .get(roomId, previous, target, agentId) as { c: number }
-            ).c
-          : 0;
+      let skipped = 0;
+      if (target > previous) {
+        const range = `room_id = @room AND seq > @previous AND seq ${opts.excludeTarget === true ? "<" : "<="} @target`;
+        skipped = this.db.prepare(
+          `SELECT (SELECT COUNT(*) FROM messages WHERE ${range})
+                - (SELECT COUNT(*) FROM messages WHERE ${range} AND agent_id = @agent)`,
+        ).pluck().get({ room: roomId, previous, target, agent: agentId }) as number;
+      }
       const result: MarkReadResult = {
         previous,
         new: target,

@@ -22,6 +22,72 @@ function fixture(run) {
   }
 }
 
+test("unread totals use covering indexes and stay exact across gaps, own posts and pruning", () => {
+  fixture(({ s, room, a, b, post }) => {
+    expect(s.unreadCount(room, 0, b)).toBe(0);
+    post(a); post(b); post(a); post(a, "tag", [b]); post(b);
+    s.db.prepare("DELETE FROM messages WHERE room_id = ? AND seq = 3").run(room);
+    const prepare = s.db.prepare;
+    const queries = [];
+    s.db.prepare = function(sql) {
+      queries.push(sql);
+      return prepare.call(this, sql);
+    };
+    try {
+      expect(s.unreadCount(room, 0, b)).toBe(2);
+      expect(s.unreadByRoom(b, 10).rooms).toMatchObject([{ unread: 2, directed: 1 }]);
+    } finally { s.db.prepare = prepare; }
+    const plans = [
+      s.db.prepare("EXPLAIN QUERY PLAN " + queries[0]).all({ room, after: 0, agent: b }),
+      s.db.prepare("EXPLAIN QUERY PLAN " + queries[1]).all(b, b, b, 11),
+    ];
+    for (const plan of plans) {
+      const scans = plan.map(row => row.detail).filter(detail => detail.includes("COVERING INDEX"));
+      expect(scans.some(detail => detail.includes("(room_id=? AND seq>?)"))).toBe(true);
+      expect(scans.some(detail => detail.includes("(room_id=? AND agent_id=? AND seq>?)"))).toBe(true);
+    }
+    s.pruneMessages(room, a, 2, true);
+    expect(s.unreadCount(room, 0, b)).toBe(1);
+    expect(s.unreadByRoom(b, 10).rooms).toMatchObject([{ unread: 1, directed: 1 }]);
+    expect(s.catchUp(room, b, 1)).toMatchObject({ remaining: 0, messages: [{ seq: 4 }] });
+    expect(s.unreadByRoom(b, 10).rooms).toEqual([]);
+  });
+});
+
+test("skip counts preserve sparse inclusive and exclusive boundaries on replay", () => {
+  fixture(({ s, room, a, b, post }) => {
+    post(a); post(b); post(a); post(a); post(a);
+    s.db.prepare("DELETE FROM messages WHERE room_id = ? AND seq = 3").run(room);
+    expect(s.markRead(room, b, 4)).toMatchObject({ skipped_unread: 2 });
+    expect(s.markRead(room, b, 0)).not.toHaveProperty("skipped_unread");
+    const mark = () => s.markRead(room, b, 4, { operationId: "skip", requestKey: "receipt" }, { excludeTarget: true });
+    const receipt = mark();
+    expect(receipt).toMatchObject({ previous: 0, new: 4, skipped_unread: 1 });
+    s.pruneMessages(room, a, 1, true);
+    expect(mark()).toEqual(receipt);
+    expect(s.getCursor(room, b).last_read_seq).toBe(4);
+  });
+});
+
+test("a mixed export page prepares each query once and preserves each body", () => {
+  fixture(({ s, room, a, post }) => {
+    const bodies = Array.from({ length: 24 }, (_, i) => String(i) + (i % 2 ? "q".repeat(1500) : "short"));
+    for (const body of bodies) post(a, body);
+    const prepare = s.db.prepare;
+    let count = 0;
+    s.db.prepare = function(sql) {
+      count++;
+      return prepare.call(this, sql);
+    };
+    try {
+      const page = s.exportRoom(room, 1);
+      expect(page.next).toBeUndefined();
+      expect(page.jsonl.trimEnd().split("\n").map(line => JSON.parse(line).body)).toEqual(bodies);
+      expect(count).toBeLessThanOrEqual(4);
+    } finally { s.db.prepare = prepare; }
+  });
+});
+
 test("reopening replaces old indexes once and preserves messages, memberships and claim uniqueness", () => {
   fixture(({ s, post, a, b, room, file }) => {
     post(a, "root");
@@ -190,6 +256,41 @@ test("claims and assignments validate direct limits and latest joins disclose tr
     const result = s.joinRoom(room, late, { cursorStart: "latest" });
     expect(result.skipped_directed_seqs).toHaveLength(20);
     expect(result.skipped_directed_truncated).toBe(true);
+  });
+});
+
+test("a dense first mention page skips unrelated history on both sides of its matches", () => {
+  fixture(({ s, room, a, b, post }) => {
+    const other = mkRoom(s, "other").id;
+    s.joinRoom(other, a);
+    const outside = () => s.postMessage(other, a, "unrelated", "text", [b], null, null);
+    outside();
+    for (let i = 0; i < 65; i++) post(a, "someone else", ["third"]);
+    const prepare = s.db.prepare;
+    let visits = 0;
+    s.db.function("observe_inbox_id", () => { visits++; return 1; });
+    s.db.prepare = function(sql) {
+      if (sql.includes("idx_messages_directed_global") && sql.includes("g.id AS gid")) {
+        sql = sql.replace("WHERE g.id > ?", "WHERE observe_inbox_id() AND g.id > ?");
+      }
+      return prepare.call(this, sql);
+    };
+    try {
+      expect(s.myMentions(b, 1)).toMatchObject({ total_directed: 0, messages: [] });
+      expect(visits).toBe(0);
+      const first = post(a, "one", [b]);
+      const second = post(a, "two", [b]);
+      outside();
+      const page = s.myMentions(b, 5);
+      expect(page.total_directed).toBe(2);
+      expect(page.messages.map(m => m.seq)).toEqual([first, second]);
+      expect(visits).toBe(2);
+      const part = s.myMentions(b, 1);
+      const more = s.myMentions(b, 1, undefined, undefined, part.next_after_id);
+      expect(more.messages.map(m => m.seq)).toEqual([second]);
+      expect(more.total_directed).toBeUndefined();
+      expect(s.getCursor(room, b).last_read_seq).toBe(0);
+    } finally { s.db.prepare = prepare; }
   });
 });
 

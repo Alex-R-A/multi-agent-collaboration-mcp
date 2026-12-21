@@ -350,6 +350,9 @@ if (process.platform !== "win32") {
         const realFchmod = fs.fchmodSync;
         const calls = [];
         const targets = [dbPath, dbPath + "-wal", dbPath + "-shm"];
+        // Already-private files need no chmod. Make all three need repair
+        // inside the private temporary directory before injecting failure.
+        for (const path of targets) fs.chmodSync(path, 0o640);
         let failedDb = false;
         fs.fchmodSync = (fd, mode) => {
           const value = targets[calls.length];
@@ -390,7 +393,7 @@ if (process.platform !== "win32") {
   const chmodCalls = faultProbe.status === 0 ? JSON.parse(faultProbe.stdout) : [];
   check(
     "one chmod failure does not skip later database sidecars",
-    chmodCalls.includes(faultDb + "-wal") && chmodCalls.includes(faultDb + "-shm"),
+    chmodCalls.includes(faultDb) && chmodCalls.includes(faultDb + "-wal") && chmodCalls.includes(faultDb + "-shm"),
     { status: faultProbe.status, stderr: faultProbe.stderr, chmodCalls },
   );
   rmSync(base, { recursive: true, force: true });

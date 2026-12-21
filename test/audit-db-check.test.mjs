@@ -231,6 +231,28 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "preflight repairs database permissions once without touching unchanged files",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aichat-preflight-mode-"));
+    const store = new ChatStore(join(dir, "chat.db"));
+    try {
+      const files = [store.path, store.path + "-wal", store.path + "-shm"];
+      const stamps = () => files.map(file => statSync(file, { bigint: true }).ctimeNs);
+      for (const file of files) chmodSync(file, 0o640);
+      checkedDatabasePath(store.path);
+      for (const file of files) expect(statSync(file).mode & 0o7777).toBe(0o600);
+      const privateTimes = stamps();
+      await new Promise(resolve => setTimeout(resolve, 25));
+      checkedDatabasePath(store.path);
+      expect(stamps()).toEqual(privateTimes);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "a second ChatStore in one process does not drop the first one's -shm locks",
   () => {
     // checkedDatabasePath used to open and close the -shm sidecar. POSIX locks
