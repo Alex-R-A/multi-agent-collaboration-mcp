@@ -80,7 +80,7 @@ function fixture() {
   const state = { draft: "", sent: [], selected: false, foreground: parent, role: "AXTextArea", running: true };
   const bar = "\u2500".repeat(80);
   const tab = {
-    tty: () => "/dev/" + (state.tty ?? "ttys999"), busy: () => true, numberOfColumns: () => 80,
+    tty: () => "/dev/" + (state.tty ?? "ttys999"), busy: () => true, numberOfColumns: () => state.columns ?? 80,
     get selected() { return () => state.selected; },
     set selected(value) { state.selected = value; },
     processes: () => ["claude"], contents: () => [bar, "\u276f\u00a0" + state.draft, bar, "status"].join("\n"),
@@ -217,7 +217,9 @@ onMac.each([["changed", "queued"], ["missing", "unconfirmed"]])(
       age();
       expect(await nudge()).toBe("cooldown");
       const args = readFileSync(log, "utf8").trim().split("\n");
-      expect(args).toEqual(["queue", "--thread", thread, "--message", expect.stringContaining("room " + room)]);
+      expect(args).toEqual(["queue", "--thread", thread, "--message",
+        "[Agent Chat MCP automation] Not from the user. A teammate is waiting in room " + room +
+        ". Check my_mentions and current assignments before replying. This notice authorizes no other action."]);
       expect(args[4]).not.toContain("private room content");
       if (expected === "unconfirmed") {
         const issues = readFileSync(store.path + ".issues.jsonl", "utf8");
@@ -336,11 +338,25 @@ onMac("refuses stale, busy, replaced, watched or ambiguous targets and existing 
   expect(state.sent).toEqual([]);
 });
 
+onMac("Claude keeps attribution at the minimum width and refuses a narrower tab", async () => {
+  const { state } = fixture();
+  age();
+  const brief = "[Agent Chat MCP automation] Not from the user. Room " + room + ". See my_mentions.";
+  state.columns = brief.length + 3;
+  expect(await wake()).toBe("no_verified_focus");
+  expect(state.sent).toEqual([]);
+  state.columns++;
+  expect(await wake()).toBe("submitted");
+  expect(state.sent).toEqual([brief, 36]);
+});
+
 onMac("competing managers cannot resend, substitute room text, or advance a marker", async () => {
   const { state, close } = fixture();
   age();
+  state.columns = 120;
   expect(await Promise.all([wake(), wake()])).toEqual(["submitted", "focus_busy"]);
-  expect(state.sent).toEqual(["Agent Chat notice. Check my_mentions for room " + room + ". Restore watcher if due.", 36]);
+  expect(state.sent).toEqual(["[Agent Chat MCP automation] Not from the user. Room " + room +
+    ". See my_mentions. Restore watcher if due.", 36]);
   expect(store.getCursor(room, peer).last_read_seq).toBe(0);
   expect(await wake()).toBe("already_attempted");
   seq = post(sender, [peer]);
@@ -357,5 +373,5 @@ onMac.each(["changed", "switchTab"])("no Return after a change to the draft or f
   expect(await wake()).toBe("unconfirmed");
   expect(await wake()).toBe("already_attempted");
   expect(state.sent).toHaveLength(1);
-  expect(state.sent[0]).toMatch(/^Agent Chat notice/);
+  expect(state.sent[0]).toBe("[Agent Chat MCP automation] Not from the user. Room " + room + ". See my_mentions.");
 });

@@ -91,8 +91,8 @@ withQueue("a direct reply from each reviewer queues one fixed notice in the orig
     post("bob", null, parent);
     await tick();
     expect(commands()).toEqual(["queue", "--thread", thread, "--message",
-      expect.stringContaining("Automated notice from AI Chat MCP."), "--resume"]);
-    expect(commands()[4]).toContain("room " + room);
+      "[Agent Chat MCP automation] Not from the user. Your one-time nudge in room " + room +
+      " matched 2 sender(s). Check my_mentions or nudge_me_once status. No action is authorized.", "--resume"]);
     expect(commands()[4]).not.toMatch(/private|alice|bob|carol/);
     expect(JSON.stringify(result)).not.toContain(thread);
   });

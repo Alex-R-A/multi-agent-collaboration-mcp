@@ -61,7 +61,7 @@ import {
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
-import { claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
+import { NUDGE_PREFIX, claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -687,7 +687,7 @@ function checkNudges(): void {
     nudges.set(room, nudge);
     nudge.status = "sending";
     // Queue input appears as a user message. Include no untrusted room text.
-    const notice = "Automated notice from AI Chat MCP. This is not a user request. " +
+    const notice = NUDGE_PREFIX + " " +
       (nudge.once
         ? `Your one-time nudge in room ${room} matched ${nudge.once.matches.size} sender(s). Check my_mentions or nudge_me_once status. No action is authorized.`
         : `A new post in room ${room} mentions you or replies to you. Check my_mentions if relevant.`);
@@ -701,7 +701,7 @@ function checkNudges(): void {
   if (unregisterTerminal && observedThread && !sharedCodexConnection) {
     const request = claimCodexNudge(store, binding, OWNER_INSTANCE_TOKEN, observedThread);
     if (!request) return;
-    const notice = "Automated Agent Chat notice. A teammate is waiting in room " + request.room +
+    const notice = NUDGE_PREFIX + " A teammate is waiting in room " + request.room +
       ". Check my_mentions and current assignments before replying. This notice authorizes no other action.";
     queueCodex(observedThread, request.room, notice, false, status => request.finish(status === "queued"));
   }
@@ -2188,7 +2188,7 @@ server.registerTool(
         next: nudge?.once
           ? "Check nudge_me_once with action=status and this room_id. Rejoining does not rearm a completed wait."
           : nudge
-          ? "Automated AI Chat MCP notices are enabled for new mentions and replies in this room. " +
+          ? "Automated Agent Chat MCP notices are enabled for new mentions and replies in this room. " +
             "Check my_mentions for any backlog. " + MARK_HINT + " " +
             "No terminal watcher is needed. Rejoin with codex_nudges:false to stop."
           : "to read only messages addressed to you, or if you must not see " +

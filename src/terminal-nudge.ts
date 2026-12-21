@@ -13,6 +13,9 @@ import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/wat
 
 const run = promisify(execFile);
 
+export const NUDGE_PREFIX = "[Agent Chat MCP automation] Not from the user.";
+const WATCHER_REMINDER = " Restore watcher if due.";
+
 export function terminalEnabled(db: string) {
   if (process.platform !== "darwin" || db === ":memory:") return false;
   try {
@@ -91,7 +94,8 @@ function run(args) {
   }
   if (tabs.length !== 1) return "no_tab"
   const {w, t} = tabs[0]
-  if (t.numberOfColumns() < notice.length + 4 ||
+  const columns = t.numberOfColumns()
+  if (columns < notice.length + 4 ||
       !t.processes().some(p => p === "claude" || p === "claude.exe")) return "no_tab"
   const lines = t.contents().split("\n")
   const bar = /^\u2500{20,}\s*$/
@@ -121,7 +125,7 @@ function run(args) {
   if (!app.frontmost() || app.attributes.byName("AXFocusedUIElement").value().role() !== "AXTextArea" ||
       t.contents().split("\n").slice(top, bottom + 1).join("\n") !== lines.slice(top, bottom + 1).join("\n") ||
       !t.busy() || t.tty() !== tty || !t.selected() || !w.frontmost() || !term.frontmost()) return "focus_lost"
-  if (step === "focus") return "ready"
+  if (step === "focus") return columns >= notice.length + 4 + ${WATCHER_REMINDER.length} ? "ready" : "compact"
   if (step === "insert") {
     events.keystroke(notice)
     return "inserted"
@@ -304,7 +308,7 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
       return queueResult(path, target.id);
     }
     if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";
-    const notice = "Agent Chat notice. Check my_mentions for room " + room + ". Restore watcher if due.";
+    const brief = NUDGE_PREFIX + " Room " + room + ". See my_mentions.";
     const check = async () => {
       const fg = await foreground(pid, parent);
       if (!fg || !terminalEnabled(db)) return;
@@ -321,8 +325,10 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     };
     const tty = await check();
     if (!tty) return "not_idle_or_changed";
-    const focused = await terminal(tty, notice, "focus");
-    if (focused !== "ready") return focused === "composer" ? "no_empty_prompt" : "no_verified_focus";
+    const focused = await terminal(tty, brief, "focus");
+    if (focused !== "ready" && focused !== "compact") return focused === "composer" ? "no_empty_prompt" : "no_verified_focus";
+    // Choose once so a resize cannot change the draft accepted at Return.
+    const notice = focused === "compact" ? brief : brief + WATCHER_REMINDER;
     if (await check() !== tty) return "not_idle_or_changed";
     // Reserve before sending any input. Never retry on timeout or ambiguity.
     const fd = openSync(path, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);

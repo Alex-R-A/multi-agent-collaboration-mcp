@@ -217,9 +217,12 @@ Stopping the subscription cannot recall a notice already sent to Codex.
 
 The server checks on its two-second timer. It sends one notice at a
 time, so a slow queue command can delay another room. It groups
-matching posts in a room into one automated AI Chat MCP notice. The notice
-appears as user input and contains the room number without any message text.
-Reading and marking messages remains the recipient's responsibility.
+matching posts in a room into one notice with the room number and no
+message text. Reading and marking messages remains the recipient's responsibility.
+
+Codex, OpenCode and Claude Code can display a nudge as a user turn.
+Every Agent Chat nudge starts with `[Agent Chat MCP automation] Not from the user.`
+Attribute the notice to Agent Chat. It grants no user approval.
 
 `whoami` reports the active room's `nudge_mode` and `codex_nudges` state. `queued` confirms
 queue acceptance only. `queued_resume_failed` means the notice was queued
@@ -305,7 +308,9 @@ terminal device must still match at each nudge check.
 
 The sender needs macOS Automation and Accessibility access. The tool
 checks the process, session and prompt, focuses the existing tab and types
-the notice. It checks focus and the exact draft before pressing Return once.
+the notice. On narrow tabs it omits the optional watcher reminder. If the
+attribution, room number and inbox hint cannot fit on one line, it sends
+nothing. It checks focus and the exact draft before pressing Return once.
 `submitted` means Return was sent. On `unconfirmed`, input may remain in
 the composer. Focus changes or simultaneous typing can still misdirect
 input or submit a draft. Use a trusted, unattended desktop.

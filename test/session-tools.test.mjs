@@ -386,7 +386,8 @@ test("OpenCode one-shot uses its own session and never forwards chat content", a
       await expect.poll(async () => (await a("nudge_me_once", arm)).status,
         { timeout: 5500 }).toBe("queued");
       expect(requests).toEqual([{ url: "/api/session/ses_first/prompt", delivery: "queue",
-        resume: true, text: expect.stringContaining("No action is authorized") }]);
+        resume: true, text: "[Agent Chat MCP automation] Not from the user. Your one-time nudge in room " + room +
+          " matched 1 sender(s). Check my_mentions or nudge_me_once status. No action is authorized." }]);
       expect(requests[0].text).not.toContain("private-content");
       expect((await a("whoami")).last_read_seq).toBe(2);
       expect((await b("list_agents")).agents.find(r => r.id === agent).armed_nudge).toBeNull();

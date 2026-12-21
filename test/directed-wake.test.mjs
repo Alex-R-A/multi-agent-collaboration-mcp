@@ -199,9 +199,9 @@ if [ -f "$LOG.fail" ]; then exit 1; fi
     await waitFor("queued");
     await waitTick();
     const args = readFileSync(log, "utf8").trim().split("\n");
-    expect(args).toEqual(["queue", "--thread", thread, "--message", expect.stringContaining(`room ${room}`), "--resume"]);
-    expect(args[4]).toContain("Automated notice from AI Chat MCP");
-    expect(args[4]).toContain("not a user request");
+    expect(args).toEqual(["queue", "--thread", thread, "--message",
+      "[Agent Chat MCP automation] Not from the user. A new post in room " + room +
+      " mentions you or replies to you. Check my_mentions if relevant.", "--resume"]);
     expect(args[4]).not.toContain("untrusted");
     writeFileSync(log + ".warn", "");
     store.postMessage(room, "sender", "response", "text", null, own.seq, null);
