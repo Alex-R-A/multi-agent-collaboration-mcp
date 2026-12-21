@@ -455,6 +455,7 @@ test.each([false, true])("release probe preserves read markers and accepts known
     store.db.exec(`DROP TRIGGER keep_deleted_catch_up;
       DROP TABLE deleted_catch_up;
       DROP INDEX idx_claims_expiry;
+      DROP INDEX idx_memberships_room_present;
       DROP INDEX idx_messages_reply;
       CREATE INDEX idx_messages_reply ON messages(room_id, reply_to_seq);`);
   } finally { store.close(); }
@@ -471,6 +472,7 @@ test.each([false, true])("release probe preserves read markers and accepts known
   const originalDb = openDatabase(database, { readonly: true, fileMustExist: true });
   try {
     expect(originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='deleted_catch_up'").get()).toBeUndefined();
+    expect(originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='idx_memberships_room_present'").get()).toBeUndefined();
     expect(!!originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='assignment_events'").get()).toBe(hasAssignments);
   } finally { originalDb.close(); }
 });

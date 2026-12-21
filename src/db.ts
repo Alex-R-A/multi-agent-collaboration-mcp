@@ -1840,10 +1840,15 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS idx_messages_room_author_seq
         ON messages(room_id, agent_id, seq);
 
+      -- Keep rowid join order for history. Current room counts and rosters
+      -- can skip every former membership using the partial index.
+      CREATE INDEX IF NOT EXISTS idx_memberships_join_order ON memberships(room_id);
+      CREATE INDEX IF NOT EXISTS idx_memberships_room_present
+        ON memberships(room_id) WHERE left_at IS NULL;
+
       -- The memberships PK starts with room_id, while all-rooms poller probes
       -- start with one agent. Without this reverse index every quiet interval
       -- scanned the complete membership table before checking any room.
-      CREATE INDEX IF NOT EXISTS idx_memberships_join_order ON memberships(room_id);
       CREATE INDEX IF NOT EXISTS idx_memberships_agent_present
         ON memberships(agent_id, left_at, room_id);
 

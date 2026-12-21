@@ -88,6 +88,24 @@ test("a mixed export page prepares each query once and preserves each body", () 
   });
 });
 
+test("current membership counts and roster pages skip departed members in join order", () => {
+  fixture(({ s, room, a, b }) => {
+    const last = mkMember(s, room, "observer");
+    const roster = "SELECT agent_id FROM memberships WHERE room_id=? AND left_at IS NULL AND rowid>? ORDER BY rowid LIMIT 100";
+    const cursor = s.db.prepare("SELECT rowid FROM memberships WHERE room_id=? AND agent_id=?").pluck().get(room, a);
+    const plan = s.db.prepare("EXPLAIN QUERY PLAN " + roster).all(room, cursor).map(r => r.detail).join(" ");
+    expect(plan).toContain("idx_memberships_room_present");
+    expect(plan).not.toContain("TEMP B-TREE");
+    const members = () => s.db.prepare(roster).pluck().all(room, cursor);
+    s.leaveRoom(room, b);
+    expect(members()).toEqual([last]);
+    expect(s.listRooms().rooms[0].members).toBe(2);
+    s.joinRoom(room, b);
+    expect(members()).toEqual([b, last]);
+    expect(s.listRooms().rooms[0].members).toBe(3);
+  });
+});
+
 test("reopening replaces old indexes once and preserves messages, memberships and claim uniqueness", () => {
   fixture(({ s, post, a, b, room, file }) => {
     post(a, "root");
@@ -97,6 +115,7 @@ test("reopening replaces old indexes once and preserves messages, memberships an
       DROP INDEX idx_messages_reply;
       DROP INDEX idx_messages_supersedes;
       DROP INDEX idx_claims_room_key;
+      DROP INDEX idx_memberships_room_present;
       CREATE INDEX idx_messages_reply ON messages(room_id, reply_to_seq);
       CREATE INDEX idx_messages_supersedes ON messages(room_id, supersedes_seq);
       CREATE UNIQUE INDEX idx_claims_room_key ON claims(room_id, key) WHERE shared_scope IS NULL;
@@ -111,6 +130,7 @@ test("reopening replaces old indexes once and preserves messages, memberships an
         version = v;
         expect(next.getThread(room, 1).replies[0].content).toBe("child");
         expect(next.listRooms(1, 0, b).rooms[0].id).toBe(room);
+        expect(next.db.pragma("index_list(memberships)").find(i => i.name === "idx_memberships_room_present")?.partial).toBe(1);
         expect(next.claimResource(room, "owned", b, 60, null).granted).toBe(false);
         expect(next.db.pragma("foreign_key_check")).toEqual([]);
         expect(next.db.pragma("integrity_check", { simple: true })).toBe("ok");
