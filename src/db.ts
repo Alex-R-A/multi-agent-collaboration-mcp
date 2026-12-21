@@ -3651,6 +3651,7 @@ export class ChatStore {
         recipients?: RecipientStatus[];
         unavailableReply?: RecipientStatus;
         presentReply?: true;
+        omittedRecipients?: number;
         priority: boolean;
         client_message_id?: string;
       }
@@ -3883,12 +3884,14 @@ export class ChatStore {
         }
         replyToAgent = parent.agent_id;
       }
+      let omittedRecipients = 0;
       if (supersedesSeq !== null) {
         const target = this.db
           .prepare(
-            "SELECT agent_id FROM messages WHERE room_id = ? AND seq = ?",
+            "SELECT agent_id, mentions, reply_to_agent FROM messages WHERE room_id = ? AND seq = ?",
           )
-          .get(roomId, supersedesSeq) as { agent_id: string } | undefined;
+          .get(roomId, supersedesSeq) as
+          { agent_id: string; mentions: string | null; reply_to_agent: string | null } | undefined;
         if (!target) {
           throw new Error(
             `supersedes_seq ${supersedesSeq} does not exist in this room`,
@@ -3899,6 +3902,13 @@ export class ChatStore {
             `supersedes_seq ${supersedesSeq} was written by ${target.agent_id}; you can only supersede your own messages`,
           );
         }
+        const tags = target.mentions ? safeParse(target.mentions) : null;
+        const missing = new Set(Array.isArray(tags) ? tags : []);
+        if (target.reply_to_agent) missing.add(target.reply_to_agent);
+        missing.delete(agentId);
+        if (replyToAgent) missing.delete(replyToAgent);
+        for (const id of mentions ?? []) missing.delete(id);
+        omittedRecipients = missing.size;
       }
       // Check the full audience inside the insert transaction. Exact retries
       // above still recover committed posts after a recipient has left.
@@ -4025,6 +4035,7 @@ export class ChatStore {
             }
           : {}),
         ...(recipients !== undefined ? { recipients } : {}),
+        ...(omittedRecipients ? { omittedRecipients } : {}),
         ...(implicit && !implicit.present ? { unavailableReply: implicit } : {}),
         ...(replyToAgent !== null && replyToAgent !== agentId && (opts.requirePresent || implicit?.present)
           ? { presentReply: true as const } : {}),

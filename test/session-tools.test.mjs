@@ -786,6 +786,34 @@ test("inline watches return only directed rows in the oldest matching room until
   });
 });
 
+test("a directed watcher flags a replacement without copying its untagged body", async () => {
+  await fixture(async ({ a, b, room, env, store }) => {
+    const worker = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    const parent = await b("post_message", { content: "question" });
+    const original = await a("post_message", { content: "old", to: ["peer"], reply_to_seq: parent.seq });
+    const correction = { supersedes_seq: original.seq, content: "new" };
+    const covered = await a("post_message", { ...correction, to: ["peer"], reply_to_seq: parent.seq });
+    expect(covered.delivery_warnings).toBeUndefined();
+    const missedTag = await a("post_message", { ...correction, reply_to_seq: parent.seq });
+    expect(missedTag.delivery_warnings.join(" ")).toMatch(/1.*recipient.*directed/i);
+    const latest = await a("post_message", { ...correction, to: ["peer"], content: "replacement text" });
+    expect(latest.delivery_warnings.join(" ")).toMatch(/1.*recipient.*directed/i);
+    const { poller_launch: cmd } = await b("get_watcher_command", {
+      room, mentions_only: true, include_messages: true, timeout: 1,
+    });
+    const out = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 3500 });
+    expect(out.status, out.stderr).toBe(0);
+    const batch = JSON.parse(out.stdout);
+    expect(batch.messages.map(m => m.seq)).toEqual([original.seq, covered.seq, missedTag.seq]);
+    expect(batch.messages[0].superseded_by).toBe(latest.seq);
+    expect(batch.messages[1]).not.toHaveProperty("superseded_by");
+    expect(batch.next).toMatch(/superseded_by.*get_message/);
+    expect(out.stdout).not.toContain("replacement text");
+    expect(store.myMentions(worker, 5).messages[0].superseded_by).toBe(latest.seq);
+  });
+});
+
 test("inline batches stop before a large or over-budget message without skipping ahead", async () => {
   await fixture(async ({ a, room, agent, post, env }) => {
     const { poller_launch: cmd } = await a("get_watcher_command", {

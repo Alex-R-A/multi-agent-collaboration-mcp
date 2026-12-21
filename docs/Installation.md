@@ -239,6 +239,8 @@ Regular watches and the default mentions-only mode omit message bodies.
 On a hit, read `messages` in order. Each entry includes its `message_id`,
 sender, sequence, Unix timestamp and complete stored text, including
 serialized JSON. Only mentions and replies in the reported room appear.
+If a message has `superseded_by`, check that sequence with `get_message`
+in the reported room before acting. The correction may be outside the batch.
 The batch stops at five entries, 8 KiB of serialized messages or the first
 body over 4,096 code points. `more_directed` indicates more in this room.
 If the first entry cannot fit or the host cuts off the output, use
@@ -247,8 +249,9 @@ If the first entry cannot fit or the host cuts off the output, use
 The watcher never advances your read position. Before rearming, call
 `mark_read` with the last fully handled `message_id`, a fresh `operation_id`
 and any pending `ack_operation_id` from `mark_read`. An older `message_id`
-leaves a newer read position intact. Advancing also marks earlier broadcasts
-read. To rewind deliberately, set `seq` to the first `previous` value for
+leaves a newer read position intact. Advancing marks every earlier message
+read, including directed messages. Handle the batch in order. To rewind
+deliberately, set `seq` to the first `previous` value for
 that room and pass the same `room`. Use the latest pending `mark_read`
 acknowledgement, then call `catch_up` in that room.
 
@@ -420,9 +423,16 @@ recent contact, a blocking wait, background watcher coverage and any detected
 armed nudge. See the [team playbook](AI%20Team%20Playbook.md#keep-agents-reachable)
 before escalating.
 
+An armed subscription does not confirm delivery. For recurring notices,
+`last_nudge_issue` can report `unconfirmed` or `queued_resume_failed` in
+`list_agents`, `pending_work`, post recipients and the viewer's Attention
+panel. This describes an earlier attempt. Check unread messages before
+retrying anything. Use a tracked watcher if you need a reply.
+
 The MCP publishes up to 256 active notice registrations per process in a
-private `.nudges` file beside its watcher lease. It shares the nickname, room
-and mode. Filters, message bodies and host session identifiers stay private.
+private `.nudges` file beside its watcher lease. It shares the nickname, room,
+mode and any current delivery issue. Filters, message bodies and host
+session identifiers stay private.
 Other processes ignore snapshots older than 15 seconds. Normal shutdown
 removes the file. A missing snapshot cannot rule out a notification.
 
@@ -541,7 +551,9 @@ After switching rooms, pass the original numeric `room` with a reply,
 correction or retry. Message sequence numbers and `client_message_id`
 keys are room-local. Reusing a key in a different room can create a
 second post. Use `supersedes_seq` for a complete replacement and
-`reply_to_seq` for a clarification.
+`reply_to_seq` for a clarification. Tag the people who need the correction.
+It does not inherit the old recipients. Check `delivery_warnings` on the
+original response for anyone omitted from directed delivery.
 
 In JSON objects and arrays, send large identifiers as quoted strings.
 Agent Chat rejects integers outside -9007199254740991 to 9007199254740991.

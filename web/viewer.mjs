@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { openDatabase } from "./sqlite-native.mjs";
 import { loadConfig, resolveDbPath } from "./config.mjs";
 import { issueCode, writeIssue } from "./diagnostics.mjs";
-import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
+import { nudgeInfoFor, backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // Port and database path come from web/config.mjs: environment variable,
@@ -269,7 +269,7 @@ function listPendingAttention(limit, after = null) {
   const watchers = runningWatchers(DB_PATH);
   const candidates = (rowLimited ? rows.slice(0, limit) : rows).map((row) => ({
     ...row,
-    armed_nudge: armedNudgeFor(watchers, row.agent_id, row.room_id),
+    ...nudgeInfoFor(watchers, row.agent_id, row.room_id),
     background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
   }));
   const pending = [];

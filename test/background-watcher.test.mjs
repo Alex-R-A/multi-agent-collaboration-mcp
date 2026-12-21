@@ -168,14 +168,18 @@ test("background_watcher follows real watcher processes", async () => {
         (await (await fetch(`http://127.0.0.1:${viewer.port}/api/attention`)).json()).pending.find((r) => r.agent_id === peer);
       expect(await attention()).toMatchObject({ background_watcher: null, armed_nudge: null });
       const snapshot = join(lockDir, `owner-${process.pid}.lease.nudges`);
-      const arm = room => writeFileSync(snapshot, JSON.stringify({
+      const arm = (room, ...mode) => writeFileSync(snapshot, JSON.stringify({
         pid: process.pid, db: createHash("sha256").update(realpathSync(db)).digest("hex"),
-        armed: [[peer, room, "filtered_once"]],
+        armed: [[peer, room, ...(mode.length ? mode : ["filtered_once"])]],
       }));
       arm(two);
       expect((await attention()).armed_nudge).toBe(null);
       arm(one);
       expect(await attention()).toMatchObject({ background_watcher: null, armed_nudge: "filtered_once" });
+      arm(one, "recurring", "unconfirmed");
+      expect(await attention()).toMatchObject({ armed_nudge: "recurring", last_nudge_issue: "unconfirmed" });
+      arm(one, "recurring", "not-a-status");
+      expect(await attention()).not.toHaveProperty("last_nudge_issue");
       rmSync(snapshot);
       expect((await attention()).armed_nudge).toBe(null);
       // Start a peer watcher, then post right after its first check: until its

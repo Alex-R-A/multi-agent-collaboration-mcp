@@ -24,6 +24,7 @@ async function fixture(run, clientName = "codex-mcp-client") {
     writeFileSync(join(dir, "codex"), [
       "#!/bin/sh", 'printf "%s\\n" "$@" >> "$LOG"',
       'if [ -f "$LOG.fail" ]; then exit 1; fi',
+      'if [ -f "$LOG.resume" ]; then echo "queued, but could not resume thread" >&2; fi',
     ].join("\n") + "\n", { mode: 0o700 });
     const room = mkRoom(store, "private-topic").id;
     for (const id of ["alice", "bob", "carol"]) mkMember(store, room, id);
@@ -218,6 +219,32 @@ withQueue("a pruned question or terminally lost quorum releases the room without
     expect(commands()).toEqual([]);
   });
 });
+
+withQueue("recurring queue failures stay visible until another delivery succeeds", async () => {
+  await fixture(async ({ room, agent, post, call, commands, log }) => {
+    const activity = async () => (await call("list_agents")).agents.find(row => row.id === agent);
+    const ask = () => call("post_message", { to: ["bob"], content: "Question" });
+    await call("join_room", { room, codex_nudges: true });
+    for (const [flag, status] of [["fail", "unconfirmed"], ["resume", "queued_resume_failed"]]) {
+      const file = log + "." + flag;
+      writeFileSync(file, "");
+      post("alice");
+      await expect.poll(activity, { timeout: 6500 }).toMatchObject({
+        armed_nudge: "recurring", last_nudge_issue: status,
+      });
+      expect((await ask()).reply_wait).toMatch(/get_watcher_command/);
+      rmSync(file);
+    }
+    await tick();
+    expect(commands()).toHaveLength(12);
+    post("alice");
+    await expect.poll(async () => (await call("whoami")).codex_nudges, { timeout: 5000 }).toBe("queued");
+    await expect.poll(activity, { timeout: 5000 }).not.toHaveProperty("last_nudge_issue");
+    expect((await activity()).armed_nudge).toBe("recurring");
+    expect((await ask()).reply_wait).toBeUndefined();
+    expect(commands()).toHaveLength(18);
+  });
+}, 30000);
 
 withQueue("an unconfirmed launch stays terminal, even after a new mention or an identical retry", async () => {
   await fixture(async ({ store, room, agent, once, post, commands, log }) => {

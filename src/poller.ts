@@ -45,7 +45,7 @@ type Args = {
 type Hit = {
   room_id: number;
   room_name: string;
-  messages?: unknown[];
+  messages?: { superseded_by?: number }[];
   more_directed?: boolean;
   assignments?: NonNullable<ReturnType<typeof assignmentWake>>["assignments"];
 };
@@ -1066,6 +1066,8 @@ try {
     const batch = conn.prepare(
       `SELECT g.id AS message_id, g.seq, g.agent_id AS "from", unixepoch(g.created_at) AS unix,
               g.format, g.reply_to_seq, g.supersedes_seq, g.priority,
+              (SELECT MAX(s.seq) FROM messages s INDEXED BY idx_messages_supersedes
+               WHERE s.room_id = g.room_id AND s.supersedes_seq = g.seq) AS superseded_by,
               e.action AS assignment, e.check_in_unix,
               CASE WHEN g.body_cp <= 4096 THEN g.body END AS content
        FROM messages g LEFT JOIN assignment_events e ON e.message_id = g.id
@@ -1079,12 +1081,14 @@ try {
       const hit = findRoom();
       if (!hit) return undefined;
       const rows = batch.all({ agent: args.agent, room_id: hit.room_id }) as
-        { content: string | null; priority: number; assignment: string | null; check_in_unix: number | null }[];
+        { content: string | null; priority: number; assignment: string | null;
+          check_in_unix: number | null; superseded_by: number | null }[];
       const messages = [];
       let remaining = 8192 - 2; // Serialized array, including brackets.
       for (const row of rows) {
         if (messages.length === 5 || row.content === null) break;
         const message = { ...row, priority: !!row.priority,
+          superseded_by: row.superseded_by ?? undefined,
           assignment: row.assignment ?? undefined, check_in_unix: row.check_in_unix ?? undefined };
         remaining -= Buffer.byteLength(JSON.stringify(message)) + (messages.length ? 1 : 0);
         if (remaining < 0) break;
@@ -1147,6 +1151,9 @@ try {
               ? (hit.messages
                   ? "Read messages in order. content is stored text, including serialized JSON. "
                   : "Message too large for inline delivery. Read my_mentions and fetch truncated bodies with get_message. ") +
+                (hit.messages?.some(m => m.superseded_by)
+                  ? "Do not act on a replaced message. Follow superseded_by with get_message in this room before acting. "
+                  : "") +
                 "Call mark_read with the last fully handled message_id in this room. " +
                 "This also marks earlier broadcasts read. Keep previous to restore them." +
                 (hit.messages && hit.more_directed ? " More directed messages remain. Read them with my_mentions." : "")

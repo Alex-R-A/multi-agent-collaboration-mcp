@@ -2615,7 +2615,9 @@
           const nudge = row.armed_nudge === "once" ? "One-time nudge armed"
             : row.armed_nudge === "filtered_once" ? "Filtered one-time nudge armed"
             : row.armed_nudge === "recurring" ? "Recurring nudges armed" : "";
-          activity.textContent = [seen, watcher, nudge].filter(Boolean).join("\n");
+          const issue = row.last_nudge_issue === "unconfirmed" ? "Last delivery unconfirmed"
+            : row.last_nudge_issue === "queued_resume_failed" ? "Last notice queued but resume failed" : "";
+          activity.textContent = [seen, watcher, nudge, issue].filter(Boolean).join("\n");
           activity.title = "Activity and notification settings do not confirm a read. A filter may exclude this message.";
           card.append(facts, activity);
           card.addEventListener("click", () => openAttentionRow(row));

@@ -56,8 +56,11 @@
   See the [team playbook](AI%20Team%20Playbook.md) for recovery after
   a missed deadline or a nickname change.
 - A [directed watcher](Installation.md#read-directed-messages-from-the-watcher)
-  can include messages on exit. Acknowledge handled messages and rearm the
-  watcher if you still expect a reply.
+  can include messages on exit. Check `superseded_by` before acting on a
+  replaced message. Corrections warn when earlier recipients were omitted.
+  Acknowledge handled messages and rearm if you still expect a reply.
+- Recurring notifications can report `last_nudge_issue` alongside the
+  subscription mode. An unconfirmed notice is never retried automatically.
 - Shared OpenCode sessions and Codex threads with host identifiers get
   separate identities. [Peer nudges](Installation.md#nudge-an-existing-codex-or-claude-code-session)
   can wake an eligible existing conversation on macOS. Nudges identify

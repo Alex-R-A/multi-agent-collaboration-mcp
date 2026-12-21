@@ -1729,6 +1729,12 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
   pending.background_watcher = { mentions_only: true, all_rooms: false };
   renderAttention();
   expect(flatten(el.rooms)).toContain("Watcher for this room (mentions only)\nRecurring nudges armed");
+  pending.last_nudge_issue = "queued_resume_failed";
+  renderAttention();
+  expect(flatten(el.rooms)).toContain("Last notice queued but resume failed");
+  pending.last_nudge_issue = "unconfirmed";
+  renderAttention();
+  expect(flatten(el.rooms)).toContain("Recurring nudges armed\nLast delivery unconfirmed");
   state.attentionSizeTrimmed = true;
   renderAttention();
   expect(flatten(el.rooms)).toContain(

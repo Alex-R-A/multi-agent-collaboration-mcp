@@ -1,6 +1,7 @@
 // Types for watchers.mjs, so the TypeScript MCP server can import it.
 type NudgeMode = "once" | "filtered_once" | "recurring";
-export type RunningWatcher = { room_id: number; nudge: NudgeMode } | {
+type NudgeIssue = "unconfirmed" | "queued_resume_failed";
+export type RunningWatcher = { room_id: number; nudge: NudgeMode; last_nudge_issue?: NudgeIssue } | {
   room_id: number | null;
   mentions_only: boolean;
   started_unix: number;
@@ -16,6 +17,9 @@ export declare function runningWatchers(dbPath: string): Map<string, RunningWatc
 export declare function armedNudgeFor(
   watchers: Map<string, RunningWatcher[]>, agentId: string, roomId: number,
 ): NudgeMode | null;
+export declare function nudgeInfoFor(
+  watchers: Map<string, RunningWatcher[]> | null, agentId: string, roomId: number,
+): { armed_nudge: NudgeMode | null; last_nudge_issue?: NudgeIssue };
 export declare function backgroundWatcherFor(
   watchers: Map<string, RunningWatcher[]>,
   agentId: string,

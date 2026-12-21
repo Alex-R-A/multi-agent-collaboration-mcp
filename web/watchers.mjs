@@ -71,11 +71,15 @@ export function runningWatchers(dbPath) {
         if (!v || v.db !== dbHash || !pidIsAlive(v.pid)) return;
         if (nudges) {
           if (name !== `owner-${v.pid}.lease.nudges` || !Array.isArray(v.armed)) return;
-          for (const [agent, room_id, mode] of v.armed) {
+          for (const [agent, room_id, mode, issue] of v.armed) {
             if (typeof agent !== "string" || !Number.isSafeInteger(room_id) ||
                 !["once", "filtered_once", "recurring"].includes(mode)) continue;
             const list = out.get(agent) ?? [];
-            list.push({ room_id, nudge: mode });
+            const entry = { room_id, nudge: mode };
+            if (mode === "recurring" && (issue === "unconfirmed" || issue === "queued_resume_failed")) {
+              entry.last_nudge_issue = issue;
+            }
+            list.push(entry);
             out.set(agent, list);
           }
           return;
@@ -97,7 +101,15 @@ export function runningWatchers(dbPath) {
 }
 
 export function armedNudgeFor(watchers, agentId, roomId) {
-  return watchers.get(agentId)?.find(w => w.nudge && w.room_id === roomId)?.nudge ?? null;
+  return nudgeInfoFor(watchers, agentId, roomId).armed_nudge;
+}
+
+export function nudgeInfoFor(watchers, agentId, roomId) {
+  const entry = watchers?.get(agentId)?.find(w => w.nudge && w.room_id === roomId);
+  return {
+    armed_nudge: entry?.nudge ?? null,
+    ...(entry?.last_nudge_issue ? { last_nudge_issue: entry.last_nudge_issue } : {}),
+  };
 }
 
 /** The broadest running watcher of `agentId` covering `roomId`, or null: a

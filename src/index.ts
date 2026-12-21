@@ -62,7 +62,7 @@ import {
   windowsCodexTarget,
 } from "../web/config.mjs";
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
-import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
+import { nudgeInfoFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
 import { NUDGE_PREFIX, claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
@@ -551,13 +551,17 @@ let publishedNudges = "";
 function publishNudges(): void {
   if (!ownerLeasePath) return;
   const path = ownerLeasePath + ".nudges";
-  const armed: [string, number, string][] = [];
+  const armed: [string, number, string, string?][] = [];
   outer: for (const session of sessions.values()) {
     if (!session.agentId) continue;
     for (const [room, { once, status }] of session.nudges) {
       if (once && status !== "armed" && status !== "sending") continue;
-      armed.push([session.agentId, room, !once ? "recurring" :
-        once.from_agents.length || once.reply_to_seq ? "filtered_once" : "once"]);
+      if (!once && (status === "unconfirmed" || status === "queued_resume_failed")) {
+        armed.push([session.agentId, room, "recurring", status]);
+      } else {
+        armed.push([session.agentId, room, !once ? "recurring" :
+          once.from_agents.length || once.reply_to_seq ? "filtered_once" : "once"]);
+      }
       if (armed.length === 256) break outer;
     }
   }
@@ -2585,6 +2589,7 @@ server.registerTool(
       "it exits at every wake until the agent starts it again, so a brief " +
       "null right after a message is normal; running does not prove the " +
       "agent's client will act on its exit). armed_nudge is once, filtered_once (may exclude you), recurring, or null if undetected. " +
+      "last_nudge_issue flags an unconfirmed delivery or failed resume on the last recurring attempt. " +
       "Check pending_work for unread age. `last_seen`/`idle_seconds`/" +
       "`active` measure LISTENER recency -- an MCP call or an armed watcher's " +
       "two-minute heartbeat -- so they say a runtime is reachable, NOT that the " +
@@ -2648,7 +2653,7 @@ server.registerTool(
         limit ?? 200,
         after,
         (a) => ({
-          armed_nudge: a.retired || !a.present ? null : armedNudgeFor(watchers, a.id, roomId),
+          ...nudgeInfoFor(a.retired || !a.present ? null : watchers, a.id, roomId),
           background_watcher: a.retired || !a.present
             ? null
             : backgroundWatcherFor(watchers, a.id, roomId),
@@ -2858,7 +2863,7 @@ server.registerTool(
         .optional()
         .describe(
           "seq of YOUR OWN earlier message that this message supersedes " +
-            "(correction/retraction)",
+            "(correction/retraction). Repeat intended recipients in to. Corrections do not inherit tags or the reply author.",
         ),
       priority: z
         .boolean()
@@ -3129,7 +3134,7 @@ server.registerTool(
       const watchersNow = tagged.length || peerPresent ? runningWatchers(store.path) : null;
       const recipients = tagged.map((r) => ({
         ...r,
-        armed_nudge: watchersNow && r.present ? armedNudgeFor(watchersNow, r.id, roomId) : null,
+        ...nudgeInfoFor(r.present ? watchersNow : null, r.id, roomId),
         background_watcher:
           watchersNow && r.status !== "unknown" && r.status !== "left" && r.status !== "retired"
             ? backgroundWatcherFor(watchersNow, r.id, roomId)
@@ -3147,6 +3152,8 @@ server.registerTool(
           if (nudge.once.from_agents.length || nudge.once.reply_to_seq) {
             replyWait = `Filtered nudge. Check nudge_me_once status for room_id ${roomId} before relying on it for this reply.`;
           }
+        } else if (nudge && !nudge.once && (nudge.status === "unconfirmed" || nudge.status === "queued_resume_failed")) {
+          replyWait = `Your last recurring notice was ${nudge.status}. Check my_mentions. If waiting for a reply, track get_watcher_command for room ${roomId} with mentions_only and the agreed until_unix.`;
         } else if (!nudge || nudge.once) {
           const canNudge = ownerLeaseTimer && (codexThread(extra._meta?.threadId) || openCodeTarget());
           replyWait = `Expecting a reply? Track the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
@@ -3196,6 +3203,12 @@ server.registerTool(
         }
         return [];
       });
+      if (res.omittedRecipients) {
+        delivery_warnings.push(
+          `${res.omittedRecipients} earlier recipient(s) will miss this correction in directed-only watches. ` +
+          "Check the original audience and tag anyone who still needs the update.",
+        );
+      }
       return ok({
         posted: true,
         ...revision,
@@ -3859,6 +3872,7 @@ server.registerTool(
       "at them (mentions or replies), one row per agent+room, oldest pending " +
       "first by oldest_unix (chronological minimum). oldest_seq is the first unread directed sequence. oldest_seq_unix and oldest_unread_seconds describe that post. Includes idle_seconds, watching (blocking wait), " +
       "background_watcher and armed_nudge (filtered_once may exclude you, null means undetected). " +
+      "last_nudge_issue reports unconfirmed delivery or failed resume on a recurring notice. " +
       "Wait until the agreed check-in. Check identity and progress before escalation. For a Codex or Claude Code peer with no listener, see nudge_peer. my_mentions answers " +
       "this only for yourself. `next_after` means " +
       "more rows exist; pass it back as `after`. Pending rows are live, so " +
@@ -3895,7 +3909,7 @@ server.registerTool(
       const { pending, truncated, size_trimmed, next_after } =
         store.pendingDirected(limit ?? 50, after, undefined, row => ({
           oldest_unread_seconds: Math.max(0, Math.floor(Date.now() / 1000) - row.oldest_seq_unix),
-          armed_nudge: armedNudgeFor(watchers, row.agent_id, row.room_id),
+          ...nudgeInfoFor(watchers, row.agent_id, row.room_id),
           background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
         }));
       return ok({
