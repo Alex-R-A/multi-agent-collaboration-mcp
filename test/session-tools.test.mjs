@@ -588,10 +588,21 @@ test("assignment waits ignore chatter and partial reports but surface decisions 
     const first = await assign(worker), second = await assign("peer");
     const opts = { room, assignment_seqs: [first, second], all_reports: true, timeout: 1 };
     const run = async (options = opts) => {
-      const { poller_launch: cmd } = await a("get_watcher_command", options);
+      const { poller_launch: cmd, how_to } = await a("get_watcher_command", options);
       const r = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 4000 });
       expect(r.status, r.stderr).toBe(0);
-      return JSON.parse(r.stdout);
+      const hit = JSON.parse(r.stdout);
+      if (hit.has_updates) {
+        const seqs = hit.assignments.map(row => row.assignment_seq).join(", ");
+        expect(how_to).toContain(`At command generation, ${hit.event} already matched assignment_seqs [${seqs}]`);
+        expect(how_to).toContain(`list_assignments with room ${room} and include_closed:true`);
+        expect(how_to).toContain("If a wait is still needed, spawn");
+        expect(how_to).not.toContain("Decision?");
+      } else {
+        expect(how_to).not.toContain("already matched");
+        expect(how_to).toMatch(/^Directly spawn/);
+      }
+      return hit;
     };
     await b("get_watcher_command", opts, /own retained/);
     await a("get_watcher_command", { ...opts, mentions_only: true }, /without mentions_only/);

@@ -827,15 +827,27 @@ try {
     // to keep meaning the room or membership is gone, and a null agents_id
     // is how a vanished persona reports itself.
     const seqs = args.assignmentSeqs;
+    // A quiet directed probe rules out existing tags and reply authors.
+    // They are immutable and pruning only removes a prefix. Take both bounds
+    // in the probe snapshot. Any marker change (including a rewind) resets it.
+    if (args.mentionsOnly) {
+      params.checkedMarker = -1;
+      params.checkedThrough = 0;
+    }
+    const after = args.mentionsOnly
+      ? "CASE WHEN mb.last_read_seq = @checkedMarker THEN @checkedThrough ELSE mb.last_read_seq END"
+      : "mb.last_read_seq";
     const statement = database.prepare(
       `SELECT r.name AS room_name,
               a.id AS agents_id,
               a.retired_at AS retired_at,
               mb.left_at AS left_at,
+              ${args.mentionsOnly ? `mb.last_read_seq AS marker,
+                (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room_id = r.id) AS latest,` : ""}
               ${seqs ? "0" : `EXISTS (
                 SELECT 1 FROM messages g
                 WHERE g.room_id = r.id
-                  AND g.seq > mb.last_read_seq
+                  AND g.seq > ${after}
                   AND g.agent_id != @agent${directed}
                 LIMIT 1
               )`} AS has_updates
@@ -851,6 +863,8 @@ try {
             agents_id: string | null;
             retired_at: string | null;
             left_at: string | null;
+            marker?: number;
+            latest?: number;
             has_updates: number;
           }
         | undefined;
@@ -884,6 +898,10 @@ try {
       if (seqs) {
         const hit = assignmentWake(conn, args.agent, resolvedRoom.id, seqs, args.allReports);
         return hit && { room_id: resolvedRoom.id, room_name: row.room_name, ...hit };
+      }
+      if (!row.has_updates && row.marker !== undefined && row.latest !== undefined) {
+        params.checkedMarker = row.marker;
+        params.checkedThrough = Math.max(row.marker, row.latest);
       }
       return row.has_updates
         ? { room_id: resolvedRoom.id, room_name: row.room_name }

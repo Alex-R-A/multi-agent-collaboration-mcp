@@ -159,6 +159,11 @@ answer, missed check-in, cancellation or worker departure wakes either
 wait early. This watch ignores ordinary chat, including untyped urgent
 messages. Keep a separate chat watcher if needed.
 
+If `how_to` says an event already matched, review the listed assignment
+numbers with `list_assignments` and `include_closed: true` before launching.
+This is a snapshot taken when the command was generated. The process
+checks again at launch.
+
 The process prints the event and bounded message previews, which may appear
 in terminal logs. Read cut messages with `get_message` using `latest_seq`.
 Catch up before deciding. Resolve exceptions and omit completed assignments

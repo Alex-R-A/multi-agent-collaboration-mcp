@@ -3538,8 +3538,8 @@ export class ChatStore {
     };
   }
 
-  checkAssignmentWait(agent: string, room: number, seqs: number[]) {
-    assignmentWake(this.db, agent, room, seqs, false);
+  checkAssignmentWait(agent: string, room: number, seqs: number[], all = false) {
+    return assignmentWake(this.db, agent, room, seqs, all);
   }
 
   // Runs inside postMessage, after its retry lookup. An invalid transition

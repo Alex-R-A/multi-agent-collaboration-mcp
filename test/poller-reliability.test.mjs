@@ -197,6 +197,44 @@ test("the all-rooms watcher reports the room whose waiting message is oldest", a
   expect(JSON.parse(next.stdout).room_id).toBe(busy);
 });
 
+test.each(["rewind", "reply after prune", "new tag", "first post"])("directed room checks after a quiet probe honor %s", async mode => {
+  const { store, quiet, me, peer } = setup();
+  const lease = ownerLease(process.pid);
+  try {
+    let earlier, parent;
+    if (mode !== "first post") {
+      earlier = store.postMessage(quiet, peer, "earlier", "text", [me], null, null);
+      parent = store.postMessage(quiet, me, "parent", "text", null, null, null);
+      store.markRead(quiet, me);
+      store.postMessage(quiet, peer, "for someone else", "text", ["elsewhere"], null, null);
+    }
+    const seen = store.db.prepare("SELECT last_seen FROM memberships WHERE room_id = ? AND agent_id = ?").pluck();
+    store.db.prepare("UPDATE memberships SET last_seen = NULL WHERE room_id = ? AND agent_id = ?").run(quiet, me);
+    const watcher = startPoller(["--agent", me, "--room", String(quiet), ...lease.args,
+      "--mentions-only", "--include-messages", "--timeout", "2", "--ok-on-timeout"]);
+    // The initial heartbeat follows the first quiet probe.
+    await expect.poll(() => seen.get(quiet, me), { timeout: 1500 }).toBeTruthy();
+    let expected;
+    if (mode === "rewind") {
+      store.markRead(quiet, me, 0);
+      expected = earlier;
+    } else if (mode === "reply after prune") {
+      expected = store.postMessage(quiet, peer, "reply", "text", null, parent.seq, null);
+      store.pruneMessages(quiet, me, 1, true);
+    } else {
+      expected = store.postMessage(quiet, peer, "new", "text", [me], null, null);
+    }
+    const result = await watcher.done;
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      has_updates: true, room_id: quiet, messages: [{ message_id: expected.id, seq: expected.seq }],
+    });
+    expect(store.getCursor(quiet, me).last_read_seq).toBe(mode === "rewind" || !parent ? 0 : parent.seq);
+  } finally {
+    store.close();
+  }
+});
+
 test("a quiet verdict needs a probe that started at or after the deadline", async () => {
   const { store, quiet, me, peer } = setup();
   store.markRead(quiet, me);

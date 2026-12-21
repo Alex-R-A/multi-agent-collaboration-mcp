@@ -4028,6 +4028,7 @@ server.registerTool(
       const loss = store.personaLoss({ agentId, connectionId: currentSession().connectionId });
       if (loss !== null) return failFrom(new PersonaLostError(agentId, loss));
       let roomArg: string | undefined;
+      let assignmentHint = "";
       if (room !== undefined) {
         // PRESENT membership required, not merely an existing row. A watcher on
         // a room this persona has left would deliver traffic peers can see it
@@ -4055,7 +4056,15 @@ server.registerTool(
               `every message in every room).`,
           );
         }
-        if (assignment_seqs) store.checkAssignmentWait(agentId, target.id, assignment_seqs);
+        if (assignment_seqs) {
+          const hit = store.checkAssignmentWait(agentId, target.id, assignment_seqs, all_reports);
+          if (hit) {
+            const seqs = hit.assignments.map(row => row.assignment_seq).join(", ");
+            assignmentHint = `At command generation, ${hit.event} already matched assignment_seqs [${seqs}]. ` +
+              `Check list_assignments with room ${target.id} and include_closed:true first. ` +
+              "Resolve current events and request a new wait only for remaining work. If a wait is still needed, ";
+          }
+        }
         roomArg = String(target.id);
       } else {
         const memberships = store.roomMembershipCounts(agentId);
@@ -4090,8 +4099,8 @@ server.registerTool(
         poller_command: { shell: poller.shell, text: poller.native },
         poller_launch: { command: poller.command, args: poller.args },
         run_as: "tracked process",
-        how_to:
-          "Directly spawn `poller_launch.command` with `poller_launch.args` " +
+        how_to: (assignmentHint || "Directly ") +
+          "spawn `poller_launch.command` with `poller_launch.args` " +
           "when supported; otherwise launch `poller_command.text` with " +
           "`poller_command.shell`. Use the top-level command in Git Bash. " +
           WATCHER_WAIT + (ok_if_running ? " On already_watching:true track the original watcher and do not rearm." : "") +
