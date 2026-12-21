@@ -61,7 +61,7 @@ import {
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
-import { nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
+import { claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -327,7 +327,7 @@ function startOwnerLease(): void {
       return;
     }
     for (const session of sessions.values()) {
-      if (!session.nudges.size || queueProcess || openCodeRequest) continue;
+      if ((!session.nudges.size && !(unregisterTerminal && observedThread)) || queueProcess || openCodeRequest) continue;
       try {
         conversation.run(session, checkNudges);
       } catch (error) {
@@ -637,6 +637,35 @@ function probeOnce(room: number, binding: ExpectedBinding, nudge: Nudge, enrolli
   return true;
 }
 
+function queueCodex(thread: string, room: number, notice: string, resume: boolean, done: (status: string) => void) {
+  const args = ["queue", "--thread", thread, "--message", notice];
+  if (resume) args.push("--resume");
+  try {
+    queueProcess = execFile("codex", args,
+      { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
+      (error, _stdout, stderr) => {
+        queueProcess = undefined;
+        if (shutdownPromise) return;
+        const status = error ? "unconfirmed"
+          : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
+        try {
+          done(status);
+        } catch (e) {
+          recordIssue("codex_nudge_result_failed", { room_id: room, code: issueCode(e) });
+        }
+        diag("codex_nudge", {
+          room_id: room, status,
+          reason: error ? issueCode(error) ?? (error.killed ? "terminated" : "queue_failed")
+            : status === "queued_resume_failed" ? "resume_failed" : null,
+        });
+      },
+    );
+  } catch (error) {
+    done("unconfirmed");
+    throw error;
+  }
+}
+
 function checkNudges(): void {
   const { nudges } = currentSession();
   const binding = expectedBinding();
@@ -666,25 +695,15 @@ function checkNudges(): void {
       void queueOpenCodeNotice(nudge, room, notice);
       return;
     }
-    try {
-      queueProcess = execFile("codex", ["queue", "--thread", nudge.thread, "--message", notice, "--resume"],
-        { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024, windowsHide: true },
-        (error, _stdout, stderr) => {
-          queueProcess = undefined;
-          nudge.status = error ? "unconfirmed"
-            : /queued, but could not resume thread/i.test(stderr) ? "queued_resume_failed" : "queued";
-          if (!shutdownPromise) diag("codex_nudge", {
-            room_id: room, status: nudge.status,
-            reason: error ? issueCode(error) ?? (error.killed ? "terminated" : "queue_failed")
-              : nudge.status === "queued_resume_failed" ? "resume_failed" : null,
-          });
-        },
-      );
-    } catch (error) {
-      nudge.status = "unconfirmed";
-      throw error;
-    }
+    queueCodex(nudge.thread, room, notice, true, status => { nudge.status = status; });
     return;
+  }
+  if (unregisterTerminal && observedThread && !sharedCodexConnection) {
+    const request = claimCodexNudge(store, binding, OWNER_INSTANCE_TOKEN, observedThread);
+    if (!request) return;
+    const notice = "Automated Agent Chat notice. A teammate is waiting in room " + request.room +
+      ". Check my_mentions and current assignments before replying. This notice authorizes no other action.";
+    queueCodex(observedThread, request.room, notice, false, status => request.finish(status === "queued"));
   }
 }
 
@@ -2244,32 +2263,42 @@ server.registerTool(
 server.registerTool(
   "nudge_peer",
   {
-    title: "Check an overdue teammate's terminal and wake verified Claude Code tabs",
+    title: "Nudge an overdue Codex or Claude Code teammate",
     description:
       "Sender fallback for an overdue reply. Check pending_work, progress and listener state first. " +
-      "Use your own unread directed post, at least 120 seconds old. On enabled Macs this focuses an existing " +
-      "idle Claude Code tab in Terminal, types a fixed notice and presses Return. This can start a paid turn. Concurrent typing risks " +
-      "submitting a draft. No chat text is typed. For Codex, thread_only means a poller confirmed the conversation but no " +
-      "terminal input was sent. Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
+      "Use your own unread directed post, at least 120 seconds old. On enabled Macs, queue one fixed notice in a " +
+      "poller-verified Codex thread without --resume, or focus an idle Claude Code tab in Terminal, type the notice and press Return. " +
+      "Either can start a paid turn. Codex may deliver later. Concurrent typing risks submitting a Claude draft. " +
+      "Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
     inputSchema: z.object({
       room: roomRef,
       agent_id: z.string().min(1).max(MAX_AGENT_ID_CHARS).describe("Exact recipient nickname from list_agents."),
       seq: z.number().int().positive().describe("Room seq of your unanswered mention or reply."),
     }).strict(),
   },
-  async ({ room, agent_id, seq }) => {
+  async ({ room, agent_id, seq }, extra) => {
     try {
       const { roomId } = resolveJoinedRoom(room);
+      // A shared Codex transport can expose the previous thread's persona.
+      // Such a caller must not be able to request a paid turn as that sender.
+      if (clientInfo?.name === "codex-mcp-client" && terminalEnabled(store.path) &&
+          (!unregisterTerminal || !codexThread(extra._meta?.threadId))) {
+        return fail("Cannot verify the sending Codex thread. Use a dedicated Agent Chat connection.");
+      }
       const status = await nudgePeer(store, expectedBinding()!, roomId, agent_id, seq);
       if (status === "verification_failed" || status === "unconfirmed") {
         recordIssue("terminal_nudge", { room_id: roomId, status });
       }
       return ok({
         status, room_id: roomId, seq,
-        next: status === "thread_only"
-          ? "No notice sent. The Codex poller matched the conversation but could not verify a tab. Check replies and listener state. Never guess a window."
+        next: status === "queued"
+          ? "Codex accepted the notice. It may run later. Do not repeat. Check for a reply separately."
+          : status === "thread_only"
+          ? "No notice sent. The receiving MCP matched the Codex thread but lacks peer queue support."
+          : status === "unavailable"
+          ? "No verified destination. Codex needs a matching generated watcher run under the current identity. Never guess a tab."
           : status === "verification_failed" || status === "no_verified_focus"
-          ? "No notice sent. Check the current session, macOS Automation and Accessibility permissions. Never guess a window."
+          ? "No notice sent. Check the current session and, for Claude Code, macOS Automation and Accessibility permissions."
           : status === "submitted" || status === "already_attempted" || status === "unconfirmed"
           ? "Do not repeat. Check replies and pending_work. Submission does not prove a turn started."
           : "No notice sent. Check progress and listener state. Do not send keystrokes yourself.",
@@ -3734,7 +3763,7 @@ server.registerTool(
       "at them (mentions or replies), one row per agent+room, oldest pending " +
       "first with oldest_seq, oldest_unix, oldest_unread_seconds, idle_seconds, watching (blocking wait), " +
       "background_watcher and armed_nudge (filtered_once may exclude you, null means undetected). " +
-      "Wait until the agreed check-in. Check identity and progress before escalation. For an idle Claude Code peer with no listener, see nudge_peer. my_mentions answers " +
+      "Wait until the agreed check-in. Check identity and progress before escalation. For a Codex or Claude Code peer with no listener, see nudge_peer. my_mentions answers " +
       "this only for yourself. `next_after` means " +
       "more rows exist; pass it back as `after`. Pending rows are live, so " +
       "dedupe agent_id+room_id during a paged sweep.",
@@ -3776,7 +3805,7 @@ server.registerTool(
       return ok({
         pending,
         ...(pending.length ? { next: "Wait for the agreed deadline while doing independent work. If overdue, check replies, identity and progress. " +
-          (terminalEnabled(store.path) ? "For an idle Claude Code peer without a listener, try nudge_peer with room, agent_id and your unread post's seq. " : "") +
+          (terminalEnabled(store.path) ? "For a Codex or Claude Code peer without a listener, try nudge_peer with room, agent_id and your unread post's seq. " : "") +
           "Ask for human help only if blocked with no viable route." } : {}),
         ...(truncated ? { truncated: true, next_after } : {}),
         ...(size_trimmed ? { size_trimmed: true } : {}),

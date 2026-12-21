@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { hash } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
-  rmdirSync, unlinkSync, writeFileSync,
+  renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -63,7 +63,7 @@ export function registerTerminal(db: string, binding: ExpectedBinding, token: st
   const path = route(db, binding.agentId, binding.connectionId);
   let registration;
   if (thread) {
-    registration = { codex: true, tag: threadTag(token, thread) };
+    registration = { codex: true, queue: true, tag: threadTag(token, thread) };
   } else {
     const parent = process.ppid;
     let host;
@@ -202,6 +202,74 @@ export async function rememberPoller(db: string, binding: ExpectedBinding, owner
   }
 }
 
+function listening(store: ChatStore, peer: string, room: number) {
+  const watchers = runningWatchers(store.path);
+  return store.recipientStatus(room, [peer], 1)[0].watching ||
+    backgroundWatcherFor(watchers, peer, room) || armedNudgeFor(watchers, peer, room);
+}
+
+// Only the recipient knows the thread ID. The sender reserves one attempt
+// and the recipient claims it on its existing lease tick before running Codex.
+// Publish complete records so neither side can read a partial update.
+function publish(path: string, data: object) {
+  const tmp = path + "." + randomUUID();
+  try {
+    writeFileSync(tmp, JSON.stringify(data), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+
+const REQUEST_MS = 10_000;
+async function queueResult(path: string, id: number) {
+  const deadline = performance.now() + REQUEST_MS + 16_000;
+  try {
+    while (performance.now() < deadline) {
+      await delay(150);
+      const { data } = metadata(path);
+      if (data.last !== id) break;
+      if (data.status === "queued") return "queued";
+      if (data.status === "declined") return "not_idle_or_changed";
+      if (data.status !== "pending" && data.status !== "sending") break;
+    }
+  } catch { /* A disappearing registration cannot confirm delivery. */ }
+  return "unconfirmed";
+}
+
+export function claimCodexNudge(store: ChatStore, binding: ExpectedBinding, token: string, thread: string) {
+  const path = route(store.path, binding.agentId, binding.connectionId);
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  const { data } = metadata(path);
+  if (data.status !== "pending" || data.pid !== process.pid || data.codex !== true ||
+      data.queue !== true || data.tag !== threadTag(token, thread)) return;
+  const { request, ...reserved } = data;
+  const { room, seq, from } = request ?? {};
+  const connectionId = typeof from === "string" && store.getPersona(from)?.connection_id;
+  const pending = connectionId && Number.isSafeInteger(room) && room > 0 && Number.isSafeInteger(seq) && seq > 0
+    ? store.peerNudgeTarget(room, { agentId: from, connectionId }, binding.agentId, seq) : undefined;
+  const elapsed = Date.now() - data.at;
+  if (!pending || pending.id !== data.last || pending.connection_id !== binding.connectionId ||
+      !(pending.age >= 120) || !(elapsed >= 0 && elapsed < REQUEST_MS) || !terminalEnabled(store.path) ||
+      liveToken(path, process.pid) !== token || !lstatSync(path + ".poller", { throwIfNoEntry: false }) ||
+      metadata(path + ".poller").data !== observation(token, data.tag) ||
+      listening(store, binding.agentId, room)) {
+    publish(path, { ...reserved, status: "declined" });
+    return;
+  }
+  publish(path, { ...reserved, status: "sending" });
+  return {
+    room: room as number,
+    finish(queued: boolean) {
+      if (!lstatSync(path, { throwIfNoEntry: false })) return;
+      const current = metadata(path).data;
+      if (current.last === data.last && current.status === "sending" && current.tag === data.tag) {
+        publish(path, { ...reserved, status: queued ? "queued" : "unconfirmed" });
+      }
+    },
+  };
+}
+
 export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number) {
   const db = store.path;
   if (!terminalEnabled(db)) return "disabled";
@@ -222,16 +290,20 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     const { pid, parent, tag } = data;
     if (!Number.isSafeInteger(pid) || pid <= 1 || typeof tag !== "string") return "unavailable";
     const proof = path + ".poller";
-    if (data.codex === true) {
-      // A shared daemon has no controlling terminal. Even a matching thread
-      // cannot authorize keyboard input to any of its clients.
-      const token = liveToken(path, pid);
-      return token && lstatSync(proof, { throwIfNoEntry: false }) &&
-        metadata(proof).data === observation(token, tag) ? "thread_only" : "unavailable";
-    }
-    if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";
     if (data.last >= target.id) return "already_attempted";
     if (Date.now() - data.at < 300000) return "cooldown";
+    if (data.codex === true) {
+      const token = liveToken(path, pid);
+      if (!token || !lstatSync(proof, { throwIfNoEntry: false }) ||
+          metadata(proof).data !== observation(token, tag)) return "unavailable";
+      if (data.queue !== true) return "thread_only";
+      if (listening(store, peer, room)) return "not_idle_or_changed";
+      publish(path, { ...data, last: target.id, at: Date.now(), status: "pending",
+        request: { room, seq, from: sender.agentId } });
+      // Return the promise directly to release the focus lock before waiting.
+      return queueResult(path, target.id);
+    }
+    if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";
     const notice = "Agent Chat notice. Check my_mentions for room " + room + ". Restore watcher if due.";
     const check = async () => {
       const fg = await foreground(pid, parent);
@@ -242,11 +314,9 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
           (lstatSync(proof, { throwIfNoEntry: false }) && metadata(proof).data !== observation(token, tag, fg.tty)) ||
           fg.started !== host.procStart.trim().replace(/\s+/g, " ") || host.status !== "idle" ||
           !(Date.now() - host.statusUpdatedAt >= 30000)) return;
-      const watchers = runningWatchers(db);
       const pending = store.peerNudgeTarget(room, sender, peer, seq);
       if (pending?.id !== target.id || pending.connection_id !== target.connection_id ||
-          store.recipientStatus(room, [peer], 1)[0].watching ||
-          backgroundWatcherFor(watchers, peer, room) || armedNudgeFor(watchers, peer, room)) return;
+          listening(store, peer, room)) return;
       return fg.tty;
     };
     const tty = await check();

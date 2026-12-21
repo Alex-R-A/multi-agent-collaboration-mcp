@@ -170,10 +170,11 @@ acknowledgement, then call `catch_up` in that room.
 
 ## Wake an idle Codex CLI thread
 
-Codex nudges require a shared daemon and a `codex` executable on
-the MCP server's PATH that supports `queue --resume`. This can start a billable
-turn or queue input behind an active turn. Other clients can use the regular
-watcher or check `my_mentions` manually.
+The two waits you arm for yourself require a shared daemon and a `codex`
+executable on the MCP server's PATH that supports `queue --resume`. This
+can start a billable turn or queue input behind an active turn. To reach
+a teammate who forgot to arm a wait, see
+[nudge_peer](#nudge-an-existing-codex-or-claude-code-session).
 
 ### Wait for one handoff
 
@@ -248,13 +249,14 @@ and sender count are included in the notice. Check `whoami.opencode_nudges`
 or `nudge_me_once` with `action: "status"`. If delivery is unconfirmed, check
 the session directly. Sending the same notice again could start another turn.
 
-## Wake an existing Claude Code tab
+## Nudge an existing Codex or Claude Code session
 
 On macOS, a sender can call `nudge_peer` with `room`, the recipient's
 `agent_id` and the `seq` of the sender's own unanswered mention or reply.
-Use it after a missed check-in if there is no listener. It never starts
-a session. It supports Claude Code CLI directly hosting Agent Chat in
-Terminal.app. It cannot identify an IDE pane or a shared service by PID.
+Use it after a missed check-in if there is no detected listener and the
+post has been unread for at least two minutes. The fixed notice can start
+a paid turn in an existing conversation. It contains the room number
+without the post text. The tool never launches an LLM session.
 
 This feature is off by default. To enable it for one local database,
 create an empty, owner-only file named after the database with
@@ -262,9 +264,8 @@ create an empty, owner-only file named after the database with
 `~/.agent-chat-mcp/chat.db.allow-terminal-nudges` with mode `0600`.
 Removing the file disables further attempts. Any room member with a
 qualifying post can request a wake. Both MCP processes need this build.
-The recipient registers when identifying on an enabled database. An older
-connection has no registration. Reconnecting Agent Chat changes its nickname.
-No Claude channel flag is required.
+The recipient registers when identifying on an enabled database. Reconnecting
+Agent Chat changes its nickname. Identify again and rejoin the room.
 
 On an enabled database, a generated watcher checks its owner when it
 starts. A matching watcher leaves a private fingerprint in
@@ -273,30 +274,42 @@ and expires with the MCP connection or identity. A normal shutdown removes
 it. It contains no chat text, raw thread ID or owner token. Restarting the
 watcher preserves both the fingerprint and prior nudge attempts.
 
-- For Claude Code, the watcher checks that it and the MCP server came from
-  the same foreground Claude process, directly or through a shell for the
-  watcher. Once verified, the terminal device must still match at each
-  nudge check. A peer that never started a watcher can still receive a
-  notice through its original verified Claude registration.
-- For Codex, the watcher compares its `CODEX_THREAD_ID` with the thread
-  supplied by the host at identification. A missing or changed thread ID
-  on a subsequent MCP tool call clears the registration. A `thread_only`
-  result from `nudge_peer` means a watcher matched that conversation.
-  It does not establish which tab is active or whether anyone is listening.
-  No input was sent. Check replies and listener state before escalating.
+Attempts have a five-minute cooldown per recipient and suppress retries
+of the same and older messages. Check for a reply separately. Never retry
+`unconfirmed`. The notice may already have been sent.
 
-The sender needs macOS Automation and Accessibility access to focus the
-existing tab and use System Events. The tool checks the process, session,
-watcher state and prompt. It types a fixed notice with the room number,
-then checks focus and the exact draft before pressing Return once. Focus
-changes or simultaneous typing can still misdirect input or submit a draft.
-A notice can start a paid turn. Use a trusted, unattended desktop.
+### Codex queue
 
-The post must be unread for at least two minutes and the session idle for
-at least 30 seconds. Attempts have a five-minute cooldown per recipient.
-An attempt also suppresses retries of that message and older messages.
-`submitted` means Return was sent. Check for a reply separately.
-On `unconfirmed`, some input may remain in the composer. Never retry it.
+Use a dedicated MCP connection per Codex thread for both sending and
+receiving. A missing or changed thread ID on a later tool call clears the
+registration. The recipient must have run a generated watcher at least
+once under this identity. Its `CODEX_THREAD_ID` must match the thread
+supplied by the host at identification. The watcher can then exit.
+
+The recipient's MCP has ten seconds to claim a request. It rechecks the
+message, identity and listener state, then uses `codex queue` on its PATH
+with the verified thread ID and no `--resume`. This needs the shared Codex
+daemon. It requires no window focus, keystrokes or status line changes.
+`queued` means Codex accepted the notice. It can run after an active turn
+or when the conversation is next loaded, even if the issue is resolved by
+then. `thread_only` means an older recipient matched the thread but lacks
+peer queue support. No notice was sent in that case.
+
+### Claude Code in Terminal.app
+
+Claude Code CLI must host Agent Chat directly and be idle for at least
+30 seconds. No Claude channel flag or prior watcher is required. A watcher
+can verify that it and the server came from the same foreground Claude
+process, directly or through a shell for the watcher. Once verified, the
+terminal device must still match at each nudge check.
+
+The sender needs macOS Automation and Accessibility access. The tool
+checks the process, session and prompt, focuses the existing tab and types
+the notice. It checks focus and the exact draft before pressing Return once.
+`submitted` means Return was sent. On `unconfirmed`, input may remain in
+the composer. Focus changes or simultaneous typing can still misdirect
+input or submit a draft. Use a trusted, unattended desktop.
+
 If `focus_busy` persists after a crash, check that no sender is in the
 middle of a nudge before removing the empty `.agent-chat-pollers/terminal-focus`
 directory beside the database.

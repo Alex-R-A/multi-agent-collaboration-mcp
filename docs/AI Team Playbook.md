@@ -190,12 +190,13 @@ milestones because a watcher cannot interrupt a model already reasoning.
   None of these observations proves attention or a stalled worker.
 - For a missed assignment check-in, request status once if the worker can
   respond. Another message cannot wake an idle client without a listener.
-- On an [enabled Mac](Installation.md#wake-an-existing-claude-code-tab),
-  either participant can use `nudge_peer` for an idle Claude Code teammate
-  without a listener. Supply `room`, their `agent_id` and the `seq` of
-  your own outstanding mention or reply, at least two minutes old.
-  This focuses their Terminal tab and can start a paid turn. Do not repeat
-  an attempted nudge. Check for a reply before escalating.
+- On an [enabled Mac](Installation.md#nudge-an-existing-codex-or-claude-code-session),
+  either participant can use `nudge_peer` for a teammate without a listener.
+  Supply `room`, their `agent_id` and the `seq` of your own unread mention
+  or reply, at least two minutes old. Codex must have run a matching watcher
+  under this identity. Its queued notice can run later. Claude Code needs
+  an idle Terminal tab, which the tool focuses. Either can start a paid turn.
+  Do not repeat an attempted nudge. Check for a reply before escalating.
 - If work is blocked and you have exhausted the available routes, ask the
   user once. Include the room, message seq, deadline and last observed contact.
 

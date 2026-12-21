@@ -9,11 +9,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ChatStore } from "../dist/db.js";
-import { nudgePeer, registerTerminal, rememberPoller, terminalEnabled } from "../dist/terminal-nudge.js";
+import { claimCodexNudge, nudgePeer, registerTerminal, rememberPoller, terminalEnabled } from "../dist/terminal-nudge.js";
 import { mkMember, mkRoom } from "./persona-helpers.mjs";
 
-// Only the isolated Agent Chat server and poller run as child processes.
-// Run the exact automation script against simulated tabs and key events.
+// Use an isolated Agent Chat server and poller, a fake CLI as the only
+// executable on PATH and simulated tabs and key events for automation.
 const exec = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async original => ({ ...await original(), execFile: exec }));
 
@@ -168,49 +168,135 @@ onMac("unsafe registration logs only the failure and leaves message delivery int
   expect(readdirSync(base).some(file => file.endsWith(".terminal.poller"))).toBe(false);
 });
 
-onMac.each(["changed", "missing"])("Codex poller exit retains only a thread match until metadata is %s", async change => {
-  writeFileSync(store.path + ".allow-terminal-nudges", "", { mode: 0o600 });
-  const thread = randomUUID();
-  const env = { AGENT_CHAT_DB: store.path, AGENT_CHAT_VIEWER: "off", HOME: dir, PATH: dir };
-  const client = new Client({ name: "codex-mcp-client", version: "test" });
-  const call = async (name, args, meta = { threadId: thread }) => {
-    const result = await client.callTool({ name, arguments: args, _meta: meta });
-    expect(result.isError).not.toBe(true);
-    return JSON.parse(result.content[0].text);
-  };
-  try {
-    await client.connect(new StdioClientTransport({ command: process.execPath, stderr: "pipe",
-      args: [fileURLToPath(new URL("../dist/index.js", import.meta.url))], env }));
-    peer = (await call("identify_persona", { brand: "test", model: "reviewer", version: "1" })).agent_id;
-    const { poller_launch: launch } = await call("join_room", { room });
-    seq = post(sender, [peer]);
-    age();
-    const poll = id => JSON.parse(execFileSync(process.execPath, launch.args, {
-      env: { ...env, CODEX_THREAD_ID: id }, encoding: "utf8", timeout: 5000,
-    }));
-    expect(await wake()).toBe("unavailable");
-    expect(poll(randomUUID()).has_updates).toBe(true);
-    expect(await wake()).toBe("unavailable");
-    expect(poll(thread).has_updates).toBe(true);
-    expect(await wake()).toBe("thread_only");
-    const base = join(dir, ".agent-chat-pollers");
-    const files = () => readdirSync(base).filter(name => name.includes(".terminal"));
-    expect(files()).toHaveLength(2);
-    for (const file of files()) {
-      const data = readFileSync(join(base, file), "utf8");
-      expect(data).not.toContain(thread);
-      expect(data).not.toContain(launch.args[launch.args.indexOf("--owner-token") + 1]);
+onMac.each([["changed", "queued"], ["missing", "unconfirmed"]])(
+  "Codex peer queue sends once without resume and disarms on %s metadata", async (change, expected) => {
+    writeFileSync(store.path + ".allow-terminal-nudges", "", { mode: 0o600 });
+    const thread = randomUUID();
+    const log = join(dir, "arguments");
+    writeFileSync(join(dir, "codex"), [
+      "#!/bin/sh", 'printf "%s\\n" "$@" >> "$LOG"',
+      expected === "queued" ? "exit 0" : 'echo "private error for $3" >&2; exit 1',
+    ].join("\n"), { mode: 0o700 });
+    const env = { AGENT_CHAT_DB: store.path, AGENT_CHAT_VIEWER: "off", HOME: dir, PATH: dir, LOG: log };
+    const manager = new Client({ name: "codex-mcp-client", version: "test" });
+    const worker = new Client({ name: "codex-mcp-client", version: "test" });
+    const managerThread = randomUUID();
+    const call = async (client, name, args, meta = { threadId: client === manager ? managerThread : thread }) => {
+      const result = await client.callTool({ name, arguments: args, _meta: meta });
+      expect(result.isError).not.toBe(true);
+      return JSON.parse(result.content[0].text);
+    };
+    const connect = async (client, model) => {
+      await client.connect(new StdioClientTransport({ command: process.execPath, stderr: "pipe",
+        args: [fileURLToPath(new URL("../dist/index.js", import.meta.url))], env }));
+      const { agent_id } = await call(client, "identify_persona", { brand: "test", model, version: "1" });
+      const { poller_launch } = await call(client, "join_room", { room });
+      return { agent_id, poller_launch };
+    };
+    try {
+      await connect(manager, "manager");
+      const { agent_id, poller_launch: launch } = await connect(worker, "reviewer");
+      const question = () => call(manager, "post_message", { room, content: "private room content", to: [agent_id] });
+      seq = (await question()).seq;
+      const nudge = async () => {
+        const result = await call(manager, "nudge_peer", { room, agent_id, seq });
+        expect(JSON.stringify(result)).not.toContain(thread);
+        return result.status;
+      };
+      age();
+      const poll = id => JSON.parse(execFileSync(process.execPath, launch.args, {
+        env: { ...env, CODEX_THREAD_ID: id }, encoding: "utf8", timeout: 5000,
+      }));
+      expect(await nudge()).toBe("unavailable");
+      expect(poll(randomUUID()).has_updates).toBe(true);
+      expect(await nudge()).toBe("unavailable");
+      expect(poll(thread).has_updates).toBe(true);
+      expect(await Promise.all([nudge(), nudge()])).toEqual([expected, "already_attempted"]);
+      expect(await nudge()).toBe("already_attempted");
+      seq = (await question()).seq;
+      age();
+      expect(await nudge()).toBe("cooldown");
+      const args = readFileSync(log, "utf8").trim().split("\n");
+      expect(args).toEqual(["queue", "--thread", thread, "--message", expect.stringContaining("room " + room)]);
+      expect(args[4]).not.toContain("private room content");
+      if (expected === "unconfirmed") {
+        const issues = readFileSync(store.path + ".issues.jsonl", "utf8");
+        expect(issues).toContain("codex_nudge");
+        expect(issues).not.toContain(thread);
+        expect(issues).not.toContain("private error");
+      } else {
+        expect(readdirSync(dir)).not.toContain("chat.db.issues.jsonl");
+      }
+      const base = join(dir, ".agent-chat-pollers");
+      const files = () => readdirSync(base).filter(name => name.includes(".terminal"));
+      expect(files()).toHaveLength(3);
+      for (const file of files()) {
+        const data = readFileSync(join(base, file), "utf8");
+        expect(data).not.toContain(thread);
+        expect(data).not.toContain(launch.args[launch.args.indexOf("--owner-token") + 1]);
+      }
+      expect(store.getCursor(room, agent_id).last_read_seq).toBeLessThan(seq - 1);
+      const invalid = change === "changed" ? { threadId: randomUUID() } : {};
+      await call(worker, "whoami", {}, invalid);
+      expect(files()).toHaveLength(1);
+      expect(poll(thread).has_updates).toBe(true);
+      expect(await nudge()).toBe("unavailable");
+      const blocked = await manager.callTool({ name: "nudge_peer", arguments: { room, agent_id, seq }, _meta: invalid });
+      expect(blocked.isError).toBe(true);
+      expect(blocked.content[0].text).toContain("Cannot verify the sending Codex thread");
+      expect(files()).toHaveLength(0);
+      expect(exec).not.toHaveBeenCalled();
+    } finally {
+      await Promise.all([manager.close(), worker.close()]);
     }
-    expect(store.getCursor(room, peer).last_read_seq).toBeLessThan(seq);
-    await call("whoami", {}, change === "changed" ? { threadId: randomUUID() } : {});
-    expect(files()).toHaveLength(0);
-    expect(poll(thread).has_updates).toBe(true);
-    expect(await wake()).toBe("unavailable");
-    expect(exec).not.toHaveBeenCalled();
-  } finally {
-    await client.close();
-  }
+  });
+
+onMac("a previous build's Codex registration stays thread_only", async () => {
+  const { base, owner, close } = fixture();
+  close();
+  const thread = randomUUID();
+  vi.stubEnv("CODEX_THREAD_ID", thread);
+  registerTerminal(store.path, binding(peer), owner.token, thread);
+  const path = join(base, readdirSync(base).find(name => name.endsWith(".terminal")));
+  const { pid, codex, tag } = JSON.parse(readFileSync(path, "utf8"));
+  const legacy = JSON.stringify({ pid, codex, tag });
+  writeFileSync(path, legacy);
+  await rememberPoller(store.path, binding(peer), owner);
+  age();
+  expect(await wake()).toBe("thread_only");
+  expect(readFileSync(path, "utf8")).toBe(legacy);
 });
+
+onMac.each(["read", "reply", "listener", "disabled", "expired", "lost proof"])(
+  "Codex recipient rechecks the request before dispatch (%s)", async change => {
+    const { base, owner, enable, close } = fixture();
+    close();
+    const thread = randomUUID();
+    vi.stubEnv("CODEX_THREAD_ID", thread);
+    registerTerminal(store.path, binding(peer), owner.token, thread);
+    await rememberPoller(store.path, binding(peer), owner);
+    age();
+    const lock = join(base, "listener.lock");
+    const listen = () => writeFileSync(lock, JSON.stringify({ db: hash("sha256", realpathSync(store.path)),
+      agent: peer, pid: process.pid, room_id: room, owned: true }));
+    listen();
+    expect(await wake()).toBe("not_idle_or_changed");
+    rmSync(lock);
+    const result = wake();
+    if (change === "read") store.db.prepare("UPDATE memberships SET last_read_seq=? WHERE agent_id=?").run(seq, peer);
+    if (change === "reply") post(peer, [sender], seq);
+    if (change === "listener") listen();
+    if (change === "disabled") rmSync(enable);
+    if (change === "lost proof") rmSync(join(base, readdirSync(base).find(name => name.endsWith(".terminal.poller"))));
+    if (change === "expired") {
+      const path = join(base, readdirSync(base).find(name => name.endsWith(".terminal")));
+      const data = JSON.parse(readFileSync(path, "utf8"));
+      writeFileSync(path, JSON.stringify({ ...data, at: Date.now() - 60000 }));
+    }
+    expect(claimCodexNudge(store, binding(peer), owner.token, thread)).toBeUndefined();
+    expect(await result).toBe("not_idle_or_changed");
+    expect(exec).not.toHaveBeenCalled();
+  });
 
 onMac("refuses stale, busy, replaced, watched or ambiguous targets and existing drafts", async () => {
   const { state, session, lease, base, enable } = fixture();
