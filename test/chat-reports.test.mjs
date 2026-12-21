@@ -246,6 +246,35 @@ test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () =
   }
 }, 30_000);
 
+test("report and update notices accept numeric room IDs outside the active room", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-"));
+  const clients = [];
+  try {
+    const seat = await seatFactory(join(dir, "chat.db"), clients);
+    const { call } = await seat();
+    await call("identify_persona", { brand: "fixture", model: "reporter", version: "1" });
+    await call("create_room", { name: "target" });
+    const { room_id: room } = await call("join_room", { room: "target" });
+    expect(room).toBeGreaterThan(0);
+    await call("post_message", { content: "example" });
+    await call("create_room", { name: "other" });
+    await call("join_room", { room: "other" });
+    const issue = { kind: "bug", title: "sample", description: "sample", refs: [{ room, seq: 1 }] };
+    for (const invalid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await call(REPORT, { ...issue, operation_id: randomUUID(), room: invalid })).isError).toBe(true);
+    }
+    const filed = await call(REPORT, { ...issue, room, operation_id: randomUUID() });
+    expect(filed.announcement).toMatchObject({ room_id: room, announced: true, seq: 2 });
+    const changed = await call(UPDATE, { report_id: filed.report_id, operation_id: randomUUID(), room,
+      status: "fixed", expected_status: "open", note: "done" });
+    expect(changed.announcement).toMatchObject({ room_id: room, announced: true, seq: 3 });
+    expect((await call(LIST)).reports).toHaveLength(1);
+  } finally {
+    await Promise.allSettled(clients.map(c => c.close()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("duplicate chains require a surviving root and revisions catch reopened reports", () => {
   const store = new ChatStore(":memory:");
   try {

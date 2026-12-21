@@ -55,6 +55,21 @@ async function fixture(run, port) {
   }
 }
 
+test("assignment reads distinguish an empty task list from a lost identity", async () => {
+  await fixture(async ({ a, room, agent, store }) => {
+    const tools = ["list_assignments", "needs_my_attention"];
+    for (const name of tools) {
+      expect(await a(name)).toEqual({ assignments: [] });
+    }
+    expect(store.retireConnection({ agentId: agent, connectionId: store.getPersona(agent).connection_id })).toBe(true);
+    for (const name of tools) {
+      for (const args of [{}, { room }]) {
+        expect(await a(name, args)).toMatchObject({ assignments: [], persona_lost: true, retired: true, missing: false });
+      }
+    }
+  });
+});
+
 test("failed identifications release their session slots without splitting concurrent calls", async () => {
   await fixture(async ({ call, b }) => {
     for (let i = 0; i < 256; i++) await call("bad" + i)("identify_persona", {}, /Invalid/);

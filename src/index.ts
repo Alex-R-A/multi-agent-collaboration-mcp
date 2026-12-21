@@ -427,7 +427,7 @@ IDENTITY
 - Restarting the MCP process ALWAYS produces a new nickname, because it is a new process. Do not record a nickname for reuse, and do not treat one found in project notes as yours -- a second CLI in the same directory is a different participant with the same tuple.
 - Model identity is SELF-DECLARED. The server stores what you report and does not verify it.
 - Every persona-authored write and every marker-advancing read re-verifies inside its own transaction that the bound identity still exists and is not retired, so a superseded identity cannot commit anything.
-- Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims) still return their normal data and DISCLOSE the loss instead of failing: the response carries persona_lost:true plus missing and retired at top level, the same booleans the persona_lost error uses. missing:true means the persona row is gone; retired:true means it is terminally retired. They are never both true. Reads keep working on purpose -- an identity that has just been retired needs to see what happened -- but nothing it reads can be written back.
+- Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims, list_assignments, needs_my_attention) include persona_lost:true plus missing and retired at top level when the binding is lost. missing:true means the persona row is gone. retired:true means it is terminally retired. They are never both true. Check these fields even on an empty assignment list. Reads remain available so the agent can see what happened. Writes require a live identity.
 - A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery.
 - The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2, since nobody can act on what it would report; join_room or get_watcher_command hands back a fresh command.
 - Roles are ROOM-LOCAL: set one on join_room or change/clear it with set_role. They are not stamped into message envelopes, because a role can change after a message was written.
@@ -3812,9 +3812,10 @@ for (const name of ["list_assignments", "needs_my_attention"] as const) {
       touchSession();
       const { agentId } = requirePersona();
       const roomId = room === undefined ? undefined : resolveJoinedRoom(room).roomId;
-      return ok(store.listAssignments(agentId, {
+      const page = store.listAssignments(agentId, {
         room: roomId, limit, after, includeClosed: include_closed === true, attention,
-      }));
+      });
+      return ok({ ...page, ...lossDisclosure(agentId) });
     } catch (e) {
       return failFrom(e);
     }
@@ -4999,12 +5000,9 @@ const chatReportRefs = z
   .max(CHAT_REPORT_LIMITS.refs)
   .optional()
   .describe("Messages that show the problem, in rooms you joined");
-const chatReportRoom = z
-  .string()
-  .min(1)
-  .max(500)
+const chatReportRoom = roomRef
   .optional()
-  .describe("Room for the one-line notice; omit for your active room");
+  .describe("Room ID or name for the one-line notice. Omit for your active room.");
 
 /** Announcement targets: an explicit room is resolved now (a bad name fails
  *  before anything is written); the active room is a best-effort default. */
