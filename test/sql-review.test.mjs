@@ -294,6 +294,52 @@ test("a dense first mention page skips unrelated history on both sides of its ma
   });
 });
 
+test("assignment plans skip unrelated traffic without capping results or widening targeted waits", () => {
+  fixture(({ s, room, a, b, post }) => {
+    const other = mkRoom(s, "unrelated").id;
+    const c = mkMember(s, other, "outside"), d = mkMember(s, other, "reviewer");
+    const task = (r, from, to) => s.postMessage(r, from, "task", "text", [to], null, null, { assignment: "assign" });
+    post(a, "ordinary", [b]);
+    const prepare = s.db.prepare, queries = [];
+    s.db.prepare = function (sql) {
+      queries.push(sql);
+      return prepare.call(this, sql);
+    };
+    const plan = (run, params) => {
+      queries.length = 0;
+      run();
+      const query = queries.find(q => q.includes("AS assignment_preview"));
+      return prepare.call(s.db, "EXPLAIN QUERY PLAN " + query).all(params).map(r => r.detail).join("\n");
+    };
+    try {
+      expect(s.listAssignments(b).assignments).toEqual([]);
+      expect(queries.some(q => q.includes("AS assignment_preview"))).toBe(false);
+      const first = task(room, a, b);
+      for (let i = 0; i < 62; i++) task(other, c, d);
+      const next = task(room, a, b);
+      const list = () => s.listAssignments(b, { attention: true });
+      const params = { agent: b, after: 0, limit: 26 };
+      expect(plan(list, params)).toMatch(/SEARCH a USING INDEX idx_assignment_roots/);
+      const sparse = list();
+      expect(sparse.assignments.map(r => r.assignment_id)).toEqual([first.id, next.id]);
+      task(other, c, d);
+      expect(plan(list, params)).toMatch(/SEARCH root USING INDEX idx_messages_directed_candidates/);
+      expect(list()).toEqual(sparse);
+      expect(s.listAssignments(b, { after: first.id }).assignments.map(r => r.assignment_id)).toEqual([next.id]);
+      const wake = plan(() => s.checkAssignmentWait(a, room, [first.seq]),
+        { agent: a, room, after: 0, limit: 50, seqs: JSON.stringify([first.seq]) });
+      expect(wake).toMatch(/idx_messages_directed_candidates \(room_id=\? AND seq=\?\)/);
+      expect(queries).toHaveLength(1);
+      const letter = String.fromCodePoint(0x10400);
+      s.postMessage(room, b, letter.repeat(900), "text", null, first.seq, null, { assignment: "report" });
+      const preview = { assignment_preview: "task", assignment_truncated: 0,
+        latest_preview: letter.repeat(320), latest_truncated: 1 };
+      expect(s.listAssignments(a, { attention: true }).assignments).toMatchObject([preview]);
+      expect(s.checkAssignmentWait(a, room, [first.seq]).assignments).toMatchObject([preview]);
+    } finally { s.db.prepare = prepare; }
+  });
+});
+
 test("personal tasks and mention cursors follow active rooms across unrelated global ids", () => {
   fixture(({ s, room, a, b }) => {
     const other = mkRoom(s, "other").id;

@@ -1119,9 +1119,26 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
   room?: number; after?: number; limit?: number; attention?: boolean; includeClosed?: boolean;
   seqs?: number[];
 }) {
+  // A few tasks can be buried in years of directed chat. Probe at most 65
+  // roots beyond the cursor. This chooses a plan only, never a result cap.
+  // Large global histories start in the caller's rooms. Targeted waits and
+  // replies already seek exact room/seq pairs and skip the probe entirely.
+  const roots = opts.seqs ? undefined : db.prepare(`
+    SELECT COUNT(*) FROM (
+      SELECT message_id FROM assignment_events INDEXED BY idx_assignment_roots
+      WHERE action = 'assign' AND message_id > ? LIMIT 65
+    )`).pluck().get(opts.after ?? 0) as number | undefined;
+  if (roots === 0) return [];
+  const source = roots !== undefined && roots <= 64
+    ? `assignment_events a INDEXED BY idx_assignment_roots
+       CROSS JOIN messages root
+       CROSS JOIN memberships me INDEXED BY idx_memberships_agent_present`
+    : `memberships me INDEXED BY idx_memberships_agent_present
+       CROSS JOIN messages root INDEXED BY idx_messages_directed_candidates
+       CROSS JOIN assignment_events a`;
   return db.prepare(`
     WITH current AS (
-      SELECT root.id AS assignment_id, root.room_id, r.name AS room_name,
+      SELECT a.message_id AS assignment_id, root.room_id, r.name AS room_name,
              root.seq AS assignment_seq, root.agent_id AS manager, w.agent_id AS worker,
              w.last_read_seq AS worker_read_seq, m.last_read_seq AS manager_read_seq,
              CASE WHEN wa.retired_at IS NOT NULL THEN 'retired'
@@ -1129,11 +1146,10 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
              CASE WHEN ma.retired_at IS NOT NULL THEN 'retired'
                   WHEN m.left_at IS NOT NULL THEN 'left' ELSE 'present' END AS manager_state,
              e.action, e.message_id, last.seq AS latest_seq, unixepoch(last.created_at) AS latest_unix,
-             COALESCE(e.check_in_unix, CASE WHEN e.action = 'acknowledge' THEN a.check_in_unix END) AS check_in_unix
-      FROM memberships me INDEXED BY idx_memberships_agent_present
-      CROSS JOIN messages root INDEXED BY idx_messages_directed_candidates
-        ON root.room_id = me.room_id AND (root.mentions IS NOT NULL OR root.reply_to_agent IS NOT NULL)
-      CROSS JOIN assignment_events a ON a.message_id = root.id
+             COALESCE(e.check_in_unix, CASE WHEN e.action = 'acknowledge' THEN a.check_in_unix END) AS check_in_unix,
+             ${messageBodyPrefix("root", 240)} AS assignment_preview, root.body_cp > 240 AS assignment_truncated,
+             ${messageBodyPrefix("last", 320)} AS latest_preview, last.body_cp > 320 AS latest_truncated
+      FROM ${source}
       JOIN rooms r ON r.id = root.room_id
       JOIN memberships w ON w.room_id = root.room_id AND w.agent_id = json_extract(root.mentions, '$[0]')
       JOIN memberships m ON m.room_id = root.room_id AND m.agent_id = root.agent_id
@@ -1144,6 +1160,8 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
       )
       JOIN messages last ON last.id = e.message_id
       WHERE a.action = 'assign' AND a.message_id > @after
+        AND a.message_id = root.id AND root.room_id = me.room_id
+        AND (root.mentions IS NOT NULL OR root.reply_to_agent IS NOT NULL)
         AND me.agent_id = @agent AND me.left_at IS NULL
         ${opts.room !== undefined && !opts.attention && !opts.seqs
           ? "" : "AND @agent IN (m.agent_id, w.agent_id)"}
@@ -1170,10 +1188,7 @@ function assignmentRows(db: Database.Database, agent: string, opts: {
              WHEN action = 'decision' THEN 'decision_received' END AS attention
       FROM current
     )
-    SELECT t.*, ${messageBodyPrefix("g", 240)} AS assignment_preview,
-           g.body_cp > 240 AS assignment_truncated,
-           ${messageBodyPrefix("p", 320)} AS latest_preview, p.body_cp > 320 AS latest_truncated
-    FROM todo t JOIN messages g ON g.id = t.assignment_id JOIN messages p ON p.id = t.message_id
+    SELECT t.* FROM todo t
     ${opts.attention ? "WHERE t.attention IS NOT NULL" : ""}
     ORDER BY t.assignment_id LIMIT @limit`).all({
       agent, after: opts.after ?? 0, limit: opts.limit ?? 50,
