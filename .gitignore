@@ -1,14 +1,68 @@
+# Dependencies, build output and interrupted build or test runs
 node_modules/
 dist/
+prebuilds/
+coverage/
+.aichat-v0120-*/
+.aichat-build-*/
+.aichat-build.lock
+*.tsbuildinfo
+/multi-agent-collaboration-mcp-*.tgz
+
+# SQLite data, journals and sidecars
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-.DS_Store
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Agent Chat runtime state, local permissions and settings backups
+.agent-chat-mcp/
+.agent-chat-pollers/
+*.allow-terminal-nudges
+.agent-chat-settings-*/
+*.agent-chat-refresh.lock
+.*.agent-chat-*.tmp
+
+# Diagnostics, rotated copies and rotation locks
+*.issues.jsonl
+*.issues.jsonl.1
+*.issues.jsonl.rotate/
+*.issues.jsonl.rotate-*/
+*.log
+*.log.[0-9]*
+*.heapsnapshot
+*.cpuprofile
+*.heapprofile
+report.*.*.*.*.*.json
+
+# Local settings and caches. Keep examples and shared client configs visible.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+.npmrc
+.npm/
+.cache/
+.eslintcache
 .serena/
-.aichat-v0120-*/
-.aichat-build.lock
-coverage/
-prebuilds/
+.claude/settings.local.json
+.claude/worktrees/
+.idea/workspace.xml
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local review notes
+/*-reviews.md
+/docs/* Design Direction.md

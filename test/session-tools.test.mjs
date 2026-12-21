@@ -871,6 +871,55 @@ test("diagnostics omit successes and private input, summarize repeats and rotate
   });
 });
 
+test("repository databases share external diagnostics across tools and rotate outside the checkout", () => {
+  const home = mkdtempSync(join(tmpdir(), "chat-log-home-"));
+  const repo = join(home, "checkout");
+  const data = join(repo, "nested");
+  const db = join(data, "chat.db");
+  const logs = join(home, ".agent-chat-mcp", "logs");
+  const run = (entry, path, ...args) => spawnSync(process.execPath, [fileURLToPath(new URL(entry, import.meta.url)), ...args], {
+    input: "", encoding: "utf8", timeout: 5000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER: "invalid" },
+  });
+  try {
+    mkdirSync(data, { recursive: true });
+    mkdirSync(join(repo, ".git"));
+    const alias = join(home, "alias");
+    symlinkSync(data, alias, "junction");
+    expect(run("../dist/index.js", db).status).toBe(1);
+    expect(readdirSync(data)).toEqual([]);
+    writeFileSync(db, "");
+    expect(run("../dist/poller.js", db, "--unknown", "--db", join(alias, "chat.db")).status).toBe(2);
+    expect(run("../web/server.mjs", db).status).toBe(1);
+    const names = readdirSync(logs);
+    expect(names).toHaveLength(1);
+    expect(names[0]).toMatch(/^[0-9a-f]{64}\.issues\.jsonl$/);
+    const log = join(logs, names[0]);
+    expect(readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).source))
+      .toEqual(["mcp", "poller", "viewer"]);
+    if (process.platform !== "win32") expect(statSync(log).mode & 0o077).toBe(0);
+    writeFileSync(log, "x".repeat(512 * 1024));
+    expect(run("../web/server.mjs", db).status).toBe(1);
+    expect(statSync(log + ".1").size).toBe(512 * 1024);
+    expect(JSON.parse(readFileSync(log, "utf8")).source).toBe("viewer");
+    expect(readdirSync(data)).toEqual(["chat.db"]);
+
+    const worktree = join(home, "linked");
+    mkdirSync(worktree);
+    writeFileSync(join(worktree, ".git"), "gitdir: ../checkout/.git/worktrees/linked\n");
+    expect(run("../web/server.mjs", join(worktree, "chat.db")).status).toBe(1);
+    expect(readdirSync(logs).filter(name => name.endsWith(".jsonl"))).toHaveLength(2);
+    expect(readdirSync(worktree)).toEqual([".git"]);
+
+    rmSync(logs, { recursive: true });
+    symlinkSync(data, logs, "junction");
+    expect(run("../web/server.mjs", db).stderr).toContain("could not save a diagnostic");
+    expect(readdirSync(data)).toEqual(["chat.db"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test.each(["empty", "exited"])("rotation recovers a lock left %s", async kind => {
   const dir = mkdtempSync(join(tmpdir(), "chat-recovery-"));
   const db = join(dir, "trial.db");

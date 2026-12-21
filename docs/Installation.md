@@ -445,12 +445,19 @@ evicted when the process reaches 16 drafts or 20 MB of body data.
 
 ## Diagnose failed MCP calls
 
-Look beside the database for `chat.db.issues.jsonl` by default. The name
-is the database filename plus `.issues.jsonl`. The MCP server, poller and
-viewer share this file. They create it on the first recorded issue, rotate
-it at 512 KiB and keep one older file ending in `.1`. In-memory databases
-skip file logging. Check stderr if startup fails before logging is available,
-the directory is missing or a writer cannot safely open its log.
+The default log is `~/.agent-chat-mcp/chat.db.issues.jsonl`. For a custom
+database, look beside the database for its filename plus `.issues.jsonl`.
+If the database is inside a Git checkout, look in
+`~/.agent-chat-mcp/logs/` instead. The filename there is the SHA-256
+digest of the absolute database path after resolving symlinks, followed by
+`.issues.jsonl`. This keeps databases with the same name separate.
+
+The MCP server, poller and viewer share the file. They create it on the
+first recorded issue, rotate it at 512 KiB and keep one older file ending
+in `.1`. In-memory databases skip file logging. Check stderr if startup
+fails, the directory is missing or the writer cannot safely open its log.
+If the log directory itself resolves into a Git checkout, the writer
+warns on stderr and skips the record.
 
 Read the most recent records first. Match the build, PID and process start
 time to the client. Check `source` and `event` before investigating.

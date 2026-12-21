@@ -1,8 +1,38 @@
 // The MCP, poller and standalone viewer share a private append-only issue
 // file. Callers supply server-defined fields only, never raw errors or inputs.
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { hash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 
-import { basename, join } from "node:path";
+function inCheckout(dir) {
+  // Linked worktrees use a .git file instead of a directory.
+  for (;;) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return true;
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+function issuePath(dbPath) {
+  let db;
+  try {
+    db = realpathSync(dbPath);
+  } catch (error) {
+    // Argument and startup errors can precede database creation.
+    if (error.code !== "ENOENT") throw error;
+    db = join(realpathSync(dirname(dbPath)), basename(dbPath));
+  }
+  if (!inCheckout(dirname(db))) return db + ".issues.jsonl";
+
+  // Keep same-named databases separate without exposing their paths.
+  const logs = join(homedir(), ".agent-chat-mcp", "logs");
+  mkdirSync(logs, { recursive: true, mode: 0o700 });
+  const target = realpathSync(logs);
+  if (inCheckout(target)) throw new Error("Diagnostic directory is inside a checkout");
+  return join(target, hash("sha256", db) + ".issues.jsonl");
+}
 
 // Publish a nonempty directory atomically. Removing the exact, unique
 // marker cannot revoke a later owner's lock, even with concurrent cleaners.
@@ -96,7 +126,7 @@ export function writeIssue(dbPath, source, event, detail = {}) {
       at: new Date(now).toISOString(), pid: process.pid, started_at: PROCESS_STARTED_AT,
       version, commit, ...issue, count,
     }) + "\n";
-    const path = dbPath + ".issues.jsonl";
+    const path = issuePath(dbPath);
     // One append per record. Only competing rotations need to wait.
     for (let attempt = 0; attempt < 6; attempt++) {
       const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT |
