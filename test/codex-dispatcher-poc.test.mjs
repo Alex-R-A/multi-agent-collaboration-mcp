@@ -7,6 +7,7 @@ import { dirname, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
+import { NUDGE_PREFIX } from "../dist/terminal-nudge.js";
 import { windowsJobLaunch } from "../scripts/windows-job.mjs";
 import { mkAgent, mkRoom } from "./persona-helpers.mjs";
 import { afterEach, expect, test, vi } from "vitest";
@@ -26,11 +27,11 @@ function sourceBetween(start, end) {
   return source.slice(from, to);
 }
 
-const Dispatcher = Function(
+const Dispatcher = Function("NUDGE_PREFIX",
   `"use strict";
 ${sourceBetween("function deliveryPrompt(roomId)", "async function waitFor(")}
 return Dispatcher;`,
-)();
+)(NUDGE_PREFIX);
 const CodexWorker = Function(
   `"use strict";\n${sourceBetween("class CodexWorker", "function deliveryPrompt(roomId)")}\nreturn CodexWorker;`,
 )();
@@ -313,6 +314,37 @@ test("store scans one fixed membership page without recounting other rooms", () 
   } finally {
     store.close();
   }
+});
+
+test("exhausted items stay suppressed across pages and delivery prompts identify automation", async () => {
+  const entries = Array.from({ length: 1001 }, (_, i) => ({ room_id: i + 1, oldest_seq: 1 }));
+  const store = makePendingStore(() => entries);
+  const worker = makeWorker();
+  const sent = [];
+  worker.steer = async prompt => { sent.push(prompt); return worker.activeTurnId; };
+  const errors = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  const dispatcher = new Dispatcher({ store, worker, agentId: "target" });
+  const ticks = async count => {
+    for (let i = 0; i < count; i++) {
+      await dispatcher.tick();
+      if (worker.activeTurnId) worker.completedTurns.set(worker.activeTurnId, { status: "completed" });
+      worker.activeTurnId = null;
+    }
+  };
+  await ticks(70);
+  const prompts = [...sent, ...worker.starts.map(x => x.prompt)];
+  expect(worker.starts.length).toBeGreaterThan(0);
+  expect(sent.length).toBeGreaterThan(0);
+  expect(prompts.every(p => p.startsWith("[Agent Chat MCP automation] Not from the user. "))).toBe(true);
+  expect(new Set(prompts).size).toBe(1000);
+  expect(prompts.length).toBe(2000);
+  expect(dispatcher.terminalDeliveries.size).toBe(1000);
+  expect(errors.mock.calls.filter(([line]) => line.includes("retry capacity"))).toHaveLength(1);
+  entries.shift();
+  await ticks(30);
+  expect(worker.starts.at(-1).prompt).toContain("room 1001.");
+  expect(worker.starts.length + sent.length).toBe(2002);
 });
 
 test("dispatcher bounds retry state and eventually rotates through every room", async () => {

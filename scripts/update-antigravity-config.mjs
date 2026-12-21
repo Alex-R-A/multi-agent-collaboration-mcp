@@ -5,13 +5,16 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readlinkSync,
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -412,7 +415,39 @@ function updateConfig(configPath, name, command, serverPath) {
     ) {
       throw new Error(`temporary config changed before replacement: ${temporaryPath}`);
     }
-    renameSync(temporaryPath, configPath);
+    // Capture the actual directory entry. A last-moment external save
+    // either travels with it or wins the exclusive publication below.
+    if (!snapshot.exists) {
+      linkSync(temporaryPath, configPath);
+      return;
+    }
+    const folder = mkdtempSync(join(dirname(configPath), ".agent-chat-settings-"));
+    const backup = join(folder, "previous");
+    let captured = false;
+    let published = false;
+    try {
+      renameSync(configPath, backup);
+      captured = true;
+      assertUnchanged(backup, snapshot);
+      linkSync(temporaryPath, configPath);
+      published = true;
+      if (!snapshotMatches(snapshot, readSnapshot(backup, false))) {
+        throw new Error("Concurrent settings save after capture");
+      }
+      process.stdout.write(`Previous settings retained at ${backup}\n`);
+    } catch (error) {
+      if (captured && !published) {
+        try {
+          linkSync(backup, configPath);
+          unlinkSync(backup);
+          captured = false;
+        } catch { /* A competing save owns the path. Preserve both files. */ }
+      }
+      if (captured) throw new Error(`Settings changed during refresh. Compare ${configPath} with ${backup}`);
+      throw error;
+    } finally {
+      if (!captured) rmdirSync(folder);
+    }
   } finally {
     if (temporaryFd !== undefined) closeSync(temporaryFd);
     try {

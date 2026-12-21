@@ -8,6 +8,7 @@ import { join, resolve, win32 } from "node:path";
 
 import { BoundedLineTransform } from "../dist/bounded-lines.js";
 import { ChatStore } from "../dist/db.js";
+import { NUDGE_PREFIX } from "../dist/terminal-nudge.js";
 import { windowsJobLaunch } from "./windows-job.mjs";
 
 const USAGE = `Usage:
@@ -523,11 +524,13 @@ class CodexWorker {
 }
 
 function deliveryPrompt(roomId) {
-  return `Agent Chat has directed unread work for you in room ${roomId}. Call catch_up for that room until remaining is zero or stops falling. Act on the new messages, post any requested reply in Agent Chat, and continue your existing assignment. Receiving a chat message does not end the assignment.`;
+  return `${NUDGE_PREFIX} Agent Chat has directed unread work for you in room ${roomId}. Call catch_up for that room until remaining is zero or stops falling. Act on the new messages, post any requested reply in Agent Chat, and continue your existing assignment. Receiving a chat message does not end the assignment.`;
 }
 
 const DISPATCH_ROOM_PAGE_SIZE = 100;
-const TERMINAL_DELIVERY_CACHE_SIZE = 100;
+// Reserve space for each in-flight key. Never evict an exhausted retry
+// while its unread message remains eligible for another paid turn.
+const DELIVERY_CAPACITY = 1_000;
 
 class Dispatcher {
   constructor({ store, worker, agentId, intervalMs, retainDiagnostics = false }) {
@@ -539,6 +542,7 @@ class Dispatcher {
     this.running = false;
     this.deliveries = new Map();
     this.terminalDeliveries = new Map();
+    this.capacityReported = false;
     this.roomPageAfter = undefined;
     this.activeRoomPage = null;
     this.maxDeliveryAttempts = 2; // initial attempt plus one retry
@@ -557,20 +561,19 @@ class Dispatcher {
     this.timer = null;
   }
 
-  rememberTerminalDelivery(key, roomId) {
-    this.terminalDeliveries.delete(key);
-    this.terminalDeliveries.set(key, roomId);
-    while (this.terminalDeliveries.size > TERMINAL_DELIVERY_CACHE_SIZE) {
-      this.terminalDeliveries.delete(this.terminalDeliveries.keys().next().value);
-    }
-  }
-
   loadRoomPage() {
     const page = this.store.pendingDirectedRoomPage(
       DISPATCH_ROOM_PAGE_SIZE,
       this.roomPageAfter,
       this.agentId,
     );
+    // Retire failed entries for departed rooms in the range just scanned.
+    const rooms = new Set(page.scanned_room_ids);
+    for (const [key, id] of this.terminalDeliveries) {
+      if (id > (this.roomPageAfter ?? 0) && id <= (page.next_after_room_id ?? Infinity) && !rooms.has(id)) {
+        this.terminalDeliveries.delete(key);
+      }
+    }
     if (page.scanned_room_ids.length === 0) {
       this.roomPageAfter = undefined;
       return [];
@@ -640,7 +643,7 @@ class Dispatcher {
           `Delivery failed key=${key} turn=${delivery.turnId} status=${turn.status}; ` +
             `retry limit reached with unread work\n`,
         );
-        this.rememberTerminalDelivery(key, delivery.roomId);
+        this.terminalDeliveries.set(key, delivery.roomId);
         this.deliveries.delete(key);
       }
       const inFlightRoomIds = new Set(
@@ -654,6 +657,14 @@ class Dispatcher {
         const prior = this.deliveries.get(key);
         if (prior?.turnId) continue;
         if (inFlightRoomIds.has(entry.room_id)) continue;
+        if (!prior && this.terminalDeliveries.size + this.deliveries.size >= DELIVERY_CAPACITY) {
+          if (!this.capacityReported) {
+            process.stderr.write("Dispatcher at retry capacity. New deliveries paused until unread items clear.\n");
+            this.capacityReported = true;
+          }
+          continue;
+        }
+        if (!prior) this.capacityReported = false;
         const mode = this.worker.activeTurnId ? "steer" : "start";
         const prompt = deliveryPrompt(entry.room_id);
         const attempts = (prior?.attempts ?? 0) + 1;
@@ -668,7 +679,7 @@ class Dispatcher {
           if (!error?.rpcRejected) throw error;
           const failureReported = attempts >= this.maxDeliveryAttempts;
           if (failureReported) {
-            this.rememberTerminalDelivery(key, entry.room_id);
+            this.terminalDeliveries.set(key, entry.room_id);
             this.deliveries.delete(key);
           } else {
             this.deliveries.set(key, {
@@ -693,12 +704,7 @@ class Dispatcher {
           `Dispatched room=${JSON.stringify(entry.room_name)} seq=${entry.oldest_seq} mode=${mode} turn=${turnId}\n`,
         );
       }
-      if (
-        this.deliveries.size === 0 &&
-        Array.from(matches.values()).every((entry) =>
-          this.terminalDeliveries.has(`${entry.room_id}:${entry.oldest_seq}`),
-        )
-      ) {
+      if (this.deliveries.size === 0) {
         this.advanceRoomPage();
       }
     } catch (error) {

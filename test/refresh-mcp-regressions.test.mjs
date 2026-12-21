@@ -159,6 +159,33 @@ test("Antigravity refresh preserves live and dangling symlinks and rejects cycle
   expect(lstatSync(cycleB).isSymbolicLink()).toBe(true);
 });
 
+test.each(["capture", "publish"])("Antigravity preserves an outside save during %s", phase => {
+  const dir = fixture("refresh-late-");
+  const config = join(dir, "config.json");
+  const hook = join(dir, "save.mjs");
+  writeFileSync(config, '{"original":1}');
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const name = ${JSON.stringify(phase === "capture" ? "renameSync" : "linkSync")};
+    const prior = fs[name];
+    fs[name] = (source, target) => {
+      if (name === "renameSync" ? target.endsWith("previous") : source.endsWith(".tmp")) {
+        fs.writeFileSync(name === "renameSync" ? source : target, '{"outside":2}');
+      }
+      return prior(source, target);
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = updater(config, "test", { nodeArgs: ["--import", hook] });
+  expect(result.status).toBe(1);
+  expect(readFileSync(config, "utf8")).toBe('{"outside":2}');
+  if (phase === "publish") {
+    const backup = result.stderr.match(/ with (.+previous)/)?.[1];
+    expect(readFileSync(backup, "utf8")).toBe('{"original":1}');
+  }
+});
+
 test(
   "concurrent Antigravity refreshes serialize their read-modify-write updates",
   async () => {
