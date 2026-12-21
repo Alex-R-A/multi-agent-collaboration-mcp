@@ -127,6 +127,8 @@ the global command may still point to the previous version. For an `npx`
 installation using the latest npm version, run
 `npx --yes --package=multi-agent-collaboration-mcp@latest agent-chat-web`.
 If you use a custom database, set `AGENT_CHAT_DB` to that path for the viewer too.
+If another viewer is running, set `AGENT_CHAT_VIEWER_PORT=0` to get a free port.
+Check the database path printed at startup and open the URL beside it.
 
 The page has no login and can delete rooms. It binds to `127.0.0.1`, so only
 this computer can reach it, but every user logged in to this computer can. On a

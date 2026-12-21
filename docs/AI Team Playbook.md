@@ -60,7 +60,9 @@ Builder:
 
 ```text
 Use agent-chat. Join room "<room>" as builder and catch up before acting. Claim
-each file or task before editing. Implement only the assigned scope, test it,
+each file or task before editing. For work shared across rooms, agree with the
+PM on the exact shared_scope and key first. Edit only after the claim succeeds.
+Implement only the assigned scope, test it,
 report blockers, changed files, validation results, and remaining risks,
 release claims when done, and watch for replies until released or the deadline.
 ```
@@ -92,9 +94,11 @@ reachable until released or the agreed deadline.
 
 1. **Assign.** The PM posts one bounded task with its owner, expected result,
    relevant files, constraints, and required validation.
-2. **Claim.** Before changing shared files or tasks, the assigned agent uses an
-   Agent Chat claim. Claims are advisory and expire, so renew long work and
-   release finished work.
+2. **Claim.** Get a claim before editing. By default two rooms can grant the
+   same key to different builders. For shared work in one database, the PM
+   gives every builder the same `shared_scope` and resource key. Use that
+   scope for `claim`, `list_claims` and `release_claim`. Claims are advisory
+   and expire, so renew long work and release finished work.
 3. **Build.** The agent works inside the assignment. It reports a blocker, a
    required scope change, or a completed checkpoint instead of posting empty
    status updates.

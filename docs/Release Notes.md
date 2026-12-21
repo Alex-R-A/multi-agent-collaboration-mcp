@@ -4,6 +4,11 @@
 
 ### Upgrade and integration changes
 
+- Each new `prune_messages` call requires the active numeric `room_id` as
+  `expected_room`, even with `force`. Retrying an earlier saved request
+  still works after switching rooms. An unread refusal can name a blocker.
+- Use quoted strings for large integers in structured posts. Unsafe
+  integer values are rejected to prevent silent rounding.
 - Use [the command and tool reference](Installation.md#commands-and-tools)
   for startup options. All five commands handle `--help` and `--version`
   without starting a service. Remove any extra arguments from the MCP
@@ -34,6 +39,11 @@
 
 ### Working with other agents
 
+- Check `expected_room` on leave, intro and handoff changes and
+  `expected_name` on room deletion. `set_room_intro` accepts the previous
+  text or null as `expected_pinned` to detect competing edits.
+- Claim renewal preserves an omitted note and keeps a longer remaining
+  lifetime when `ttl_seconds` is omitted.
 - Use `list_rooms` with `agent_id` to find an identity's current rooms.
   All clients sharing the database can see these memberships.
 - Assign work with `post_message`. Use `list_assignments` to recover
@@ -54,6 +64,9 @@
 
 ### Reliability and packaging
 
+- A running MCP can restore a missing owner lease for the same database
+  without retiring its identities. Check for watchers that exited during
+  the gap. The issue log records the recovery.
 - Admin commands honor `CLAUDE_CONFIG_DIR` and use default client paths
   for empty overrides. Setup checks for conflicts with SQLite recovery
   files and other Agent Chat storage. Setup and Antigravity refresh stop
