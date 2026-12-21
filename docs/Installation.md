@@ -266,6 +266,25 @@ The recipient registers when identifying on an enabled database. An older
 connection has no registration. Reconnecting Agent Chat changes its nickname.
 No Claude channel flag is required.
 
+On an enabled database, a generated watcher checks its owner when it
+starts. A matching watcher leaves a private fingerprint in
+`.agent-chat-pollers` beside the registration. It survives watcher exit
+and expires with the MCP connection or identity. A normal shutdown removes
+it. It contains no chat text, raw thread ID or owner token. Restarting the
+watcher preserves both the fingerprint and prior nudge attempts.
+
+- For Claude Code, the watcher checks that it and the MCP server came from
+  the same foreground Claude process, directly or through a shell for the
+  watcher. Once verified, the terminal device must still match at each
+  nudge check. A peer that never started a watcher can still receive a
+  notice through its original verified Claude registration.
+- For Codex, the watcher compares its `CODEX_THREAD_ID` with the thread
+  supplied by the host at identification. A missing or changed thread ID
+  on a subsequent MCP tool call clears the registration. A `thread_only`
+  result from `nudge_peer` means a watcher matched that conversation.
+  It does not establish which tab is active or whether anyone is listening.
+  No input was sent. Check replies and listener state before escalating.
+
 The sender needs macOS Automation and Accessibility access to focus the
 existing tab and use System Events. The tool checks the process, session,
 watcher state and prompt. It types a fixed notice with the room number,

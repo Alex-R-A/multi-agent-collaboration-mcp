@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { assignmentWake, checkedDatabasePath, MAX_WAIT_ASSIGNMENTS } from "./db.js";
+import { rememberPoller } from "./terminal-nudge.js";
 import { issueCode, writeIssue } from "../web/diagnostics.mjs";
 
 type Args = {
@@ -694,8 +695,8 @@ try {
   const startup = conn
     .transaction(() => {
       const persona = conn
-        .prepare("SELECT retired_at FROM agents WHERE id = ?")
-        .get(args.agent) as { retired_at: string | null } | undefined;
+        .prepare("SELECT retired_at, connection_id FROM agents WHERE id = ?")
+        .get(args.agent) as { retired_at: string | null; connection_id: string | null } | undefined;
       const membership = resolvedRoom
         ? (conn
             .prepare(
@@ -941,6 +942,15 @@ try {
     terminate(0);
   }
   ownsLock = true;
+  if (owner && armPersona.connection_id) {
+    phase = "poller_registration";
+    try {
+      await rememberPoller(path, { agentId: args.agent, connectionId: armPersona.connection_id }, owner);
+    } catch (error) {
+      // A failed terminal check must never prevent normal message delivery.
+      pollerIssue("poller_registration_failed", error);
+    }
+  }
   phase = args.assignmentSeqs ? "assignment_probe" : args.mentionsOnly ? "directed_probe" : "unread_probe";
 
   /**

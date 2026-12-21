@@ -52,17 +52,29 @@ function fingerprint(token: string, pid: number, host: ReturnType<typeof session
   return hash("sha256", JSON.stringify([token, pid, host.procStart, host.startedAt, host.sessionId]));
 }
 
-// Pin the session at identification. A new conversation on the same TTY or
-// even the same Claude process must not inherit the old conversation's route.
-export function registerTerminal(db: string, binding: ExpectedBinding, token: string) {
+function threadTag(token: string, thread: string) {
+  return hash("sha256", JSON.stringify([token, "codex", thread.toLowerCase()]));
+}
+
+// Only the MCP can register a destination. A copied watcher command cannot
+// nominate a different tab or supply its own Codex thread.
+export function registerTerminal(db: string, binding: ExpectedBinding, token: string, thread?: string) {
   if (!terminalEnabled(db)) return;
-  const parent = process.ppid;
-  let host;
-  try { host = session(parent); } catch { return; }
   const path = route(db, binding.agentId, binding.connectionId);
-  writeFileSync(path, JSON.stringify({ pid: process.pid, parent, tag: fingerprint(token, parent, host) }),
-    { flag: "wx", mode: 0o600 });
-  return () => { try { unlinkSync(path); } catch {} };
+  let registration;
+  if (thread) {
+    registration = { codex: true, tag: threadTag(token, thread) };
+  } else {
+    const parent = process.ppid;
+    let host;
+    try { host = session(parent); } catch { return; }
+    registration = { parent, tag: fingerprint(token, parent, host) };
+  }
+  writeFileSync(path, JSON.stringify({ pid: process.pid, ...registration }), { flag: "wx", mode: 0o600 });
+  return () => {
+    try { unlinkSync(path); } catch {}
+    try { unlinkSync(path + ".poller"); } catch {}
+  };
 }
 
 // Only the fixed notice and a verified TTY cross the automation boundary.
@@ -126,16 +138,68 @@ async function terminal(tty: string, notice: string, step: "focus" | "insert" | 
   return result.stdout.trim();
 }
 
-async function foreground(pid: number, parent: number) {
-  const { stdout } = await run("/bin/ps", ["-p", parent + "," + pid, "-o", "pid=,ppid=,uid=,pgid=,tpgid=,tty=,lstart=,ucomm="],
+async function foreground(pid: number, parent: number, launcher?: number) {
+  const pids = launcher && launcher !== parent ? [parent, pid, launcher] : [parent, pid];
+  const { stdout } = await run("/bin/ps", ["-p", pids.join(","), "-o", "pid=,ppid=,uid=,pgid=,tpgid=,tty=,lstart=,ucomm="],
     { timeout: 1500, maxBuffer: 4096, env: { LC_ALL: "C", TZ: "UTC" } });
   const rows = stdout.trim().split("\n").map(line => line.trim().split(/\s+/));
   const host = rows.find(r => Number(r[0]) === parent);
   const child = rows.find(r => Number(r[0]) === pid);
+  // Claude launches a tracked watcher directly or through a shell without a TTY.
+  if (launcher !== undefined && launcher !== parent) {
+    const shell = rows.find(r => Number(r[0]) === launcher);
+    if (!shell || Number(shell[1]) !== parent || Number(shell[2]) !== process.getuid!() ||
+        !["sh", "zsh", "bash", "fish"].includes(shell.at(-1)!)) return;
+  }
   if (!host || !child || Number(child[1]) !== parent || !["claude", "claude.exe"].includes(host.at(-1)!) ||
       host[5] !== child[5] || !/^ttys\d+$/.test(host[5]) ||
       ![host, child].every(r => Number(r[2]) === process.getuid!() && Number(r[3]) === parent && Number(r[4]) === parent)) return;
   return { tty: "/dev/" + host[5], started: host.slice(6, 11).join(" ") };
+}
+
+function liveToken(path: string, pid: number): string | undefined {
+  const lease = metadata(join(dirname(path), "owner-" + pid + ".lease"));
+  if (lease.age >= -5000 && lease.age <= 15000 && lease.data.pid === pid &&
+      typeof lease.data.token === "string" && lease.data.token) return lease.data.token;
+}
+
+function observation(token: string, tag: string, tty?: string) {
+  return hash("sha256", JSON.stringify([token, tag, tty ?? "codex"]));
+}
+
+// A watcher comes and goes. Only its match to the original owner survives.
+// Keep that immutable evidence separate from the sender's attempt/cooldown.
+export async function rememberPoller(db: string, binding: ExpectedBinding, owner: { pid: number; token: string }) {
+  if (!terminalEnabled(db)) return;
+  const path = route(db, binding.agentId, binding.connectionId);
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  const { pid, parent, tag, codex } = metadata(path).data;
+  if (pid !== owner.pid || typeof tag !== "string") return;
+  let tty;
+  if (codex === true) {
+    const thread = process.env.CODEX_THREAD_ID;
+    if (!thread || threadTag(owner.token, thread) !== tag) return;
+  } else {
+    if (!Number.isSafeInteger(parent) || parent <= 1) return;
+    const fg = await foreground(pid, parent, process.ppid);
+    if (!fg) return;
+    const host = session(parent);
+    if (tag !== fingerprint(owner.token, parent, host) ||
+        fg.started !== host.procStart.trim().replace(/\s+/g, " ")) return;
+    tty = fg.tty;
+  }
+  if (liveToken(path, pid) !== owner.token || !terminalEnabled(db) ||
+      !lstatSync(path, { throwIfNoEntry: false })) return;
+  const proof = path + ".poller";
+  try {
+    writeFileSync(proof, JSON.stringify(observation(owner.token, tag, tty)), { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // A shutdown or persona change can race the first observation.
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    try { unlinkSync(proof); } catch {}
+  }
 }
 
 export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number) {
@@ -156,7 +220,16 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     if (!lstatSync(path, { throwIfNoEntry: false })) return "unavailable";
     const { data } = metadata(path);
     const { pid, parent, tag } = data;
-    if (![pid, parent].every(n => Number.isSafeInteger(n) && n > 1)) return "unavailable";
+    if (!Number.isSafeInteger(pid) || pid <= 1 || typeof tag !== "string") return "unavailable";
+    const proof = path + ".poller";
+    if (data.codex === true) {
+      // A shared daemon has no controlling terminal. Even a matching thread
+      // cannot authorize keyboard input to any of its clients.
+      const token = liveToken(path, pid);
+      return token && lstatSync(proof, { throwIfNoEntry: false }) &&
+        metadata(proof).data === observation(token, tag) ? "thread_only" : "unavailable";
+    }
+    if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";
     if (data.last >= target.id) return "already_attempted";
     if (Date.now() - data.at < 300000) return "cooldown";
     const notice = "Agent Chat notice. Check my_mentions for room " + room + ". Restore watcher if due.";
@@ -164,9 +237,9 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
       const fg = await foreground(pid, parent);
       if (!fg || !terminalEnabled(db)) return;
       const host = session(parent);
-      const lease = metadata(join(dirname(path), "owner-" + pid + ".lease"));
-      if (lease.age < -5000 || lease.age > 15000 || lease.data.pid !== pid ||
-          tag !== fingerprint(lease.data.token, parent, host) ||
+      const token = liveToken(path, pid);
+      if (!token || tag !== fingerprint(token, parent, host) ||
+          (lstatSync(proof, { throwIfNoEntry: false }) && metadata(proof).data !== observation(token, tag, fg.tty)) ||
           fg.started !== host.procStart.trim().replace(/\s+/g, " ") || host.status !== "idle" ||
           !(Date.now() - host.statusUpdatedAt >= 30000)) return;
       const watchers = runningWatchers(db);

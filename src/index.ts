@@ -1469,6 +1469,10 @@ server.server.setRequestHandler = ((
     const session = existing ?? newSession(key);
     if (!existing && !atLimit && request.params.name === "identify_persona") sessions.set(key, session);
     const thread = codexThread(extra._meta?.threadId);
+    if (observedThread && thread !== observedThread) {
+      unregisterTerminal?.();
+      unregisterTerminal = undefined;
+    }
     if (thread && observedThread && thread !== observedThread) {
       sharedCodexConnection = true;
       session.nudges.clear();
@@ -1934,10 +1938,11 @@ server.registerTool(
       }
       if (result.identityChanged && session.agentId) discardDrafts(session.agentId);
       session.agentId = result.persona.id;
-      if (!result.bindingReused && clientInfo?.name === "claude-code") {
+      const thread = codexThread(extra._meta?.threadId);
+      if (!result.bindingReused && (clientInfo?.name === "claude-code" || thread)) {
         unregisterTerminal?.();
         try {
-          unregisterTerminal = registerTerminal(store.path, expectedBinding(session)!, OWNER_INSTANCE_TOKEN);
+          unregisterTerminal = registerTerminal(store.path, expectedBinding(session)!, OWNER_INSTANCE_TOKEN, thread);
         } catch (error) {
           recordIssue("terminal_registration_failed", { code: issueCode(error) });
         }
@@ -1975,7 +1980,7 @@ server.registerTool(
         binding_reused: result.bindingReused,
         identity_changed: result.identityChanged,
         notifications: "How should you receive mentions and replies when you join a room? " +
-          (ownerLeaseTimer && codexThread(extra._meta?.threadId)
+          (ownerLeaseTimer && thread
             ? "For one Codex CLI notice, use nudge_me_once after joining. For recurring notices choose codex_nudges:true when joining. Either may start paid turns. "
             : ownerLeaseTimer && openCodeTarget()
               ? "Use nudge_me_once after joining for one OpenCode notice. This may start a paid turn. "
@@ -2239,12 +2244,13 @@ server.registerTool(
 server.registerTool(
   "nudge_peer",
   {
-    title: "Wake an overdue Claude Code teammate",
+    title: "Check an overdue teammate's terminal and wake verified Claude Code tabs",
     description:
       "Sender fallback for an overdue reply. Check pending_work, progress and listener state first. " +
       "Use your own unread directed post, at least 120 seconds old. On enabled Macs this focuses an existing " +
       "idle Claude Code tab in Terminal, types a fixed notice and presses Return. This can start a paid turn. Concurrent typing risks " +
-      "submitting a draft. No chat text is typed. Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
+      "submitting a draft. No chat text is typed. For Codex, thread_only means a poller confirmed the conversation but no " +
+      "terminal input was sent. Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
     inputSchema: z.object({
       room: roomRef,
       agent_id: z.string().min(1).max(MAX_AGENT_ID_CHARS).describe("Exact recipient nickname from list_agents."),
@@ -2260,7 +2266,9 @@ server.registerTool(
       }
       return ok({
         status, room_id: roomId, seq,
-        next: status === "verification_failed" || status === "no_verified_focus"
+        next: status === "thread_only"
+          ? "No notice sent. The Codex poller matched the conversation but could not verify a tab. Check replies and listener state. Never guess a window."
+          : status === "verification_failed" || status === "no_verified_focus"
           ? "No notice sent. Check the current session, macOS Automation and Accessibility permissions. Never guess a window."
           : status === "submitted" || status === "already_attempted" || status === "unconfirmed"
           ? "Do not repeat. Check replies and pending_work. Submission does not prove a turn started."

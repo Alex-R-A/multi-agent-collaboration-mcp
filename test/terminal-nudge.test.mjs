@@ -1,15 +1,19 @@
+import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ChatStore } from "../dist/db.js";
-import { nudgePeer, registerTerminal, terminalEnabled } from "../dist/terminal-nudge.js";
+import { nudgePeer, registerTerminal, rememberPoller, terminalEnabled } from "../dist/terminal-nudge.js";
 import { mkMember, mkRoom } from "./persona-helpers.mjs";
 
-// No external process can receive input from these tests. Run the exact
-// automation script against a simulated tab, including its draft checks.
+// Only the isolated Agent Chat server and poller run as child processes.
+// Run the exact automation script against simulated tabs and key events.
 const exec = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async original => ({ ...await original(), execFile: exec }));
 
@@ -76,7 +80,7 @@ function fixture() {
   const state = { draft: "", sent: [], selected: false, foreground: parent, role: "AXTextArea", running: true };
   const bar = "\u2500".repeat(80);
   const tab = {
-    tty: () => "/dev/ttys999", busy: () => true, numberOfColumns: () => 80,
+    tty: () => "/dev/" + (state.tty ?? "ttys999"), busy: () => true, numberOfColumns: () => 80,
     get selected() { return () => state.selected; },
     set selected(value) { state.selected = value; },
     processes: () => ["claude"], contents: () => [bar, "\u276f\u00a0" + state.draft, bar, "status"].join("\n"),
@@ -104,8 +108,10 @@ function fixture() {
   };
   exec.mockImplementation((file, args, _options, cb) => {
     if (file === "/bin/ps") {
-      const row = [process.getuid(), parent, state.foreground, "ttys999", start].join(" ");
-      return cb(null, { stdout: parent + " 1 " + row + " claude.exe\n" + pid + " " + parent + " " + row + " node" });
+      const row = [process.getuid(), parent, state.foreground, state.tty ?? "ttys999", start].join(" ");
+      const shell = args[1].endsWith(",765432") ? "\n765432 " + (state.shellParent ?? parent) +
+        " " + process.getuid() + " 765432 0 ?? " + start + " zsh" : "";
+      return cb(null, { stdout: parent + " 1 " + row + " claude.exe\n" + pid + " " + parent + " " + row + " node" + shell });
     }
     if (file !== "/usr/bin/osascript") throw Error("unexpected command");
     const stdout = runInNewContext(args[3] + "\nrun(argv)", {
@@ -113,8 +119,98 @@ function fixture() {
     });
     cb(null, { stdout });
   });
-  return { state, close, lease, session, enable, base };
+  return { state, close, lease, session, enable, base, owner: { pid, token } };
 }
+
+onMac("a shell-launched poller pins the Claude tty across re-arms without resetting attempts", async () => {
+  const { state, owner, base, close } = fixture();
+  const remember = () => rememberPoller(store.path, binding(peer), owner);
+  const proofs = () => readdirSync(base).filter(name => name.endsWith(".terminal.poller"));
+  const parent = process.ppid;
+  try {
+    vi.stubGlobal("process", Object.create(process, { ppid: { value: 765432 } }));
+    state.shellParent = 1;
+    await remember();
+    expect(proofs()).toHaveLength(0);
+    state.shellParent = parent;
+    await remember();
+    expect(proofs()).toHaveLength(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  age();
+  state.tty = "ttys998";
+  await remember();
+  expect(await wake()).toBe("not_idle_or_changed");
+  expect(state.selected).toBe(false);
+  state.tty = "ttys999";
+  expect(await wake()).toBe("submitted");
+  await remember();
+  expect(await wake()).toBe("already_attempted");
+  expect(state.sent).toHaveLength(2);
+  close();
+  expect(proofs()).toHaveLength(0);
+});
+
+onMac("unsafe registration logs only the failure and leaves message delivery intact", () => {
+  const { base, owner } = fixture();
+  const path = join(base, readdirSync(base).find(file => file.endsWith(".terminal")));
+  chmodSync(path, 0o644);
+  const thread = randomUUID();
+  const result = execFileSync(process.execPath, [
+    fileURLToPath(new URL("../dist/poller.js", import.meta.url)), "--agent", peer, "--room", String(room),
+    "--owner-pid", String(owner.pid), "--owner-token", owner.token, "--mentions-only", "--include-messages",
+  ], { env: { HOME: dir, PATH: dir, AGENT_CHAT_DB: store.path, CODEX_THREAD_ID: thread }, encoding: "utf8", timeout: 5000 });
+  expect(JSON.parse(result).messages[0].content).toBe("private room content");
+  const log = readFileSync(store.path + ".issues.jsonl", "utf8").trim();
+  expect(JSON.parse(log)).toMatchObject({ source: "poller", event: "poller_registration_failed", room_id: room });
+  for (const secret of [owner.token, thread, "private room content"]) expect(log).not.toContain(secret);
+  expect(readdirSync(base).some(file => file.endsWith(".terminal.poller"))).toBe(false);
+});
+
+onMac.each(["changed", "missing"])("Codex poller exit retains only a thread match until metadata is %s", async change => {
+  writeFileSync(store.path + ".allow-terminal-nudges", "", { mode: 0o600 });
+  const thread = randomUUID();
+  const env = { AGENT_CHAT_DB: store.path, AGENT_CHAT_VIEWER: "off", HOME: dir, PATH: dir };
+  const client = new Client({ name: "codex-mcp-client", version: "test" });
+  const call = async (name, args, meta = { threadId: thread }) => {
+    const result = await client.callTool({ name, arguments: args, _meta: meta });
+    expect(result.isError).not.toBe(true);
+    return JSON.parse(result.content[0].text);
+  };
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, stderr: "pipe",
+      args: [fileURLToPath(new URL("../dist/index.js", import.meta.url))], env }));
+    peer = (await call("identify_persona", { brand: "test", model: "reviewer", version: "1" })).agent_id;
+    const { poller_launch: launch } = await call("join_room", { room });
+    seq = post(sender, [peer]);
+    age();
+    const poll = id => JSON.parse(execFileSync(process.execPath, launch.args, {
+      env: { ...env, CODEX_THREAD_ID: id }, encoding: "utf8", timeout: 5000,
+    }));
+    expect(await wake()).toBe("unavailable");
+    expect(poll(randomUUID()).has_updates).toBe(true);
+    expect(await wake()).toBe("unavailable");
+    expect(poll(thread).has_updates).toBe(true);
+    expect(await wake()).toBe("thread_only");
+    const base = join(dir, ".agent-chat-pollers");
+    const files = () => readdirSync(base).filter(name => name.includes(".terminal"));
+    expect(files()).toHaveLength(2);
+    for (const file of files()) {
+      const data = readFileSync(join(base, file), "utf8");
+      expect(data).not.toContain(thread);
+      expect(data).not.toContain(launch.args[launch.args.indexOf("--owner-token") + 1]);
+    }
+    expect(store.getCursor(room, peer).last_read_seq).toBeLessThan(seq);
+    await call("whoami", {}, change === "changed" ? { threadId: randomUUID() } : {});
+    expect(files()).toHaveLength(0);
+    expect(poll(thread).has_updates).toBe(true);
+    expect(await wake()).toBe("unavailable");
+    expect(exec).not.toHaveBeenCalled();
+  } finally {
+    await client.close();
+  }
+});
 
 onMac("refuses stale, busy, replaced, watched or ambiguous targets and existing drafts", async () => {
   const { state, session, lease, base, enable } = fixture();
