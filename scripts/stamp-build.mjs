@@ -159,19 +159,35 @@ hash.update(
 );
 hash.update("\0");
 const readBuffer = Buffer.allocUnsafe(64 * 1024);
-for (const { path, key } of files) {
-  hash.update(key);
-  hash.update("\0");
+const fileHashes = {};
+function recordFile(path, key, runtimeHash) {
+  const fileHash = createHash("sha256");
   const fd = openSync(path, "r");
   try {
     let bytesRead;
     while ((bytesRead = readSync(fd, readBuffer, 0, readBuffer.length, null)) > 0) {
-      hash.update(readBuffer.subarray(0, bytesRead));
+      const chunk = readBuffer.subarray(0, bytesRead);
+      runtimeHash?.update(chunk);
+      fileHash.update(chunk);
     }
   } finally {
     closeSync(fd);
   }
+  fileHashes[key] = fileHash.digest("hex");
+}
+for (const { path, key } of files) {
+  hash.update(key);
   hash.update("\0");
+  recordFile(path, key, hash);
+  hash.update("\0");
+}
+// Verify shipped setup helpers too, without making an admin-only change
+// tell every running chat server to reconnect.
+for (const key of pkg.files ?? []) {
+  if (!/^scripts\/[\w-]+\.mjs$/.test(key)) continue;
+  const path = join(root, key);
+  if (!lstatSync(path).isFile()) throw new Error("Expected a regular script at " + path);
+  recordFile(path, key);
 }
 
 const info = {
@@ -179,6 +195,7 @@ const info = {
   commit,
   built_at: new Date().toISOString(),
   artifact_hash: hash.digest("hex"),
+  file_hashes: fileHashes,
   // Only a clean compiler staging directory establishes output ownership.
   outputs: dist === defaultDist ? undefined : readdirSync(dist).sort(),
 };
@@ -203,4 +220,4 @@ try {
     unlinkSync(temporaryStamp);
   } catch {}
 }
-console.error("stamped dist/build-info.json:", JSON.stringify(info));
+console.error("stamped dist/build-info.json:", info.version, info.commit, info.artifact_hash);

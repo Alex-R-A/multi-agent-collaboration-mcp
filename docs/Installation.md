@@ -714,9 +714,15 @@ for `codex`. For an `npx` registration, manage the package version in the
 client's launch arguments instead. Restart and check `server_info`.
 
 1. Run `"$admin" doctor codex`. Compare the path and database ID across
-   clients. Add `--running-commit COMMIT` with the commit from that client's
-   `server_info` to compare the running build with the saved one. An unsaved
-   database override in a client environment is invisible to the command.
+   clients. Pass `--running-artifact-hash HASH` with `artifact_hash` from
+   that client's `server_info` to compare the running build to the saved
+   one. You can also pass `--running-commit COMMIT`. A commit alone can
+   match several builds. `files_verified` covers installed JavaScript,
+   viewer assets and admin scripts listed by the package. Older stamps
+   without file checksums report `false`. Dependencies and native binaries
+   are outside this check. For a bare `node` command, the admin shell and
+   client may resolve different executables. An unsaved database override
+   in a client environment is invisible to the command.
 2. Stop the clients, viewers and pollers. Run `"$admin" backup codex`
    for a standalone snapshot under `~/.agent-chat-mcp/backups/`. It includes
    committed writes from the WAL and checks database identity, message count,

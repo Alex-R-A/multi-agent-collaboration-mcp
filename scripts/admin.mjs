@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  constants, copyFileSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -20,8 +20,8 @@ const usage = `Usage:
   agent-chat-admin [--help | --version]
   agent-chat-admin setup CLIENT
       Register this installation if absent. Restart the client and check server_info.
-  agent-chat-admin doctor CLIENT [--running-commit COMMIT]
-      Check saved settings and the database. Supply the commit from server_info to compare.
+  agent-chat-admin doctor CLIENT [--running-commit COMMIT] [--running-artifact-hash HASH]
+      Check settings, installed files and database. Compare with values from server_info.
   agent-chat-admin backup CLIENT
       Save and verify a standalone SQLite backup.
   agent-chat-admin upgrade CLIENT [--server /release/dist/index.js]
@@ -410,7 +410,7 @@ async function probe(node, target, build, backup) {
   }
 }
 
-function release(server, verifyFiles = true) {
+async function release(server, verifyFiles = true) {
   check(isAbsolute(server) && basename(server) === "index.js" && basename(dirname(server)) === "dist" &&
     stat(server)?.isFile(), "Expected an existing absolute /release/dist/index.js path.");
   const pkg = JSON.parse(readFileSync(join(dirname(server), "../package.json"), "utf8"));
@@ -421,6 +421,11 @@ function release(server, verifyFiles = true) {
     // Older manifests listed whole directories. Check the core files and
     // binaries as well as all individually listed runtime assets.
     check(object(pkg.bin) && Array.isArray(pkg.files), "Incomplete Agent Chat package manifest for " + server);
+    if (build.file_hashes === undefined) {
+      console.error("Older build stamp. File contents cannot be verified for " + server);
+    } else {
+      check(object(build.file_hashes), "Invalid file checksums for " + server);
+    }
     const files = new Set(["dist/db.js", "web/index.html", ...Object.values(pkg.bin), ...pkg.files]);
     for (const file of files) {
       if (!file.startsWith("dist/") && !file.startsWith("web/") && !file.startsWith("scripts/")) continue;
@@ -428,6 +433,14 @@ function release(server, verifyFiles = true) {
       const entry = stat(path);
       check(entry?.isFile() && entry.size > 0, "Incomplete Agent Chat release at " + path +
         ". Rebuild the checkout or switch to a complete installation. Keep your settings and database.");
+      if (build.file_hashes && file !== "dist/build-info.json") {
+        const expected = build.file_hashes[file];
+        check(typeof expected === "string", "Missing build checksum for " + file);
+        const hash = createHash("sha256");
+        for await (const chunk of createReadStream(path)) hash.update(chunk);
+        check(hash.digest("hex") === expected, "File differs from the build stamp at " + path +
+          ". Rebuild the checkout or use a complete release. Keep your settings and database.");
+      }
     }
   }
   return build;
@@ -459,7 +472,8 @@ async function main() {
   checkLaunchArgs();
   const { tokens, values, positionals: [action, client, ...extra] } = parseArgs({
     tokens: true, allowPositionals: true,
-    options: { server: { type: "string" }, "running-commit": { type: "string" }, help: { type: "boolean", short: "h" } },
+    options: { server: { type: "string" }, "running-commit": { type: "string" },
+      "running-artifact-hash": { type: "string" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(usage);
   requireNodeApi();
@@ -467,6 +481,7 @@ async function main() {
   check(["setup", "doctor", "backup", "upgrade", "rollback"].includes(action) && !extra.length &&
     (values.server === undefined || ["upgrade", "rollback"].includes(action)) &&
     (values["running-commit"] === undefined || (action === "doctor" && values["running-commit"])) &&
+    (values["running-artifact-hash"] === undefined || (action === "doctor" && /^[0-9a-f]{64}$/.test(values["running-artifact-hash"]))) &&
     (action !== "rollback" || values.server), usage);
   const item = registration(client);
   const { node, server, database } = item;
@@ -515,20 +530,23 @@ async function main() {
   check(runtime.status === 0 && Number(runtime.stdout) >= 10, "Configured Node is missing or lacks Node-API 10: " + node +
     ". Close the client and check the agent-chat command in " + item.path + ". This admin command uses " + process.execPath + ".");
   if (action === "doctor") {
-    const build = release(server);
+    const build = await release(server);
     const { state } = await snapshot(database, false);
     const running = values["running-commit"];
+    const runningHash = values["running-artifact-hash"];
     console.log(JSON.stringify({ client, node, server, database, database_source: item.override ? "saved" : "default",
       config_path: settings.configPath, viewer_enabled: settings.viewerMode === "on" || (settings.viewerMode === "default" && !item.override),
       viewer_port: settings.viewerPort,
       database_id: state.id, messages: state.messages,
-      configured_commit: build.commit, artifact_hash: build.artifact_hash, running_commit: running ?? null }, null, 2));
-    check(!running || running === build.commit, "Running build differs. Restart the client and recheck server_info.");
-    if (!running) console.error("Running build unverified. Compare server_info or pass --running-commit.");
+      configured_commit: build.commit, artifact_hash: build.artifact_hash, running_commit: running ?? null,
+      running_artifact_hash: runningHash ?? null, files_verified: !!build.file_hashes }, null, 2));
+    check((!running || running === build.commit) && (!runningHash || runningHash === build.artifact_hash),
+      "Running build differs. Restart the client and recheck server_info.");
+    if (!runningHash) console.error("Running build unverified. Pass --running-artifact-hash from server_info. A commit alone can match different builds.");
     return;
   }
   const target = values.server ?? fileURLToPath(new URL("../dist/index.js", import.meta.url));
-  const build = release(target);
+  const build = await release(target);
   check(!realpathSync(target).split(/[\\/]/).includes("_npx"), "Use a lasting installation outside the npx cache.");
   // Repeat setup preserves directory aliases. An explicit upgrade can pin
   // the registration to a different spelling of the same release.
@@ -543,7 +561,7 @@ async function main() {
   }
   check(!server || action !== "setup", "Already registered elsewhere. Use upgrade for a compatible local release.");
   // A broken installation must still be replaceable by a verified one.
-  if (server && action === "upgrade") release(server, false);
+  if (server && action === "upgrade") await release(server, false);
   if (server && !values.server && stat(join(dirname(target), "../src"))) {
     throw new Error("From a source checkout, select a separate built release with upgrade CLIENT --server /release/dist/index.js.");
   }

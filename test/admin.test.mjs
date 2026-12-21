@@ -38,6 +38,15 @@ function candidate() {
   return join(home, "dist/index.js");
 }
 
+// Probe tests intentionally change the candidate's behavior. Give those
+// candidates a matching stamp so they reach the isolated runtime checks.
+function stampCandidate() {
+  const result = spawnSync(process.execPath, [join(home, "scripts/stamp-build.mjs")], {
+    cwd: home, encoding: "utf8", timeout: 20000,
+  });
+  expect(result.status, result.stderr).toBe(0);
+}
+
 test("targeted setup leaves the default viewer enabled and preserves other registrations byte for byte", () => {
   const previous = '"other":{"n":1740000000000000001,"flag":true}';
   writeFileSync(config, '{"mcpServers":{' + previous + '},"setting":1}');
@@ -453,9 +462,11 @@ test.each([false, true])("release probe preserves read markers and accepts known
   const source = readFileSync(target, "utf8");
   writeFileSync(target, source + '\nimport { openDatabase as testOpen } from "../web/sqlite-native.mjs";\n' +
     'testOpen(process.env.AGENT_CHAT_DB).exec("UPDATE memberships SET last_read_seq = 1 - last_read_seq");\n');
+  stampCandidate();
   expect(run(["upgrade", "claude", "--server", target], {}, 2)).toContain("read markers");
   expect(readFileSync(config, "utf8")).toBe(before);
   writeFileSync(target, source);
+  stampCandidate();
   run(["upgrade", "claude", "--server", target]);
   const originalDb = openDatabase(database, { readonly: true, fileMustExist: true });
   try {
@@ -496,15 +507,44 @@ test("a broken release or a layout change cannot alter settings or the original 
   const target = candidate();
   const source = readFileSync(target, "utf8");
   writeFileSync(target, 'throw new Error("candidate startup failed");');
+  stampCandidate();
   expect(run(["upgrade", "opencode", "--server", target], {}, 2)).toContain("candidate startup failed");
   expect(readFileSync(path, "utf8")).toBe(saved);
   writeFileSync(target, source + '\nimport { openDatabase as testOpen } from "../web/sqlite-native.mjs";\n' +
     'testOpen(process.env.AGENT_CHAT_DB).exec("CREATE TABLE incompatible (id INTEGER)");\n');
+  stampCandidate();
   expect(run(["upgrade", "opencode", "--server", target], {}, 2)).toContain("layout");
   expect(readFileSync(path, "utf8")).toBe(saved);
   const db = openDatabase(database, { readonly: true, fileMustExist: true });
   try { expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='incompatible'").get()).toBeUndefined(); }
   finally { db.close(); }
+});
+
+test("doctor compares the running artifact and rejects mixed release files before switching", () => {
+  const target = candidate();
+  new ChatStore(database).close();
+  const saved = JSON.stringify({ mcpServers: { "agent-chat": { command: process.execPath, args: [target] } } });
+  writeFileSync(config, saved);
+  const stampPath = join(home, "dist/build-info.json");
+  const stamp = JSON.parse(readFileSync(stampPath, "utf8"));
+  const args = ["doctor", "claude", "--running-commit", stamp.commit, "--running-artifact-hash"];
+  expect(JSON.parse(run([...args, stamp.artifact_hash]))).toMatchObject({
+    running_artifact_hash: stamp.artifact_hash, files_verified: true,
+  });
+  expect(run([...args, "0".repeat(64)], {}, 2)).toContain("Running build differs");
+  expect(run(["setup", "claude", "--running-artifact-hash", stamp.artifact_hash], {}, 2)).toContain("Usage");
+  for (const key of ["dist/poller.js", "web/viewer.mjs", "scripts/settings-recovery.mjs"]) {
+    const path = join(home, key);
+    const originalBytes = readFileSync(path);
+    writeFileSync(path, Buffer.alloc(originalBytes.length, 32));
+    expect(run(["doctor", "claude"], {}, 2)).toContain(path);
+    expect(run(["upgrade", "claude", "--server", target], {}, 2)).toContain("differs from the build stamp");
+    writeFileSync(path, originalBytes);
+  }
+  delete stamp.file_hashes;
+  writeFileSync(stampPath, JSON.stringify(stamp));
+  expect(JSON.parse(run(["doctor", "claude"])).files_verified).toBe(false);
+  expect(readFileSync(config, "utf8")).toBe(saved);
 });
 
 test("doctor distinguishes a bare client command from an absolute Node path", () => {
