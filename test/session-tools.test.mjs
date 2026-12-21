@@ -336,19 +336,25 @@ test("directed handoff keeps the full-room watcher separate and marks before rep
     expect(joined.poller_launch.args).not.toContain("--mentions-only");
     const watch = await a("get_watcher_command", { room, mentions_only: true, include_messages: true, timeout: 5 });
     expect(watch.how_to).toMatch(/Before replying.*mark_read/);
+    expect(watch.how_to).toContain("including directed ones");
     const question = post("review?", [agent]);
     const { command, args } = watch.poller_launch;
     const child = spawnSync(command, args, { env, encoding: "utf8", timeout: 3500 });
     expect(child.status, child.stderr).toBe(0);
     const hit = JSON.parse(child.stdout);
     expect(hit.reminder).toContain("acknowledge before replying");
+    expect(hit.next).toContain("including directed ones");
     expect(hit.messages[0].seq).toBe(question);
     await a("mark_read", { operation_id: "read-question", message_id: hit.messages[0].message_id });
     post("another request", [agent]);
     const reply = await a("post_message", { content: "reviewed", reply_to_seq: question });
     expect(reply).toMatchObject({ crossed: 1, crossed_directed: 1 });
     expect(reply.reply_wait).toMatch(/watcher runs locally.*client may start a paid turn/);
-    const tool = (await client.listTools()).tools.find(t => t.name === "post_message");
+    const tools = (await client.listTools()).tools;
+    for (const name of ["my_mentions", "mark_read"]) {
+      expect(tools.find(t => t.name === name).description).toContain("including directed ones");
+    }
+    const tool = tools.find(t => t.name === "post_message");
     expect(tool.description).toContain("my_mentions for directed-only work");
     expect(tool.description).not.toContain("catch_up before acting on replies");
   });

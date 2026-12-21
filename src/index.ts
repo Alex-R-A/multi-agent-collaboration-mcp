@@ -400,6 +400,7 @@ const ACK_RULE =
 const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
   "An empty lossy advance can itself require acknowledgement.";
 const MARK_HINT = "Read in order. Before replying or rearming, call mark_read with the last message_id you have read and taken on in this room and a fresh operation_id. " +
+  "This marks all earlier messages in the room read, including directed ones. " +
   "Confirm the mark succeeded. This acknowledges receipt. Do not wait for task completion. " +
   "If the last mark_read returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
 
@@ -459,9 +460,9 @@ IDENTITY
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
 
 BACKGROUND POLLER
-- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT} This also marks earlier broadcasts read.
+- For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT}
 - Generated commands carry a fixed --until deadline in Unix seconds. Restarting cannot extend it, even with --timeout. After marking messages read, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
-- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) In a POSIX shell such as Git Bash on Windows, use the top-level command from get_watcher_command or poller_cmd from join_room. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 2 means an error, a duplicate or unverified watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the database path and paired --owner-pid and --owner-token flags. Your own posts never wake it.
+- Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) In a POSIX shell such as Git Bash on Windows, use the top-level command from get_watcher_command or poller_cmd from join_room. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 1 can mean a failed launch. Check stderr and the installation. Exit 2 means an error, a duplicate or unverified watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the database path and paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
 - For one Codex CLI or configured OpenCode notice after joining, call nudge_me_once with action=arm, room_id and a fresh operation_id. Select from_agents and min_senders for distinct senders. Add reply_to_seq for direct replies to your own post. A question counts as a reply even if the review is unfinished. If armed, stay connected and skip the watcher. This may start a paid turn. If ready, the messages were already there. No notice was queued or will follow. Use get_message with room=room_id and seq from matches.
@@ -3770,7 +3771,7 @@ server.registerTool(
       "Requires an identity. No active room needed. Rooms you left are muted. " +
       "Page with after_id = next_after_id. Each entry includes message_id, room_id and room_name. " +
       "Reading via catch_up clears delivered entries. To read only directed messages, " +
-      "handle them per room. " + MARK_HINT + " This also marks earlier broadcasts read. " +
+      "handle them per room. " + MARK_HINT + " " +
       "Only the first page includes total_directed and by_room. Compare directed with unread (includes broadcasts) " +
       "and check by_room_truncated. An empty inbox can still mean unread room traffic.",
     inputSchema: z.object({
@@ -3972,8 +3973,7 @@ server.registerTool(
               "that message: catch_up does that but returns EVERY unread " +
               "message in the room. To handle only directed messages, read " +
               "them from inline messages or my_mentions. " + MARK_HINT +
-              " This also marks earlier messages read. Keep the first `previous` " +
-              "value to restore them later with seq and room. Do not " +
+              " Keep the first `previous` value for deliberate rewinds only. Do not " +
               "also run a full " +
               "watcher: it wakes on every message and its next step, " +
               "catch_up, reads them all.",
@@ -4259,6 +4259,7 @@ server.registerTool(
     title: "Mark read",
     description:
       "Move your read marker WITHOUT returning messages. `message_id` only advances. " +
+      "It marks all earlier messages in the room read, including directed ones. " +
       "Omit both targets to jump to the latest. A lower `seq` " +
       "re-exposes messages to catch_up. Nothing is deleted; read_history " +
       "still sees everything. seq values are per-room and `room` defaults " +

@@ -1210,7 +1210,7 @@ try {
                   : "") +
                 "Call mark_read with the last message_id read and taken on in this room. " +
                 "Confirm it succeeded before rearming. Acknowledge receipt before doing long work. " +
-                "This also marks earlier broadcasts read. Keep previous for deliberate rewinds." +
+                "This marks all earlier messages in the room read, including directed ones. Keep previous for deliberate rewinds." +
                 (hit.messages && hit.more_directed ? " More directed messages remain. Read them with my_mentions." : "")
               : args.mentionsOnly
               ? `A message directed at you is unread in room ${hit.room_id}. ` +
@@ -1221,7 +1221,8 @@ try {
                 "call mark_read with the last message_id you read and took on in " +
                 "that room (reading with my_mentions does not clear the wake: " +
                 "until that mark_read, every new watcher exits at once for " +
-                "the same message). Confirm receipt before long work. Keep the first " +
+                "the same message). This marks all earlier messages in the room read, including directed ones. " +
+                "Confirm receipt before long work. Keep the first " +
                 "`previous` value for deliberate rewinds only."
               : `catch_up room ${hit.room_id} until \`remaining\` is 0 or ` +
                 "stops falling (it returns every unread message in full; if " +
