@@ -791,12 +791,13 @@ try {
     );
   }
   checkRetired(armPersona.retired_at);
-  const directed = args.mentionsOnly
+  const directed = args.mentionsOnly || args.assignmentSeqs
     ? ` AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
         AND (EXISTS (SELECT 1 FROM json_each(g.mentions) WHERE value = @agent)
              OR g.reply_to_agent = @agent)`
     : "";
-  let probe: () => Hit | undefined;
+  let probe: (ending?: boolean) => Hit | undefined;
+  let unreadDirectedChat = false;
 
   if (resolvedRoom) {
     // From the startup snapshot, not a fresh read: see the transaction above.
@@ -844,7 +845,7 @@ try {
        LEFT JOIN agents a ON a.id = @agent
        WHERE r.id = @room_id`,
     );
-    probe = () => {
+    probe = ending => {
       const row = statement.get(params) as
         | {
             room_name: string;
@@ -883,6 +884,17 @@ try {
       }
       if (seqs) {
         const hit = assignmentWake(conn, args.agent, resolvedRoom.id, seqs, args.allReports);
+        // Only inspect chat on a quiet JSON deadline, in the same snapshot.
+        // A question can be an ordinary reply. Typed progress is not chat.
+        if (!hit && ending && args.timeoutOk) {
+          unreadDirectedChat = !!conn.prepare(`
+            SELECT 1 FROM messages g INDEXED BY idx_messages_directed_candidates
+            WHERE g.room_id = @room_id AND g.agent_id != @agent${directed}
+              AND g.seq > (SELECT last_read_seq FROM memberships
+                           WHERE room_id = @room_id AND agent_id = @agent)
+              AND NOT EXISTS (SELECT 1 FROM assignment_events WHERE message_id = g.id)
+            LIMIT 1`).get(params);
+        }
         return hit && { room_id: resolvedRoom.id, room_name: row.room_name, ...hit };
       }
       return row.has_updates
@@ -1177,7 +1189,7 @@ try {
     // on the deadline; checking time first discarded messages that arrived
     // during that last interval and reported a false timeout.
     const version = dataVersion?.get();
-    const hit = typeof version === "number" && version === quietVersion ? undefined : probe();
+    const hit = typeof version === "number" && version === quietVersion ? undefined : probe(startedExpired || finalProbeDone);
     if (!hit && typeof version === "number") quietVersion = version;
     // Test hook (undocumented): stall after each probe, to reproduce a
     // scheduling delay between the probe and the deadline check.
@@ -1252,6 +1264,9 @@ try {
     }
     if (startedExpired || finalProbeDone) {
       if (args.timeoutOk) {
+        const scopeHint = unreadDirectedChat
+          ? `Unread chat is directed to you in room ${scope.room}. Check my_mentions for ordinary replies and mentions. `
+          : resolvedRoom ? `This wait covered only room ${scope.room}. ` : "";
         await new Promise<void>((resolveWrite, rejectWrite) => {
           process.stdout.write(
             JSON.stringify({
@@ -1259,9 +1274,10 @@ try {
               timed_out: true,
               until_unix: args.untilUnix,
               watch_scope: scope,
-              next: args.untilUnix === undefined
+              ...(unreadDirectedChat ? { unread_directed_chat: true } : {}),
+              next: scopeHint + (args.untilUnix === undefined
                 ? "If still expected to listen, re-run this same command."
-                : "Listening window ended. Do not restart this command. If a reply is overdue, check pending_work and list_agents before escalating.",
+                : "Listening window ended. Do not restart this command. If a reply is overdue, check pending_work and list_agents before escalating."),
             }) + "\n",
             (error) => (error ? rejectWrite(error) : resolveWrite()),
           );

@@ -610,10 +610,14 @@ test("assignment waits ignore chatter and partial reports but surface decisions 
     await a("get_watcher_command", { ...opts, assignment_seqs: [] }, /validation/i);
     await a("get_watcher_command", { ...opts, assignment_seqs: Array(13).fill(null) }, /at most 12/);
     await b("post_message", { reply_to_seq: first, content: "Which branch?" });
-    post("room chatter", [agent]);
+    post("room chatter");
     await b("post_message", { reply_to_seq: first, assignment: "report", content: "OK" });
     const cursor = store.getCursor(room, agent).last_read_seq;
-    expect(await run()).toMatchObject({ has_updates: false, timed_out: true });
+    const quiet = await run();
+    expect(quiet).toMatchObject({ has_updates: false, timed_out: true, unread_directed_chat: true,
+      next: expect.stringContaining("my_mentions") });
+    expect(JSON.stringify(quiet)).not.toContain("Which branch?");
+    expect(store.getCursor(room, agent).last_read_seq).toBe(cursor);
     expect(await run({ ...opts, all_reports: false })).toMatchObject({
       event: "report", assignments: [{ worker, latest_preview: "OK" }],
     });
@@ -684,7 +688,9 @@ test("a dated status request can only be renewed after expiry while waiting for 
     const renewed = await a("post_message", renew);
     expect(await a("post_message", renew)).toMatchObject({ deduplicated: true, seq: renewed.seq });
     await a("post_message", { ...request, check_in_unix: due + 120 }, /Invalid assignment/);
-    expect(await wait()).toMatchObject({ timed_out: true });
+    const quiet = await wait();
+    expect(quiet).toMatchObject({ timed_out: true, next: expect.stringContaining(`only room ${room}`) });
+    expect(quiet).not.toHaveProperty("unread_directed_chat");
     await b("post_message", { assignment: "status", reply_to_seq: first, content: "Testing" });
     expect(await wait()).toMatchObject({ assignments: [{ worker, attention: "status_received" }] });
     await b("post_message", { assignment: "report", reply_to_seq: first, content: "Done" });

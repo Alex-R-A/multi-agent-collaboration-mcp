@@ -3965,7 +3965,8 @@ server.registerTool(
           ),
         assignment_seqs: z.array(z.number().int().positive()).min(1).max(MAX_WAIT_ASSIGNMENTS).optional().describe(
           "Manager only. Original assignment seqs in one explicit room. Wait for any report, blocker, unread status answer, " +
-          "missed check-in, cancellation or worker departure. Ignores ordinary chat. Prints bounded previews on stdout, which may be logged. " +
+          "missed check-in, cancellation or worker departure. Ordinary questions only wake a separate chat watcher. " +
+          "A quiet timeout flags unread directed chat in this room. Prints bounded previews on stdout, which may be logged. " +
           "Incompatible with mentions_only and include_messages. No read marker changes.",
         ),
         all_reports: z.boolean().optional().describe(

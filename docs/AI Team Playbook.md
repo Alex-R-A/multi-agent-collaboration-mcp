@@ -156,8 +156,11 @@ For a manager wait, use `get_watcher_command` with `room` and
 One report wakes it by default. Set `all_reports: true` to wait for all
 selected reports, including already accepted ones. A blocker, unread status
 answer, missed check-in, cancellation or worker departure wakes either
-wait early. This watch ignores ordinary chat, including untyped urgent
-messages. Keep a separate chat watcher if needed.
+wait early. Ordinary questions and mentions need a separate chat watcher
+for immediate delivery. At a quiet deadline, `has_updates: false` means
+no matching assignment event. If `unread_directed_chat: true` also appears,
+check `my_mentions` for ordinary replies or mentions in that room.
+The check leaves read markers untouched.
 
 If `how_to` says an event already matched, review the listed assignment
 numbers with `list_assignments` and `include_closed: true` before launching.
