@@ -5282,6 +5282,7 @@ const VIEWER_RETRY_MS = (() => {
 })();
 let viewerUrl: string | null = null;
 type ViewerModule = {
+  viewerDatabaseKey: (id: string) => string;
   startViewer: (o: { port?: number; automatic: boolean }) => Promise<{ port: number }>;
 };
 async function startAutomaticViewer(): Promise<void> {
@@ -5289,11 +5290,13 @@ async function startAutomaticViewer(): Promise<void> {
   const overridden = (process.env.AGENT_CHAT_DB ?? "").trim() !== "";
   if (overridden && CONFIG.viewerMode !== "on") return;
   let viewer: ViewerModule;
+  let databaseKey: string;
   const port = CONFIG.viewerPort;
   try {
     viewer = (await import(
       new URL("../web/viewer.mjs", import.meta.url).href
     )) as ViewerModule;
+    databaseKey = viewer.viewerDatabaseKey(store.databaseId());
   } catch (e) {
     diag("viewer_unavailable", { error: asMessage(e) });
     return;
@@ -5308,8 +5311,8 @@ async function startAutomaticViewer(): Promise<void> {
       const response = await fetch(`${url}/api/context`, {
         signal: AbortSignal.timeout(1000),
       });
-      const body = (await response.json()) as { database_id?: unknown };
-      return body.database_id === store.databaseId();
+      const body = (await response.json()) as { database_id?: unknown; database_key?: unknown };
+      return response.ok && body.database_id === store.databaseId() && body.database_key === databaseKey;
     } catch {
       return false;
     }
@@ -5325,7 +5328,9 @@ async function startAutomaticViewer(): Promise<void> {
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "EADDRINUSE") {
-        viewerUrl = (await siblingServes()) ? url : null;
+        const serves = await siblingServes();
+        if (!timer) return; // A later attempt already owns this port.
+        viewerUrl = serves ? url : null;
         if (viewerUrl === null && !reported) {
           reported = true;
           diag("viewer_port_taken", { port });

@@ -19,6 +19,7 @@ const DB = join(dir, "chat.db");
 let failures = 0;
 let child;
 let locker;
+let databaseKey;
 
 function check(name, condition, detail) {
   console.log(
@@ -30,7 +31,7 @@ function check(name, condition, detail) {
 async function startViewer() {
   child = spawn(process.execPath, [join(ROOT, "web", "server.mjs")], {
     env: { ...process.env, AGENT_CHAT_DB: DB, AGENT_CHAT_VIEWER_PORT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let stdout = "";
   let stderr = "";
@@ -62,7 +63,7 @@ async function startViewer() {
 async function post(base, path, payload) {
   const response = await fetch(base + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8_000),
   });
@@ -71,9 +72,14 @@ async function post(base, path, payload) {
 
 async function stopViewer() {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const closed = new Promise((resolve) => child.once("close", resolve));
-  child.kill("SIGKILL");
-  await closed;
+  const closed = new Promise((resolve) => child.once("exit", resolve));
+  const fallback = setTimeout(() => child.kill("SIGKILL"), 3000);
+  try {
+    child.disconnect();
+    await closed;
+  } finally {
+    clearTimeout(fallback);
+  }
 }
 
 try {
@@ -87,6 +93,7 @@ try {
   seed.close();
 
   const base = await startViewer();
+  databaseKey = (await (await fetch(base + "/api/context")).json()).database_key;
   const badInput = await post(base, "/api/join", {
     room: roomId,
     base_name: "bad name",

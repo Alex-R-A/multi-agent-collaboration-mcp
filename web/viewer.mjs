@@ -15,6 +15,7 @@
 //   Port: AGENT_CHAT_VIEWER_PORT  (default 47821)
 //   DB:   AGENT_CHAT_DB           (default ~/.agent-chat-mcp/chat.db)
 
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
   closeSync, constants, existsSync, fstatSync, lstatSync, openSync,
@@ -142,8 +143,15 @@ function getDb() {
   }
 }
 
-function getDatabaseId() {
-  const d = getDb();
+export function viewerDatabaseKey(id) {
+  const file = dbFile ?? currentDbFile();
+  if (dbFile) requireCurrentDbFile(file);
+  return createHash("sha256").update(`${id}:${file.dev}:${file.ino}`).digest("hex");
+}
+
+const staleView = { error: "Viewer database changed. Reload the page.", http: 412 };
+
+function getDatabaseId(d = getDb()) {
   if (!d) return null;
   const row = d
     .prepare("SELECT database_id FROM database_identity WHERE singleton = 1")
@@ -746,8 +754,9 @@ function upsertMembership(d, roomId, agentId) {
  * created instead of allocating a second ordinal for one user action. That
  * ordering is the whole point of the table.
  */
-function joinRoom(d, roomId, form) {
+function joinRoom(d, expectedKey, roomId, form) {
   const tx = d.transaction(() => {
+    if (expectedKey !== viewerDatabaseKey(getDatabaseId(d))) return staleView;
     if (form.kind === "fresh") {
       const existing = d
         .prepare(
@@ -858,7 +867,7 @@ function joinRoom(d, roomId, form) {
   return tx.immediate();
 }
 
-function postMessage(d, roomId, agentId, body, replyToSeq, mentions, clientMessageId) {
+function postMessage(d, expectedKey, roomId, agentId, body, replyToSeq, mentions, clientMessageId) {
   const mentionsJson =
     mentions && mentions.length > 0 ? JSON.stringify(mentions) : null;
   const bodyChunked = needsMessageBodyChunks(body);
@@ -868,6 +877,7 @@ function postMessage(d, roomId, agentId, body, replyToSeq, mentions, clientMessa
   // reply reference cannot dangle against a racing prune, and a concurrent
   // delete_room yields this clean error instead of a raw FK failure.
   const tx = d.transaction(() => {
+    if (expectedKey !== viewerDatabaseKey(getDatabaseId(d))) return staleView;
     const member = webMembership(d, roomId, agentId);
     if (!member) {
       return { error: "join the room first (POST /api/join)" };
@@ -945,10 +955,11 @@ function postMessage(d, roomId, agentId, body, replyToSeq, mentions, clientMessa
   return tx.immediate();
 }
 
-function markRead(d, roomId, agentId, seq) {
+function markRead(d, expectedKey, roomId, agentId, seq) {
   // One IMMEDIATE transaction (read-then-write), so a concurrent room
   // deletion cannot vanish the membership row between statements.
   const tx = d.transaction(() => {
+    if (expectedKey !== viewerDatabaseKey(getDatabaseId(d))) return staleView;
     // Gate on the live WEB session, not bare membership: a read landing after
     // this web session left (a stale tab, an in-flight auto-mark) advanced
     // the monotonic durable marker over messages nobody had seen.
@@ -986,8 +997,9 @@ function markRead(d, roomId, agentId, seq) {
 // and the room row, in one IMMEDIATE transaction. Explicit shared claims have
 // NULL room_id and survive until holder retirement, release, or TTL expiry.
 // Unauthenticated by design, exactly like the MCP delete_room tool.
-function deleteRoomFull(d, roomId) {
+function deleteRoomFull(d, expectedKey, roomId) {
   const tx = d.transaction(() => {
+    if (expectedKey !== viewerDatabaseKey(getDatabaseId(d))) return staleView;
     const room = d.prepare("SELECT name FROM rooms WHERE id = ?").get(roomId);
     if (!room) return { error: `no room ${roomId}` };
     const { c: messages } = d
@@ -1013,8 +1025,9 @@ function deleteRoomFull(d, roomId) {
 // position) survives so rejoining resumes it. No twin reconciliation is needed
 // any more -- a human name cannot be shared with an LLM persona, so the only
 // participant behind this row is this one.
-function leaveRoom(d, roomId, agentId) {
+function leaveRoom(d, expectedKey, roomId, agentId) {
   const tx = d.transaction(() => {
+    if (expectedKey !== viewerDatabaseKey(getDatabaseId(d))) return staleView;
     // Identity is required, presence is not. This endpoint was the one
     // ungated write: it updated ANY matching membership, so a crafted local
     // request could soft-leave an LLM persona's room. Idempotent by design --
@@ -1047,7 +1060,7 @@ function parseMentions(body) {
     const id = m[1].replace(/[.-]+$/, "");
     if (!id || id.length > 200 || out.includes(id)) continue;
     out.push(id);
-    if (out.length >= 100) break;
+    if (out.length > 100) return null;
   }
   return out;
 }
@@ -1061,28 +1074,28 @@ function searchMessages(roomId, q, limit) {
   // Fetch one MORE than asked (parity with the MCP search): a page of exactly
   // `limit` matches otherwise carried no "more exist" signal at all -- the
   // trimmed flag only fired on a byte cut.
-  const searchSql =
-    `SELECT ${MSG_COLS}
-     FROM messages_fts f
-     JOIN messages g ON g.id = f.rowid
-     LEFT JOIN agents a ON a.id = g.agent_id
-     WHERE f.body MATCH ? AND g.room_id = ?
-     ORDER BY rank, g.id LIMIT ?`;
-  const statement = d.prepare(searchSql);
-  let taken;
-  try {
-    taken = takeBudgeted(statement.iterate(q, roomId, limit + 1));
-  } catch (error) {
-    if (error?.code === "SQLITE_ERROR") {
-      // FTS reports malformed MATCH text and some schema failures with the
-      // same result code at execution time. Run the exact statement once with
-      // known-valid MATCH text: success isolates the original query as bad
-      // input; failure is a database problem and must remain a 5xx.
-      d.prepare(searchSql).get('"agentchatvalidftsprobe"', roomId, 1);
-      return { bad_query: String((error && error.message) || error) };
+  const rank = d.prepare(
+    `SELECT g.id FROM messages_fts f JOIN messages g ON g.id = f.rowid
+     WHERE f.body MATCH ? AND g.room_id = ? ORDER BY rank, g.id LIMIT ?`,
+  );
+  const preview = d.prepare(
+    `SELECT ${MSG_COLS} FROM messages g LEFT JOIN agents a ON a.id = g.agent_id WHERE g.id = ?`,
+  );
+  const taken = d.transaction(() => {
+    let ids;
+    try {
+      ids = rank.all(q, roomId, limit + 1);
+    } catch (error) {
+      if (error?.code !== "SQLITE_ERROR") throw error;
+      rank.get('"agentchatvalidftsprobe"', roomId, 1);
+      return { bad_query: String(error.message || error) };
     }
-    throw error;
-  }
+    function* previews() {
+      for (const { id } of ids) yield preview.get(id);
+    }
+    return takeBudgeted(previews());
+  })();
+  if (taken.bad_query) return taken;
   if (taken.rows.length > limit) {
     taken.rows.length = limit;
     taken.trimmed = true;
@@ -1159,8 +1172,8 @@ async function handlePost(url, req, res) {
           "messages, memberships, and claims (irreversible)",
       });
     }
-    const r = deleteRoomFull(d, roomId);
-    return sendJson(res, r.error ? 400 : 200, r);
+    const r = deleteRoomFull(d, req.headers["x-agent-chat-database"], roomId);
+    return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
 
   if (url.pathname === "/api/join") {
@@ -1215,7 +1228,7 @@ async function handlePost(url, req, res) {
       }
       form = { kind: "canonical", agentId: payload.agent_id };
     }
-    const r = joinRoom(d, roomId, form);
+    const r = joinRoom(d, req.headers["x-agent-chat-database"], roomId, form);
     if (r.http === 500) viewerFailure(url, r.http, "invalid_human_allocation");
     return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
@@ -1231,8 +1244,8 @@ async function handlePost(url, req, res) {
   }
 
   if (url.pathname === "/api/leave") {
-    const r = leaveRoom(d, roomId, actor);
-    return sendJson(res, r.error ? 400 : 200, r);
+    const r = leaveRoom(d, req.headers["x-agent-chat-database"], roomId, actor);
+    return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
   if (url.pathname === "/api/read") {
     const seq =
@@ -1244,8 +1257,8 @@ async function handlePost(url, req, res) {
         error: "seq must be a non-negative safe integer",
       });
     }
-    const r = markRead(d, roomId, actor, seq);
-    return sendJson(res, r.error ? 400 : 200, r);
+    const r = markRead(d, req.headers["x-agent-chat-database"], roomId, actor, seq);
+    return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
   if (url.pathname === "/api/post") {
     const body = typeof payload.body === "string" ? payload.body : "";
@@ -1284,8 +1297,10 @@ async function handlePost(url, req, res) {
     ) {
       return sendJson(res, 400, { error: "client_message_id must be 1-200 well-formed characters without controls" });
     }
-    const r = postMessage(d, roomId, actor, body, replyTo, parseMentions(body), clientMessageId);
-    return sendJson(res, r.error ? 400 : 200, r);
+    const mentions = parseMentions(body);
+    if (!mentions) return sendJson(res, 400, { error: "At most 100 distinct mentions are allowed" });
+    const r = postMessage(d, req.headers["x-agent-chat-database"], roomId, actor, body, replyTo, mentions, clientMessageId);
+    return sendJson(res, r.error ? (r.http ?? 400) : 200, r);
   }
   res.writeHead(404, { "Content-Type": "text/plain" });
   res.end("not found");
@@ -1331,6 +1346,11 @@ async function handleRequest(req, res) {
       res.end(html);
       return;
     }
+    const key = req.headers["x-agent-chat-database"];
+    if (key && url.pathname.startsWith("/api/")) {
+      const id = getDatabaseId();
+      if (!id || key !== viewerDatabaseKey(id)) return sendJson(res, 412, staleView);
+    }
     if (url.pathname === "/api/context") {
       const databaseId = getDatabaseId();
       if (databaseId === null) {
@@ -1340,7 +1360,7 @@ async function handleRequest(req, res) {
         });
       }
       // Bump with checkViewerVersion in index.html for incompatible API changes.
-      return sendJson(res, 200, { database_id: databaseId, viewer_api: 1 });
+      return sendJson(res, 200, { database_id: databaseId, database_key: viewerDatabaseKey(databaseId), viewer_api: 2 });
     }
     if (url.pathname === "/api/rooms") {
       // The recurring sidebar page stays capped. An explicit exact-name lookup

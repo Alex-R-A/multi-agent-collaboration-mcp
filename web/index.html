@@ -1527,6 +1527,7 @@
       "use strict";
 
       let databaseId = null;
+      let databaseKey = null;
       let ROOM_KEY = null;
       let SEEN_KEY = null;
       let SEEN_LOCK = null;
@@ -1924,7 +1925,14 @@
       async function requestJson(url, options = {}, controller = new AbortController()) {
         const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
         try {
-          const r = await fetch(url, { ...options, signal: controller.signal });
+          const headers = { ...options.headers };
+          if (databaseKey) headers["X-Agent-Chat-Database"] = databaseKey;
+          const r = await fetch(url, { ...options, headers, signal: controller.signal });
+          if (r.status === 412) {
+            const banner = document.getElementById("viewer-update");
+            banner.textContent = "The viewer database changed. Reload before continuing.";
+            banner.hidden = false;
+          }
           if (!r.ok) {
             const data = await r.json().catch(() => null);
             const error = new Error(data?.error || "HTTP " + r.status);
@@ -4820,13 +4828,9 @@
         state.gap = false;
         renderComposer();
         if (state.current) {
-          // Rendered rows carry identity-derived decoration ("you" badges,
-          // directed styling); a cross-tab rename stales them in place. Defer
-          // when search hides the stream (exitSearch will rebuild).
-          if (e.key === IDENT_KEY) {
-            if (state.searchMode) state.needsRebuild = true;
-            else rebuildStream();
-          }
+          // Membership changes also invalidate the epoch captured by preview buttons.
+          if (state.searchMode) state.needsRebuild = true;
+          else rebuildStream();
           computeGap();
           fetchMarker();
         }
@@ -4884,7 +4888,7 @@
       }
 
       function checkViewerVersion(context) {
-        document.getElementById("viewer-update").hidden = context.viewer_api === 1;
+        document.getElementById("viewer-update").hidden = context.viewer_api === 2;
       }
 
       async function initializeViewer() {
@@ -4899,6 +4903,8 @@
               showPlaceholder("Waiting for database.", context.error || "");
               return false;
             }
+            if (context.viewer_api !== 2 || !/^[a-f0-9]{64}$/.test(context.database_key)) return false;
+            databaseKey = context.database_key;
             setDatabaseScope(context.database_id);
             state.seen = loadSeen();
             reloadIdentityState();

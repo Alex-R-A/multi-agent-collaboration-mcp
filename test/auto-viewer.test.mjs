@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ChatStore } from "../src/db.ts";
 import { expect, test } from "vitest";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -76,6 +77,28 @@ test("first MCP serves the page, a second stays quiet and takes over", async () 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("a backup with the same database ID cannot borrow the original viewer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-chat-auto-backup-"));
+  const port = await freePort();
+  const db = new ChatStore(join(dir, "original.db"));
+  const copy = join(dir, "copy.db");
+  const env = { AGENT_CHAT_VIEWER: "on", AGENT_CHAT_VIEWER_PORT: String(port), AGENT_CHAT_VIEWER_RETRY_MS: "150" };
+  let first, second;
+  try {
+    await db.db.backup(copy);
+    first = await startMcp({ ...env, AGENT_CHAT_DB: db.path });
+    expect(await until(() => pageUp(port))).toBe(true);
+    second = await startMcp({ ...env, AGENT_CHAT_DB: copy });
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect((await second.info()).viewer_url).toBeNull();
+  } finally {
+    await second?.client.close();
+    await first?.client.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("a port held by something serving a different database is not reported as the viewer", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-auto-viewer-other-"));

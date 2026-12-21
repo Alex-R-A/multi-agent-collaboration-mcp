@@ -611,7 +611,7 @@ let ghostId;
 
 const child = spawn("node", [join(ROOT, "web", "server.mjs")], {
   env: { ...process.env, AGENT_CHAT_DB: DB, AGENT_CHAT_VIEWER_PORT: "0" },
-  stdio: ["ignore", "pipe", "inherit"],
+  stdio: ["ignore", "pipe", "inherit", "ipc"],
 });
 
 let port;
@@ -640,10 +640,11 @@ check(
   port,
 );
 
+let databaseKey;
 async function post(path, payload) {
   const r = await fetch(base + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey },
     body: JSON.stringify(payload),
   });
   return { status: r.status, data: await r.json() };
@@ -658,7 +659,7 @@ function rawPost(path, body) {
         path,
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey,
           "Content-Length": Buffer.byteLength(body),
         },
       },
@@ -691,6 +692,7 @@ function freshJoin(room, baseName, operationId = randomUUID()) {
 }
 
 try {
+  databaseKey = (await (await fetch(base + "/api/context")).json()).database_key;
   // join
   const alexOperation = randomUUID();
   const j = await freshJoin(1, "alex", alexOperation);
@@ -1010,7 +1012,7 @@ try {
   // a JSON `null` body is a 400 validation error, not a 500
   const nul = await fetch(base + "/api/post", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey },
     body: "null",
   });
   check("null JSON payload is a 400", nul.status === 400, nul.status);
@@ -1034,7 +1036,7 @@ try {
   // no Origin header (curl/scripts) allowed
   const evil = await fetch(base + "/api/post", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+    headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey, Origin: "https://evil.example" },
     body: JSON.stringify({
       room: 1,
       agent_id: alexId,
@@ -1044,7 +1046,7 @@ try {
   check("foreign-origin write rejected", evil.status === 403, evil.status);
   const localOk = await fetch(base + "/api/post", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+    headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey, Origin: `http://127.0.0.1:${port}` },
     body: JSON.stringify({
       room: 1,
       agent_id: alexId,
@@ -1278,7 +1280,7 @@ try {
     );
     const big = await fetch(base + "/api/post", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": databaseKey },
       body: JSON.stringify({
         room: 1,
         agent_id: alexId,
@@ -1715,7 +1717,14 @@ try {
     raw.close();
   }
 } finally {
-  child.kill();
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  const fallback = setTimeout(() => child.kill("SIGKILL"), 3000);
+  try {
+    child.disconnect();
+    await exited;
+  } finally {
+    clearTimeout(fallback);
+  }
   rmSync(dir, { recursive: true, force: true });
 }
 

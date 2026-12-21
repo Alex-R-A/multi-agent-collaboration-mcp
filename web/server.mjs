@@ -14,7 +14,8 @@ try {
 }
 
 try {
-  const { port } = await startViewer({ port: viewerPort() });
+  const { port, server } = await startViewer({ port: viewerPort() });
+  if (process.connected) process.once("disconnect", () => server.close());
   const present = existsSync(viewerDbPath) ? "" : "  (not found yet)";
   console.log(`agent-chat viewer: http://127.0.0.1:${port}`);
   console.log(`database: ${viewerDbPath}${present}`);

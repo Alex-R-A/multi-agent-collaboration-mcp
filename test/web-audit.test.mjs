@@ -518,6 +518,7 @@ const requestSourceEnd = "// ---- utilities";
 function makeRequests(fetchImpl, timeout = 1000) {
   return compile("requestJson", requestSourceStart, requestSourceEnd, {
     fetch: fetchImpl,
+    databaseKey,
     AbortController,
     FETCH_TIMEOUT_MS: timeout,
     setTimeout,
@@ -1697,11 +1698,12 @@ let server;
 let base;
 let room;
 let human;
+let databaseKey;
 
 async function startViewer(path) {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
     env: { ...process.env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: "0" },
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "ignore", "ipc"],
   });
   const url = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -1723,8 +1725,13 @@ async function startViewer(path) {
 async function stopViewer(child) {
   if (child?.exitCode === null && child?.signalCode === null) {
     const exited = once(child, "exit");
-    child.kill("SIGTERM");
-    await exited;
+    const fallback = setTimeout(() => child.kill("SIGKILL"), 3000);
+    try {
+      child.disconnect();
+      await exited;
+    } finally {
+      clearTimeout(fallback);
+    }
   }
 }
 
@@ -1734,6 +1741,7 @@ beforeAll(async () => {
   store = new ChatStore(path);
   room = mkRoom(store, "web-audit").id;
   ({ child: server, url: base } = await startViewer(path));
+  databaseKey = (await (await fetch(base + "/api/context")).json()).database_key;
   const joined = await post("/api/join", { room, base_name: "web-auditor", operation_id: randomUUID() });
   expect(joined.status).toBe(200);
   human = joined.data.agent_id;
@@ -1745,9 +1753,46 @@ afterAll(async () => {
   if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
+test("a restored copy refuses old tabs and writes without a database key", async () => {
+  const copy = join(directory, "restored.db");
+  await store.db.backup(copy);
+  const viewer = await startViewer(copy);
+  try {
+    const ctx = await (await fetch(viewer.url + "/api/context")).json();
+    expect(ctx.database_id).toBe(store.databaseId());
+    expect(ctx.database_key).not.toBe(databaseKey);
+    const headers = { "X-Agent-Chat-Database": databaseKey };
+    expect((await fetch(viewer.url + "/api/rooms", { headers })).status).toBe(412);
+    for (const action of ["read", "post", "leave", "delete-room"]) {
+      const body = JSON.stringify({ room, agent_id: human, body: "stale", seq: 0, confirm: true });
+      for (const h of [headers, {}]) {
+        expect((await fetch(viewer.url + "/api/" + action, { method: "POST", headers: h, body })).status).toBe(412);
+      }
+    }
+    expect((await post("/api/post", { room, agent_id: human, body: "fresh" }, viewer.url)).data.seq).toBe(1);
+  } finally {
+    await stopViewer(viewer.child);
+  }
+});
+
+test("other-tab membership refresh replaces controls bound to the old epoch", () => {
+  const state = { current: { id: 1 }, roomEpoch: 8 };
+  let listener;
+  let buttonEpoch = state.roomEpoch;
+  const bindings = {
+    window: { addEventListener: (_, fn) => { listener = fn; } }, databaseId: "db",
+    JOINED_KEY: "joined", IDENT_KEY: "identity", GHOST_KEY: "ghost", SEEN_KEY: "seen",
+    renderComposer() {}, computeGap() {}, fetchMarker() {}, state,
+    rebuildStream() { buttonEpoch = state.roomEpoch; },
+  };
+  Function(...Object.keys(bindings), section('window.addEventListener("storage"', "let viewerInitialized"))(...Object.values(bindings));
+  listener({ key: "joined" });
+  expect(buttonEpoch).toBe(state.roomEpoch);
+});
+
 test("viewer context is stable across restart and distinct for a fresh database", async () => {
   const current = await (await fetch(base + "/api/context")).json();
-  expect(current.viewer_api).toBe(1);
+  expect(current.viewer_api).toBe(2);
   const banner = { hidden: true };
   const check = compile("checkViewerVersion", "function checkViewerVersion(", "async function initializeViewer()", {
     document: { getElementById: (id) => id === "viewer-update" ? banner : null },
@@ -1756,7 +1801,7 @@ test("viewer context is stable across restart and distinct for a fresh database"
   expect(banner.hidden).toBe(false);
   check(current);
   expect(banner.hidden).toBe(true);
-  check({ ...current, viewer_api: 2 });
+  check({ ...current, viewer_api: 3 });
   expect(banner.hidden).toBe(false);
   expect(source).toContain("checkViewerVersion(context);");
   expect(current.database_id).toMatch(/^[0-9a-f]{32}$/);
@@ -1774,6 +1819,7 @@ test("viewer context is stable across restart and distinct for a fresh database"
       (await (await fetch(sameViewer.url + "/api/context")).json()).database_id,
     ).toBe(current.database_id);
 
+    expect((await (await fetch(sameViewer.url + "/api/context")).json()).database_key).toBe(databaseKey);
     const otherPath = join(directory, "other-context.db");
     otherStore = new ChatStore(otherPath);
     otherViewer = await startViewer(otherPath);
@@ -2207,8 +2253,9 @@ test("exact room lookup reaches a quiet room displaced from the capped list", as
 });
 
 async function post(path, payload, origin = base) {
+  const key = origin === base ? databaseKey : (await (await fetch(origin + "/api/context")).json()).database_key;
   const response = await fetch(origin + path, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    method: "POST", headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": key }, body: JSON.stringify(payload),
   });
   return { status: response.status, data: await response.json() };
 }
@@ -2341,7 +2388,7 @@ test.each([false, true])("a lost committed HTTP response deduplicates after room
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const upstream = await fetch(base + req.url, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: Buffer.concat(chunks),
+      method: "POST", headers: { "Content-Type": "application/json", "X-Agent-Chat-Database": req.headers["x-agent-chat-database"] }, body: Buffer.concat(chunks),
     });
     const body = await upstream.text();
     if (dropFirst) { dropFirst = false; res.destroy(); return; }
@@ -2461,13 +2508,20 @@ test.each([
 });
 
 test("HTTP mentions retain distinct tokens in order and cap recipients at 100", async () => {
-  const ids = Array.from({ length: 105 }, (_, index) => `recipient-${index}`);
+  const last = mkMember(store, room, "last");
+  const ids = [...Array.from({ length: 99 }, (_, index) => `recipient-${index}`), last];
+  const excess = await post("/api/post", {
+    room, agent_id: human, body: [...ids, "extra"].map(id => "@" + id).join(" "),
+  });
+  expect(excess.status).toBe(400);
+  expect(excess.data.error).toContain("100");
   const result = await post("/api/post", {
     room, agent_id: human, body: ids.flatMap((id) => [`@${id}`, `@${id}.`]).join(" "),
   });
   expect(result.status).toBe(200);
   const row = store.db.prepare("SELECT mentions FROM messages WHERE room_id = ? AND seq = ?").get(room, result.data.seq);
-  expect(JSON.parse(row.mentions)).toEqual(ids.slice(0, 100));
+  expect(JSON.parse(row.mentions)).toEqual(ids);
+  expect(store.myMentions(last, 2).messages.map(m => m.seq)).toEqual([result.data.seq]);
 });
 
 function makeRenderHarness(rejectFormat = false, acknowledgeResult = true) {
