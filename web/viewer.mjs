@@ -406,7 +406,7 @@ const MSG_COLS = `g.seq, g.agent_id AS "from",
                 FROM message_body_chunks c
                 WHERE c.message_id = g.id AND c.chunk_no < ${PREVIEW_CHUNKS}
               ) END, substr(g.body, 1, ${MAX_BODY_CHARS})) AS body,
-              g.body_len AS body_length,
+              g.body_len AS body_length, g.body_cp AS body_codepoints,
               g.format, g.priority,
               g.mentions, g.reply_to_seq, g.reply_to_agent, g.supersedes_seq,
               g.created_at AS at,
@@ -508,9 +508,37 @@ function listMessages(roomId, afterSeq, beforeSeq, limit) {
 function finishBodyCap(r) {
   if (r.body.length < r.body_length) {
     r.body_truncated = true;
+    r.body_page_size = MAX_BODY_CHARS;
   } else {
     delete r.body_length;
+    delete r.body_codepoints;
   }
+}
+
+// Fixed, one-based pages use the same codepoint boundary as the preview.
+// Read just the overlapping chunks in one snapshot, even on the last page.
+function messagePage(d, room, seq, page) {
+  const start = (page - 1) * MAX_BODY_CHARS;
+  const first = Math.floor(start / MESSAGE_BODY_CHUNK_CODEPOINTS);
+  const last = Math.floor((start + MAX_BODY_CHARS - 1) / MESSAGE_BODY_CHUNK_CODEPOINTS);
+  const chunkStart = first * MESSAGE_BODY_CHUNK_CODEPOINTS;
+  return d.prepare(`
+    SELECT g.body_cp AS total,
+      CASE WHEN g.body_cp <= @start THEN NULL
+           WHEN g.body_chunked = 0 THEN g.body
+           ELSE (
+             SELECT CASE WHEN SUM(c.body_cp) = min(g.body_cp, @chunkEnd) - @chunkStart
+               THEN substr(group_concat(c.body, '' ORDER BY c.chunk_no), @position, ${MAX_BODY_CHARS})
+             END
+             FROM message_body_chunks c
+             WHERE c.message_id = g.id AND c.chunk_no BETWEEN @first AND @last
+           ) END AS body
+    FROM messages g WHERE g.room_id = @room AND g.seq = @seq
+  `).get({
+    room, seq, start, first, last, chunkStart,
+    chunkEnd: (last + 1) * MESSAGE_BODY_CHUNK_CODEPOINTS,
+    position: start - chunkStart + 1,
+  });
 }
 
 // Writable handle for participation endpoints only. Kept separate from the
@@ -544,7 +572,7 @@ function dbUnavailableError() {
 
 // Never persist query strings, paths supplied by the caller, headers or bodies.
 function viewerFailure(url, status, code) {
-  const route = /^\/api\/(context|rooms|room|attention|room-members|room-exists|messages|me|search|delete-room|join|leave|read|post)$/.exec(url.pathname);
+  const route = /^\/api\/(context|rooms|room|attention|room-members|room-exists|messages|message-page|me|search|delete-room|join|leave|read|post)$/.exec(url.pathname);
   writeIssue(DB_PATH, "viewer", "request_failed", {
     route: route?.[1] ?? "other", status, code,
   });
@@ -1477,6 +1505,30 @@ async function handleRequest(req, res) {
       if (exists === null)
         return sendJson(res, 200, { exists: null, error: dbUnavailableError() });
       return sendJson(res, 200, { exists });
+    }
+    if (url.pathname === "/api/message-page") {
+      const room = Number(url.searchParams.get("room"));
+      const seq = Number(url.searchParams.get("seq"));
+      const page = Number(url.searchParams.get("page"));
+      if (![room, seq, page].every(n => Number.isSafeInteger(n) && n > 0) ||
+          !Number.isSafeInteger(page * MAX_BODY_CHARS)) {
+        return sendJson(res, 400, { error: "room, seq and page must be positive integers in range" });
+      }
+      const d = getDb();
+      if (!d) {
+        viewerFailure(url, 503, "database_unavailable");
+        return sendJson(res, 503, { error: dbUnavailableError() });
+      }
+      const row = messagePage(d, room, seq, page);
+      if (!row) return sendJson(res, 404, { error: "Message no longer available" });
+      if ((page - 1) * MAX_BODY_CHARS >= row.total) {
+        return sendJson(res, 400, { error: "Page is beyond the end of the message" });
+      }
+      if (row.body === null) {
+        viewerFailure(url, 500, "incomplete_body_chunks");
+        return sendJson(res, 500, { error: "Message page has incomplete body chunks" });
+      }
+      return sendJson(res, 200, { page, body: row.body });
     }
     if (url.pathname === "/api/messages") {
       const roomId = Number(url.searchParams.get("room"));

@@ -302,7 +302,7 @@ function makeSendHarness(postJson) {
     composeError: { textContent: "" },
     msgs: {}, older: {}, streamWrap: {}, pinned: {}, search: {}, searchBar: {},
     mobileRoom: {}, handoffDetails: {}, roomContext: {},
-    results: {}, deleteConfirm: {},
+    results: {}, deleteConfirm: {}, reader: { close() {} },
   };
   const loads = [];
   const sameRoom = (candidate) => candidate.id === state.current?.id;
@@ -640,7 +640,7 @@ function makeReadHarness() {
     noOlderHistory: true, gap: false, replyTo: null, draftReplies: {},
   };
   const el = {
-    roster: { open: false },
+    roster: { open: false }, reader: { open: false },
     markall: {}, older: { classList: { toggle() {} } },
     msgs: { textContent: "" }, composeError: { textContent: "" },
   };
@@ -687,7 +687,7 @@ function makeReadHarness() {
   Function(...Object.keys(markBindings), section('el.markall.addEventListener("click"', 'el.filter.addEventListener("input"'))(
     ...Object.values(markBindings),
   );
-  return { state, roster: el.roster, replies, calls, acknowledgeTruncated, maybeMarkRead,
+  return { state, roster: el.roster, reader: el.reader, replies, calls, acknowledgeTruncated, maybeMarkRead,
     markAll: () => markAll(), computeGap, loadNew,
     document: bindings.document,
     setResponse: (next) => { response = next; },
@@ -789,10 +789,11 @@ test("a stale truncated-preview control cannot mark a replacement identity", asy
   expect(h.calls).toEqual([]);
 });
 
-test.each(["hidden", "search", "roster", "identity", "not-following", "gap"])("quiet poll retry preserves the %s guard", async (guard) => {
+test.each(["hidden", "search", "roster", "reader", "identity", "not-following", "gap"])("quiet poll retry preserves the %s guard", async (guard) => {
   const h = makeReadHarness();
   if (guard === "hidden") h.document.visibilityState = "hidden";
   if (guard === "roster") h.roster.open = true;
+  if (guard === "reader") h.reader.open = true;
   if (guard === "search") h.state.searchMode = true;
   if (guard === "identity") h.changeIdentity("human-replacement-1");
   if (guard === "not-following") h.state.follow = false;
@@ -2741,6 +2742,7 @@ function makeRenderHarness(rejectFormat = false, acknowledgeResult = true) {
     let text = "";
     return {
       tag, children: [], listeners: {}, open: false,
+      setAttribute(name, value) { this[name] = value; },
       get textContent() { return text; },
       set textContent(value) { text = value; this.children.length = 0; },
       classList: {
@@ -2767,9 +2769,23 @@ function makeRenderHarness(rejectFormat = false, acknowledgeResult = true) {
   };
   const document = { createElement };
   const linkify = compile("linkify", "function linkify(", "/** True when the message", { document });
+  const state = { current: { id: 1, name: "example" }, roomEpoch: 7 };
+  const el = {
+    reader: {
+      showModal() { this.open = true; },
+      close() { this.open = false; this.onclose(); },
+    },
+    readerBody: { focus() {} }, readerTitle: {}, readerStatus: {}, readerPrev: {}, readerNext: {},
+  };
+  const requests = [];
   const renderBody = compile("renderBody", "function prettyJsonLength(", "// Fetch one anchored page", {
-    document, JSON: json, linkify,
-    state: { current: { id: 1 }, roomEpoch: 7 },
+    document, JSON: json, linkify, el, state,
+    sameRoom: room => room.id === state.current.id,
+    requestJson(url, options, controller) {
+      const reply = deferred();
+      requests.push({ url, controller, ...reply });
+      return reply.promise;
+    },
     identity: () => "human-reader-1",
     joinedHere: () => true,
     acknowledgeTruncated: async (...args) => {
@@ -2778,7 +2794,7 @@ function makeRenderHarness(rejectFormat = false, acknowledgeResult = true) {
     },
   });
   return {
-    renderBody,
+    renderBody, el, requests,
     expanded,
     acknowledgements,
     parsed: () => parsed,
@@ -2857,7 +2873,8 @@ test.each([true, false])(
     });
     const [wrap] = h.container.children;
     const note = wrap.children.at(-1);
-    const [button] = note.children;
+    expect(note.children.join(" ")).toContain("Restart the viewer");
+    const button = note.children.at(-1);
     expect(button.textContent).toBe("Acknowledge preview as read");
     await button.listeners.click();
     expect(h.acknowledgements).toEqual([[1, 7, "human-reader-1", 19]]);
@@ -2868,6 +2885,53 @@ test.each([true, false])(
   },
 );
 
+test("the reader reuses page one, retries in place and ignores a prior dialog's late response", async () => {
+  const { renderBody, el, container, requests, acknowledgements } = makeRenderHarness();
+  const { reader, readerNext, readerPrev, readerBody, readerStatus } = el;
+  const open = (seq, body) => {
+    renderBody(container, { seq, body, format: "json", body_truncated: true, body_page_size: 10, body_codepoints: 20 });
+    const note = container.children.at(-1).children.at(-1);
+    note.children.find(child => child.textContent === "Read full message").listeners.click();
+  };
+  open(7, "first page");
+  expect(readerBody.textContent).toBe("first page");
+  expect(readerPrev.disabled).toBe(true);
+  expect(requests).toHaveLength(0);
+  const failed = readerNext.onclick();
+  await readerNext.onclick();
+  expect(requests).toHaveLength(1);
+  expect(requests[0].url).toBe("/api/message-page?room=1&seq=7&page=2");
+  requests[0].reject(new Error("offline"));
+  await failed;
+  expect(readerStatus.textContent).toContain("Try again");
+  expect(readerNext.disabled).toBe(false);
+  expect(readerBody.textContent).toBe("first page");
+  const retry = readerNext.onclick();
+  requests[1].resolve({ page: 2, body: "last page!" });
+  await retry;
+  expect(readerBody.textContent).toBe("last page!");
+  expect(readerNext.disabled).toBe(true);
+  await readerPrev.onclick();
+  expect(readerBody.textContent).toBe("first page");
+  expect(requests).toHaveLength(2);
+  const stale = readerNext.onclick();
+  reader.close();
+  expect(requests[2].controller.signal.aborted).toBe(true);
+  expect(readerBody.textContent).toBe("");
+  open(8, "other page");
+  requests[2].resolve({ page: 2, body: "stale" });
+  await stale;
+  expect(readerBody.textContent).toBe("other page");
+  expect(readerStatus.textContent).toBe("Page 1 of 2");
+  const pruned = readerNext.onclick();
+  requests[3].reject(Object.assign(new Error(), { httpStatus: 404 }));
+  await pruned;
+  expect(readerNext.disabled).toBe(true);
+  expect(readerStatus.textContent).toContain("no longer available");
+  expect(readerBody.textContent).toBe("other page");
+  expect(acknowledgements).toEqual([]);
+});
+
 test("viewer distinguishes astral length from its SQL preview cutoff", async () => {
   const target = mkRoom(store, "astral-preview");
   const author = mkMember(store, target.id, "astral-author");
@@ -2877,8 +2941,62 @@ test("viewer distinguishes astral length from its SQL preview cutoff", async () 
   const { messages } = await (await fetch(`${base}/api/messages?room=${target.id}`)).json();
   expect(messages[0].body).toHaveLength(110_000);
   expect(messages[0]).not.toHaveProperty("body_truncated");
-  expect(messages[1]).toMatchObject({ body_length: 100_002, body_truncated: true });
+  expect(messages[0]).not.toHaveProperty("body_codepoints");
+  expect(messages[1]).toMatchObject({
+    body_length: 100_002, body_truncated: true, body_page_size: 100_000, body_codepoints: 100_001,
+  });
   expect(messages[1].body).toHaveLength(100_001);
+});
+
+test("message pages preserve Unicode boundaries, stay room-local and never move the read marker", async () => {
+  const { id } = mkRoom(store, "message-pages");
+  const author = mkMember(store, id, "page-writer");
+  const reader = mkMember(store, id, "page-reader");
+  const first = "a".repeat(99_999) + "\u{10437}";
+  const second = "\u{10438}" + "\n".repeat(99_998) + "b";
+  const { seq } = store.postMessage(id, author, first + second + "end", "text", null, null, null);
+  const path = base + "/api/message-page?room=" + id + "&seq=" + seq;
+  const headers = { "X-Agent-Chat-Database": databaseKey };
+  const preview = await (await fetch(base + "/api/messages?room=" + id, { headers })).json();
+  expect(preview.messages[0].body === first).toBe(true);
+  for (const [page, expected] of [[1, first], [2, second], [3, "end"]]) {
+    const response = await fetch(path + "&page=" + page, { headers });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.page).toBe(page);
+    expect(result.body === expected).toBe(true);
+  }
+  expect(store.getCursor(id, reader).last_read_seq).toBe(0);
+  for (const page of ["", "0", "1.5", "-1", "NaN", "9007199254740991", "4"]) {
+    expect((await fetch(path + "&page=" + page)).status).toBe(400);
+  }
+  const other = mkRoom(store, "other-message-pages");
+  expect((await fetch(base + "/api/message-page?room=" + other.id + "&seq=" + seq + "&page=2")).status).toBe(404);
+  expect((await fetch(path + "&page=2", { headers: { "X-Agent-Chat-Database": "stale" } })).status).toBe(412);
+  store.postMessage(id, author, "kept", "text", null, null, null);
+  store.pruneMessages(id, author, 1, true);
+  expect((await fetch(path + "&page=2", { headers })).status).toBe(404);
+});
+
+test("a missing chunk fails only the affected page and logs the reason without message text", async () => {
+  const { id } = mkRoom(store, "incomplete-page");
+  const author = mkMember(store, id, "missing-chunk-writer");
+  const body = "a".repeat(100_000) + "private-page-tail".repeat(300);
+  const { seq } = store.postMessage(id, author, body, "text", null, null, null);
+  const path = base + "/api/message-page?room=" + id + "&seq=" + seq;
+  store.db.prepare(`
+    DELETE FROM message_body_chunks WHERE chunk_no = 132
+    AND message_id = (SELECT id FROM messages WHERE room_id = ? AND seq = ?)
+  `).run(id, seq);
+  expect((await fetch(path + "&page=1")).status).toBe(200);
+  const failed = await fetch(path + "&page=2");
+  expect(failed.status).toBe(500);
+  expect(await failed.json()).not.toHaveProperty("body");
+  const logs = readFileSync(store.path + ".issues.jsonl", "utf8");
+  expect(logs).not.toContain("private-page-tail");
+  expect(logs.trim().split("\n").map(JSON.parse)).toContainEqual(expect.objectContaining({
+    route: "message-page", status: 500, code: "incomplete_body_chunks",
+  }));
 });
 
 const prettyJsonLength = compile("prettyJsonLength", "function prettyJsonLength(", "function renderBody(", {});

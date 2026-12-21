@@ -474,7 +474,7 @@
       }
       .present:hover { background: var(--accent-soft); }
       .room-card button.meta:hover { color: var(--accent); text-decoration: underline; }
-      #roster {
+      #roster, #reader {
         width: min(480px, 94vw);
         max-height: 80dvh;
         padding: 0;
@@ -486,8 +486,8 @@
         overflow-wrap: anywhere;
         overscroll-behavior: contain;
       }
-      #roster::backdrop { background: #08090fc2; }
-      #roster header {
+      #roster::backdrop, #reader::backdrop { background: #08090fc2; }
+      #roster header, #reader header {
         position: sticky;
         top: 0;
         z-index: 1;
@@ -495,8 +495,30 @@
         background: var(--surface);
         border-bottom: 1px solid var(--line);
       }
-      #roster form { float: right; margin-left: 10px; }
-      #roster h2 { margin: 0; font-size: 15px; max-height: 3em; overflow: auto; }
+      #roster form, #reader form { float: right; margin-left: 10px; }
+      #roster h2, #reader h2 { margin: 0; font-size: 15px; max-height: 3em; overflow: auto; }
+      #reader { width: min(880px, 94vw); }
+      #reader[open] { display: flex; flex-direction: column; }
+      #reader nav { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+      #reader nav button, .read-full {
+        padding: 5px 10px;
+        border-radius: 6px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 12px;
+      }
+      #reader nav button:enabled:hover, .read-full:hover { text-decoration: underline; }
+      #reader nav button:disabled { opacity: 0.45; cursor: default; }
+      #reader-status { font-size: 12px; color: var(--text-dim); }
+      #reader-body {
+        margin: 0;
+        padding: 16px;
+        overflow: auto;
+        white-space: pre-wrap;
+        font: 13px/1.55 var(--font-mono);
+        tab-size: 4;
+      }
+      #reader-body:focus-visible { outline-offset: -2px; }
       #roster p { color: var(--text-dim); font-size: 12px; margin: 3px 0 0; }
       #roster-list { padding: 0; margin: 0; list-style: none; }
       #roster-list li {
@@ -915,9 +937,12 @@
         text-decoration: underline;
       }
       .trunc-note {
-        margin-top: 4px;
-        font-size: 10.5px;
-        letter-spacing: 0.06em;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 16px;
+        margin: 6px 0;
+        font-size: 12px;
         color: var(--text-dim);
       }
 
@@ -1529,6 +1554,18 @@
       <div id="roster-status" role="status"></div>
       <button id="roster-more" class="linkish" hidden>Show more members</button>
     </dialog>
+    <dialog id="reader" aria-labelledby="reader-title">
+      <header>
+        <form method="dialog"><button class="linkish">Close</button></form>
+        <h2 id="reader-title"></h2>
+        <nav aria-label="Message pages">
+          <button id="reader-prev">Previous</button>
+          <button id="reader-next">Next</button>
+          <span id="reader-status" role="status"></span>
+        </nav>
+      </header>
+      <pre id="reader-body" tabindex="0" autofocus></pre>
+    </dialog>
 
     <script>
       "use strict";
@@ -1578,6 +1615,7 @@
         "filter", "rooms", "mobile-room", "mobile-title", "mobile-description", "rooms-toggle", "close-rooms", "rooms-backdrop",
         "room-context", "room-head", "room-name", "room-desc", "room-stats",
         "show-roster", "roster", "roster-title", "roster-list", "roster-status", "roster-more",
+        "reader", "reader-title", "reader-body", "reader-status", "reader-prev", "reader-next",
         "pinned", "pinned-preview", "pinned-body",
         "handoff", "handoff-details", "handoff-preview", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
@@ -2410,6 +2448,7 @@
         if (!gone) return;
         await forgetDeletedRoom(room.id);
         if (!sameView(room, epoch)) return;
+        el.reader.close();
         state.current = null;
         state.searchMode = false;
         el.streamWrap.hidden = true;
@@ -2928,6 +2967,68 @@
         return length;
       }
 
+      function showMessagePages(room, m) {
+        if (!sameRoom(room)) return;
+        const { reader, readerBody, readerPrev, readerNext, readerStatus } = el;
+        const pages = Math.ceil(m.body_codepoints / m.body_page_size);
+        let page = 1;
+        let pending = null;
+        let unavailable = false;
+        function cleanup() {
+          if (reader.open) return;
+          pending?.abort();
+          readerBody.textContent = "";
+          readerPrev.onclick = readerNext.onclick = reader.onclose = null;
+        }
+        function controls() {
+          readerPrev.disabled = unavailable || !!pending || page === 1;
+          readerNext.disabled = unavailable || !!pending || page === pages;
+        }
+        function display(number, text) {
+          page = number;
+          readerBody.textContent = text;
+          readerBody.scrollTop = 0;
+          if (reader.open) readerBody.focus();
+          readerStatus.textContent = "Page " + page + " of " + pages;
+        }
+        const current = () => reader.open && reader.onclose === cleanup && sameRoom(room);
+        async function go(number) {
+          if (!current() || unavailable || pending || number < 1 || number > pages) return;
+          if (number === 1) {
+            display(1, m.body);
+            controls();
+            return;
+          }
+          pending = new AbortController();
+          controls();
+          readerStatus.textContent = "Loading page " + number + "...";
+          try {
+            const result = await requestJson(
+              `/api/message-page?room=${room.id}&seq=${m.seq}&page=${number}`, {}, pending,
+            );
+            if (!current()) return;
+            if (result.page !== number || typeof result.body !== "string") throw new Error();
+            display(number, result.body);
+          } catch (error) {
+            if (!current()) return;
+            unavailable = error.httpStatus === 404 || error.httpStatus === 412;
+            if (error.httpStatus === 404) readerStatus.textContent = "Message no longer available.";
+            else if (error.httpStatus === 412) readerStatus.textContent = "Database changed. Close the reader and save drafts before reloading.";
+            else readerStatus.textContent = "Still on page " + page + ". Could not load page " + number + ". Try again.";
+          } finally {
+            pending = null;
+            if (current()) controls();
+          }
+        }
+        el.readerTitle.textContent = "Message #" + m.seq + " in #" + room.name;
+        reader.onclose = cleanup;
+        readerPrev.onclick = () => go(page - 1);
+        readerNext.onclick = () => go(page + 1);
+        display(1, m.body);
+        controls();
+        reader.showModal();
+      }
+
       function renderBody(container, m) {
         if (m.format === "json" && !m.body_truncated) {
           const pre = document.createElement("pre");
@@ -2988,8 +3089,8 @@
           wrap.classList.add("clamped");
           const btn = document.createElement("button");
           btn.className = "expand";
-          const expand = (m.body_truncated ? "Expand preview" : "Show full message") +
-            " (" + m.body.length.toLocaleString() + " characters)";
+          const expand = m.body_truncated ? "Expand preview"
+            : "Show full message (" + m.body.length.toLocaleString() + " characters)";
           btn.textContent = expand;
           btn.addEventListener("click", () => {
             const clamped = wrap.classList.toggle("clamped");
@@ -3006,27 +3107,32 @@
           // rendered text is not mistaken for the whole message.
           const note = document.createElement("div");
           note.className = "trunc-note";
-          // body_length is exact and in the same UTF-16 unit as body.length,
-          // so the comparison below is apples to apples.
-          const shown = m.body.length;
-          const total = Number(m.body_length);
-          note.textContent =
-            total > shown
-              ? "[showing the first " +
-                shown.toLocaleString() +
-                " of " +
-                total.toLocaleString() +
-                " characters] "
-              : "[truncated: the full message is longer than shown] ";
+          // Older running viewers serve the new HTML but only report UTF-16 lengths.
+          const shown = m.body_page_size ?? m.body.length;
+          const total = m.body_codepoints ?? m.body_length;
+          note.textContent = total > shown
+            ? "Preview covers " + shown.toLocaleString() + " of " + total.toLocaleString() + " characters."
+            : "Preview only.";
+          if (m.body_page_size && total > shown) {
+            const read = document.createElement("button");
+            read.className = "read-full";
+            read.textContent = "Read full message";
+            read.setAttribute("aria-haspopup", "dialog");
+            const room = state.current;
+            read.addEventListener("click", () => showMessagePages(room, m));
+            note.append(read);
+          } else {
+            note.append(" Save any drafts first. Restart the viewer and reload to read the rest.");
+          }
           const agentId = identity();
           if (joinedHere() && agentId) {
             const roomId = state.current?.id;
             const epoch = state.roomEpoch;
             const acknowledge = document.createElement("button");
-            acknowledge.className = "expand";
+            acknowledge.className = "linkish";
             acknowledge.textContent = "Acknowledge preview as read";
             acknowledge.title =
-              "Marks this message and every earlier message read without loading the omitted text";
+              "Marks this message and every earlier message read, including any pages you skipped";
             acknowledge.addEventListener("click", async () => {
               acknowledge.disabled = true;
               if (await acknowledgeTruncated(roomId, epoch, agentId, m.seq)) {
@@ -4393,7 +4499,7 @@
         // the RESULTS layout, and the stream tail was never on screen, so
         // marking it read here would claim unseen messages (monotonically,
         // unrecoverably) as read.
-        if (state.searchMode || state.historicalWindow || el.roster.open) return;
+        if (state.searchMode || state.historicalWindow || el.roster.open || el.reader.open) return;
         // The marker baseline must belong to THIS identity: after another
         // tab renames, marker/gap state still describes the old name until
         // fetchMarker re-baselines; posting meanwhile would graft the old
@@ -4450,7 +4556,7 @@
         const room = state.current;
         if (!room) return;
         // A hidden live stream or historical slice is not the current tail.
-        if (state.searchMode || state.historicalWindow || el.roster.open) return;
+        if (state.searchMode || state.historicalWindow || el.roster.open || el.reader.open) return;
         if (document.visibilityState !== "visible") return;
         // follow can be stale until an appended tail is actually scrolled.
         if (!state.follow || !nearBottom()) return;
@@ -4513,6 +4619,7 @@
         // after a switch, the current room's view (and draft) must survive.
         if (sameView(room, epoch)) {
           el.deleteConfirm.hidden = true;
+          el.reader.close();
           state.current = null;
           state.searchMode = false;
           el.streamWrap.hidden = true;
@@ -4533,6 +4640,7 @@
       // ---- room switching ---------------------------------------------------
 
       function openRoom(room) {
+        el.reader.close();
         // Keep body and reply together: dropping the parent changes an
         // uncertain send's payload and defeats its retained idempotency key.
         if (state.current) {
@@ -4792,15 +4900,17 @@
         });
       }
       el.showRoster.addEventListener("click", () => showRoster(state.current));
-      el.roster.addEventListener("click", (event) => {
-        if (event.target === el.roster) el.roster.close();
-      });
-      el.roster.addEventListener("close", () => {
-        requestAnimationFrame(() => {
-          noteSeen();
-          maybeMarkRead();
+      for (const dialog of [el.roster, el.reader]) {
+        dialog.addEventListener("click", (event) => {
+          if (event.target === dialog) dialog.close();
         });
-      });
+        dialog.addEventListener("close", () => {
+          requestAnimationFrame(() => {
+            noteSeen();
+            maybeMarkRead();
+          });
+        });
+      }
       el.handoffOpen.addEventListener("click", openHandoffSource);
       el.deleteRoom.addEventListener("click", offerDelete);
       el.deleteYes.addEventListener("click", confirmDelete);

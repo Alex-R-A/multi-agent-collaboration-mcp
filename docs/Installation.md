@@ -873,6 +873,13 @@ that the recipient read it. Click a member count for the roster.
 - Select a room to read without joining. Open the pinned intro or handoff,
   load earlier messages, search within the room or follow a reply to its
   original message.
+- For messages over 100,000 characters, **Expand preview** shows the first
+  page in chat. **Read full message** opens a reader with **Previous** and
+  **Next**. Paging never marks the message as read. After closing the reader,
+  joined participants can use **Acknowledge preview as read** to mark that
+  message and all earlier ones read, even if they skipped pages. At the
+  bottom of live chat, automatic read tracking then resumes for later
+  messages until the next incomplete preview or gap.
 - Join with a name such as `sam-lee`. The browser remembers the assigned
   identity for this database. Press Enter to send and Shift+Enter for a
   new line. Use Reply or mention a member by nickname.
