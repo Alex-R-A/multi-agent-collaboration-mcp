@@ -3,7 +3,7 @@
 // skipped (no write attempt) while the membership was seen recently.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,6 +69,29 @@ function setup() {
   store.joinRoom(quiet, peer);
   return { store, busy, quiet, me, peer };
 }
+
+test("a manual watcher refreshes its lock during a long interval without writing presence", async () => {
+  const { store, me, quiet } = setup();
+  const args = ["--agent", me, "--room", String(quiet), "--interval", "60", "--ok-if-running"];
+  const lockDir = join(dir, ".agent-chat-pollers");
+  const seen = () => store.db.prepare("SELECT last_seen FROM memberships WHERE room_id=? AND agent_id=?").pluck().get(quiet, me);
+  const before = seen();
+  const first = startPoller([...args, "--timeout", "45"]);
+  try {
+    await expect.poll(() => readdirSync(lockDir).find(f => f.endsWith(".lock")), { timeout: 3000 }).toBeTruthy();
+    const path = join(lockDir, readdirSync(lockDir).find(f => f.endsWith(".lock")));
+    const initial = statSync(path).mtimeMs;
+    await expect.poll(() => statSync(path).mtimeMs, { timeout: 21000, interval: 200 }).toBeGreaterThan(initial);
+    const duplicate = await startPoller([...args, "--timeout", "1"]).done;
+    expect(duplicate.code, duplicate.stderr).toBe(0);
+    expect(JSON.parse(duplicate.stdout)).toMatchObject({ already_watching: true, pid: first.child.pid });
+    expect(seen()).toBe(before);
+  } finally {
+    if (first.child.exitCode === null) first.child.kill("SIGTERM");
+    await first.done;
+    store.close();
+  }
+});
 
 test("the all-rooms watcher reports the room whose waiting message is oldest", async () => {
   const { store, busy, quiet, me, peer } = setup();

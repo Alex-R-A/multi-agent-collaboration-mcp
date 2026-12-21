@@ -478,22 +478,15 @@ async function sleepWhileOwnerAlive(
   milliseconds: number,
   owner: Owner | undefined,
 ): Promise<boolean> {
-  // A watcher with no owner has nothing to check for; let its single timer
-  // sleep the whole interval instead of waking every five seconds to ask.
-  if (owner === undefined) {
-    await sleep(milliseconds);
-    return true;
-  }
-  // An owned watcher subdivides the interval so it notices a dead owner within
-  // five seconds rather than at the next probe, which may be an hour away. This
-  // is a liveness CHECK of another process, unrelated to the last_seen
-  // heartbeat this watcher writes for its own persona.
+  // Both kinds need a fresh lock for --ok-if-running, even on hour-long
+  // intervals. Only an owned watcher checks its MCP and updates last_seen.
+  const tick = owner ? 5_000 : 15_000;
   const deadline = performance.now() + milliseconds;
   for (;;) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) return true;
-    await sleep(Math.min(5_000, remaining));
-    if (!(await ownerConfirmed(owner))) return false;
+    await sleep(Math.min(tick, remaining));
+    if (owner && !(await ownerConfirmed(owner))) return false;
     touchLocks();
   }
 }
@@ -523,9 +516,7 @@ function pollerIssue(event: string, error?: unknown) {
   writeIssue(logDb, "poller", event, { phase, room_id: roomId, code: issueCode(error), field });
 }
 const lockPaths: string[] = [];
-/** An owned watcher refreshes its lock's mtime every few seconds (in the owner
- *  check loop), so a reader can tell a live lock from one a killed watcher left
- *  behind even if the operating system has reused its pid (web/watchers.mjs). */
+/** Fresh timestamps distinguish live watchers from stale locks with reused PIDs. */
 function touchLocks(): void {
   const now = new Date();
   for (const lockPath of lockPaths) {
