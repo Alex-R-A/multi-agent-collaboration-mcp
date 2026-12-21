@@ -239,7 +239,11 @@ test("the tool descriptions and manual explain per-tool cross-room acknowledgeme
       expect(text).toMatch(/per persona and tool across all rooms/i);
       expect(text).toMatch(/still unacknowledged.*ack_operation_id.*replay.*ignored/i);
     }
-    expect((await a("server_info")).manual).toContain("empty lossy advance");
+    const { manual } = await a("server_info");
+    expect(manual).toContain("empty lossy advance");
+    for (const text of [manual, tools.find(t => t.name === "prune_messages").description]) {
+      expect(text).toMatch(/pending catch_up responses.*pruned text and reply previews/i);
+    }
   });
 });
 
@@ -753,6 +757,32 @@ test("assignment check-ins, membership changes and replacement identities remain
     expect((await a("list_assignments", { after: page.next_after })).assignments.map(row => row.room_id)).toEqual([other]);
     await a("leave_room");
     expect((await a("list_assignments")).assignments.map(row => row.room_id)).toEqual([room]);
+  });
+});
+
+test.each([false, true])("pruning preserves a pending catch_up until acknowledgement (force=%s)", async force => {
+  await fixture(async ({ a, room, agent, store, post }) => {
+    const parent = post("original text");
+    const reply = store.postMessage(room, "peer", "report", "text", null, parent, null).seq;
+    // Also cover a page where the deleted text appears only in a reply preview.
+    if (force) store.markRead(room, agent, parent);
+    const request = { operation_id: "page" };
+    const page = await a("catch_up", request);
+    expect(page.messages.map(m => m.seq)).toEqual(force ? [reply] : [parent, reply]);
+    expect(page.messages.at(-1).reply_to.preview).toBe("original text");
+    if (!force) expect(page.messages[0].content).toBe("original text");
+
+    const prune = { expected_room: room, keep_last: 1, operation_id: "trim", force };
+    expect(await a("prune_messages", prune)).toMatchObject({ deleted: 1, kept: 1 });
+    const history = await a("read_history");
+    expect(history.messages.map(m => m.seq)).toEqual([reply]);
+    expect(history.messages[0].reply_to?.preview).not.toBe("original text");
+    expect((await a("catch_up", request)).messages).toEqual(page.messages);
+    expect(store.getCursor(room, agent).last_read_seq).toBe(reply);
+    expect(store.catchUpReplay("peer", request.operation_id)).toBeNull();
+    await a("catch_up", { operation_id: "new" }, /read_history can reread only messages still in the room/);
+    await a("catch_up", { operation_id: "new", ack_operation_id: request.operation_id });
+    expect(store.catchUpReplay(agent, request.operation_id)).toBeNull();
   });
 });
 

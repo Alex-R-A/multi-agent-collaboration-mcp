@@ -5337,7 +5337,9 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `catch_up operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new catch_up call; acknowledging discards the stored response, and read_history can reread its messages." +
+              "unacknowledged. To recover the saved page even after pruning, retry with that operation_id and the same arguments. " +
+              "To discard it, pass that operation_id as ack_operation_id on this new catch_up call. " +
+              "After pruning, read_history can reread only messages still in the room." +
               replayRange(pending.room_id, pending.result_json),
           );
         }
@@ -7610,10 +7612,7 @@ function safeParse(s: string, preserveNumbers = false): unknown {
   }
 }
 
-/** One-line, length-capped preview of a referenced message body. */
-/** Where a stored catch_up response's messages sit, so a client that lost
- *  the response (and its arguments) can reread them in one read_history call
- *  instead of paging blind. The error path is rare, so parsing is cheap. */
+/** Point to the original range even if some messages have since been pruned. */
 function replayRange(roomId: number, resultJson: string): string {
   let seqs: number[];
   try {
@@ -7628,11 +7627,12 @@ function replayRange(roomId: number, resultJson: string): string {
   return (
     ` It held messages seq ${lo} to ${hi} in room ${roomId}: ` +
     (span <= 500
-      ? `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: ${span}}) returns that range.`
-      : `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: 500}), then page back with before_seq until seq ${lo}.`)
+      ? `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: ${span}}) requests that range.`
+      : `read_history({room: "${roomId}", before_seq: ${hi + 1}, limit: 500}), then page back with before_seq until seq ${lo}. Stop if history ends sooner.`)
   );
 }
 
+/** One-line, length-capped preview of a referenced message body. */
 function makePreview(s: string | null, limit = 100): string {
   if (!s || limit <= 0) return "";
   const flat = s.replace(/\s+/g, " ").trim();

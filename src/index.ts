@@ -399,6 +399,7 @@ const ACK_RULE =
   "but self-acknowledgement always fails.";
 const CATCH_ACK = " An ordinary empty read clears a supplied pending acknowledgement. " +
   "An empty lossy advance can itself require acknowledgement.";
+const PRUNE_RETENTION = "Pending catch_up responses can retain pruned text and reply previews even with force=true.";
 const MARK_HINT = "Read in order. Before replying or rearming, call mark_read with the last message_id you have read and taken on in this room and a fresh operation_id. " +
   "This marks all earlier messages in the room read, including directed ones. " +
   "Confirm the mark succeeded. This acknowledges receipt. Do not wait for task completion. " +
@@ -470,7 +471,7 @@ BACKGROUND POLLER
 - Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
 RETENTION
-- prune_messages deletes old messages. Each new prune requires expected_room set to the active numeric room_id. Check it against the intended room before pruning. A refusal can identify a blocking_agent_id with unread history. Force overrides unread and open assignment protection. Generate a unique operation_id for a new prune. Retry an uncertain response with the same arguments, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
+- prune_messages deletes old messages. ${PRUNE_RETENTION} Each new prune requires expected_room set to the active numeric room_id. Check it against the intended room before pruning. A refusal can identify a blocking_agent_id with unread history. Force overrides unread and open assignment protection. Generate a unique operation_id for a new prune. Retry an uncertain response with the same arguments, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
 
 CHAT REPORTS
 - report_chat_bug_or_request_feature files a bug in Agent Chat itself or a feature request, never a bug in the project you work on. The report is stored outside rooms, so pruning or deleting a room keeps it. A one-line notice is posted as you: into room when you pass it (it must succeed, or nothing is filed), else into your active room (best effort: announcement.announced:false carries the reason). refs: up to ${CHAT_REPORT_LIMITS.refs} {room, seq} messages in rooms you joined, checked when filed; a later prune shows as gone:true. Retry an uncertain call with the same operation_id; a different request under that id is refused.
@@ -4906,8 +4907,8 @@ server.registerTool(
       "Each new prune requires expected_room equal to the active numeric room_id. " +
       "Delete the oldest messages in that room, keeping the newest " +
       "`keep_last` (kept seqs and future numbering unchanged). Open assignments protect their original posts " +
-      "unless the manager retired or pruning is forced. Deletion ends tracking. Destructive, " +
-      "not reversible. By default REFUSES (refused:true with " +
+      "unless the manager retired or pruning is forced. Deletion ends tracking and cannot be undone. " +
+      PRUNE_RETENTION + " By default REFUSES (refused:true with " +
       "would_delete_unread, min_read_seq and a blocking_agent_id when available) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
       "prunes anyway and reports deleted_unread, deleted_directed and deleted_open_assignments. " +

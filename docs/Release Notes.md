@@ -247,7 +247,7 @@ Clients and scripts that use any of these need updating after the deploy.
   of the intended "too large" reply.
 - The lost-response error for `catch_up`, `mark_read` and `prune_messages`
   now gives both ways out, and for `catch_up` names the stored messages and
-  the exact `read_history` call that rereads them.
+  the `read_history` call for messages still in the room.
 
 ### Wording
 
