@@ -9,7 +9,7 @@
 //   node scripts/build-prebuilds.mjs --check   verify prebuilds/ for packing (scripts/prepare.mjs)
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,19 +43,18 @@ export function checkPrebuilds() {
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit" });
   if (result.status !== 0) {
-    process.stderr.write(`build-prebuilds: ${command} ${args.slice(0, 4).join(" ")} ... failed\n`);
-    process.exit(1);
+    throw new Error(`${command} ${args.slice(0, 4).join(" ")} ... failed`);
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+function main() {
   if (process.argv[2] === "--check") {
     const problems = checkPrebuilds();
     if (problems.length > 0) {
       process.stderr.write(`build-prebuilds: ${problems.join("; ")}. Run node scripts/build-prebuilds.mjs before packing.\n`);
       process.exit(1);
     }
-    process.exit(0);
+    return;
   }
   for (const [dir, platform] of targets) {
     mkdirSync(join(out, dir), { recursive: true });
@@ -75,4 +74,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   writeFileSync(join(out, "SHA256SUMS"), `${checksums().join("\n")}\n`);
   process.stdout.write(`build-prebuilds: built better-sqlite3 ${installed} for ${targets.map(([d]) => d).join(", ")}\n`);
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) &&
+    realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  try { main(); }
+  catch (error) {
+    process.stderr.write(`build-prebuilds: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

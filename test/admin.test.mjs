@@ -199,6 +199,34 @@ test("switch and rollback preserve custom settings and messages added after the 
   } finally { store.close(); }
 });
 
+test("release probe accepts known index changes but rejects a moved cursor", () => {
+  run(["setup", "claude"]);
+  const before = readFileSync(config, "utf8");
+  const store = new ChatStore(database);
+  try {
+    const room = mkRoom(store, "upgrade").id;
+    const sender = mkMember(store, room, "sender");
+    store.postMessage(room, sender, "unread", "text", [], null, null);
+    store.db.exec(`DROP TRIGGER keep_deleted_catch_up;
+      DROP TABLE deleted_catch_up;
+      DROP INDEX idx_claims_expiry;
+      DROP INDEX idx_messages_reply;
+      CREATE INDEX idx_messages_reply ON messages(room_id, reply_to_seq);`);
+  } finally { store.close(); }
+  const target = candidate();
+  const source = readFileSync(target, "utf8");
+  writeFileSync(target, source + '\nimport { openDatabase as testOpen } from "../web/sqlite-native.mjs";\n' +
+    'testOpen(process.env.AGENT_CHAT_DB).exec("UPDATE memberships SET last_read_seq = 1 - last_read_seq");\n');
+  expect(run(["upgrade", "claude", "--server", target], {}, 2)).toContain("read markers");
+  expect(readFileSync(config, "utf8")).toBe(before);
+  writeFileSync(target, source);
+  run(["upgrade", "claude", "--server", target]);
+  const originalDb = openDatabase(database, { readonly: true, fileMustExist: true });
+  try {
+    expect(originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='deleted_catch_up'").get()).toBeUndefined();
+  } finally { originalDb.close(); }
+});
+
 test("refuses a database replacement even when the copy has the same chat identity", () => {
   run(["setup", "claude"]);
   new ChatStore(database).close();

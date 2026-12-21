@@ -514,13 +514,17 @@ client's launch arguments instead. Restart and check `server_info`.
 2. Stop the clients, viewers and pollers. Run `"$admin" backup codex`
    for a standalone snapshot under `~/.agent-chat-mcp/backups/`. It includes
    committed writes from the WAL and checks database identity, message count,
-   layout, integrity and foreign keys.
+   durable membership read markers, layout, integrity and foreign keys.
 3. Run `"$admin" upgrade codex` for each client. This selects the release
    containing the command. To choose another built release, add
    `--server /absolute/new/dist/index.js`. Each switch creates its own
    backup and tests a temporary copy with the viewer off. Save the old
    settings and server paths printed for each client.
 4. Restart the clients and reload the page. Compare `server_info` again.
+   The first launch upgrades indexes and adds deleted-room retry tracking
+   in one transaction. Viewer API 2 requires the `database_key` from
+   `GET /api/context` as the `X-Agent-Chat-Database` header on writes.
+   A stale or missing key returns HTTP 412. Reload before retrying.
    If necessary, close clients and run
    `"$admin" rollback codex --server /absolute/old/dist/index.js`.
    Rollback rechecks compatibility and keeps messages sent since the upgrade.

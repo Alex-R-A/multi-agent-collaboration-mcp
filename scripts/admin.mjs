@@ -2,6 +2,7 @@
 // Operate on one global, direct Node registration. Never start a candidate on
 // the user's database, remove a registration, or restore data during rollback.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
@@ -209,10 +210,15 @@ function identity(db) {
   check(db.pragma("application_id", { simple: true }) === 0x41494348, "Expected an Agent Chat database.");
   const id = db.prepare("SELECT database_id FROM database_identity WHERE singleton=1").pluck().get();
   check(typeof id === "string" && /^[0-9a-f]{32}$/.test(id), "Invalid database identity.");
+  const markers = createHash("sha256");
+  for (const row of db.prepare(
+    "SELECT room_id, agent_id, last_read_seq FROM memberships ORDER BY room_id, agent_id",
+  ).raw().iterate()) markers.update(JSON.stringify(row) + "\n");
   return {
+    markers: markers.digest("hex"),
     id, messages: db.prepare("SELECT count(*) FROM messages").pluck().get(),
     version: db.pragma("user_version", { simple: true }),
-    schema: db.prepare("SELECT sql FROM sqlite_schema ORDER BY type, name").pluck().all(),
+    schema: db.prepare("SELECT name, sql FROM sqlite_schema ORDER BY type, name").all(),
   };
 }
 
@@ -271,7 +277,24 @@ async function probe(node, target, build, backup) {
     check(!result.isError && info.name === "agent-chat-mcp" && info.commit === build.commit &&
       info.artifact_hash === build.artifact_hash && !info.stale, "Release failed its server_info check.");
     const { state } = await snapshot(db, false);
-    check(!backup || isDeepStrictEqual(state, backup.state), "Release changed the database layout, identity or message count.");
+    if (backup) {
+      const { schema, ...data } = state;
+      const { schema: previous, ...saved } = backup.state;
+      check(isDeepStrictEqual(data, saved), "Release changed database identity, version, message count or read markers.");
+      if (!isDeepStrictEqual(schema, previous)) {
+        // Only the known same-format upgrade may change the probe schema.
+        const { ChatStore } = await import("../dist/db.js");
+        const reference = new ChatStore(":memory:");
+        const changed = new Set(["idx_messages_reply", "idx_messages_supersedes", "idx_claims_room_key",
+          "idx_memberships_join_order", "idx_claims_holder", "idx_claims_expiry", "deleted_catch_up",
+          "sqlite_autoindex_deleted_catch_up_1", "keep_deleted_catch_up"]);
+        const unchanged = rows => rows.filter(row => !changed.has(row.name));
+        try {
+          check(isDeepStrictEqual(unchanged(schema), unchanged(previous)) &&
+            isDeepStrictEqual(schema, identity(reference.db).schema), "Release changed the database layout.");
+        } finally { reference.close(); }
+      }
+    }
   } finally {
     try { await client.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
   }

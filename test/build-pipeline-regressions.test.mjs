@@ -78,6 +78,66 @@ function readBuildInfo(root) {
   return JSON.parse(readFileSync(join(root, "dist", "build-info.json"), "utf8"));
 }
 
+test("runtime web changes affect build identity while restamps and docs do not", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-chat-runtime-"));
+  try {
+    makeStampFixture(root);
+    mkdirSync(join(root, "web"));
+    const stamp = () => {
+      const result = runNode(join(root, "scripts/stamp-build.mjs"));
+      expect(result.status, result.stderr).toBe(0);
+      return readBuildInfo(root).artifact_hash;
+    };
+    const module = join(root, "web/config.mjs");
+    writeFileSync(module, "export const x = 1;");
+    const first = stamp();
+    writeFileSync(join(root, "README.md"), "docs");
+    expect(stamp()).toBe(first);
+    writeFileSync(module, "export const x = 2;");
+    const second = stamp();
+    expect(second).not.toBe(first);
+    expect(stamp()).toBe(second);
+    writeFileSync(join(root, "web/index.html"), "viewer");
+    expect(stamp()).not.toBe(second);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("prebuild checks follow the entry link and both Docker failures clean up", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-chat-prebuild-"));
+  try {
+    const tmp = join(root, "temp");
+    const script = join(root, "scripts/build-prebuilds.mjs");
+    const link = join(root, "linked.mjs");
+    mkdirSync(dirname(script));
+    mkdirSync(tmp);
+    mkdirSync(join(root, "node_modules/better-sqlite3"), { recursive: true });
+    writeJson(join(root, "node_modules/better-sqlite3/package.json"), { version: "1" });
+    copyFileSync(join(ROOT, "scripts/build-prebuilds.mjs"), script);
+    symlinkSync(script, link);
+    const env = { PATH: root, TMPDIR: tmp };
+    for (const path of [script, link]) {
+      const result = runNode(path, { args: ["--check"], env });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("missing prebuilds/");
+    }
+    for (const second of [false, true]) {
+      writeFileSync(join(root, "docker"), `#!/bin/sh
+echo call >> calls
+${second ? 'case "$*" in *"/n/") exit 0;; esac' : ""}
+exit 1
+`, { mode: 0o700 });
+      writeFileSync(join(root, "calls"), "");
+      expect(runNode(script, { env }).status).toBe(1);
+      expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n")).toHaveLength(second ? 2 : 1);
+      expect(readdirSync(tmp)).toEqual([]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("test supervisor owns Windows Vitest trees with the Job wrapper", () => {
   const child = { pid: 123 };
   const spawnChild = vi.fn(() => child);

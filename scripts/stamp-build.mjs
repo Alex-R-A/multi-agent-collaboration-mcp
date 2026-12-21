@@ -93,13 +93,13 @@ try {
 }
 
 // A timestamp alone makes every no-change rebuild tell already-running MCP
-// processes they are stale. Hash the executable JS instead: reconnect only
+// processes they are stale. Hash the deployed JS and web assets: reconnect only
 // when the deployed behavior actually differs. built_at is kept for human
 // diagnostics and ordering ONLY -- it is never compared to decide staleness,
 // and there is no fallback for a stamp without a hash: every stamp this script
 // writes carries one.
 const files = [];
-const walk = (dir) => {
+const walk = (dir, prefix) => {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     const stat = lstatSync(path);
@@ -107,20 +107,17 @@ const walk = (dir) => {
     // a loop or a link to a large tree could turn stamping into an unbounded
     // traversal, and the linked bytes are not part of the packaged artifact.
     if (stat.isSymbolicLink()) continue;
-    if (stat.isDirectory()) walk(path);
-    else if (name.endsWith(".js")) files.push(path);
+    if (stat.isDirectory()) walk(path, prefix + "/" + name);
+    else if (stat.isFile() && (prefix.startsWith("web")
+      ? name.endsWith(".mjs") || name === "index.html"
+      : name.endsWith(".js"))) files.push({ path, key: prefix + "/" + name });
   }
 };
-walk(dist);
-// Code-unit comparison is deterministic across LANG/LC_ALL. localeCompare
-// made identical artifacts hash differently under locales such as cs_CZ.
-const artifactPath = (path) =>
-  `dist/${relative(dist, path).split(sep).join("/")}`;
-files.sort((a, b) => {
-  const ar = artifactPath(a);
-  const br = artifactPath(b);
-  return ar < br ? -1 : ar > br ? 1 : 0;
-});
+walk(dist, "dist");
+const web = join(root, "web");
+if (lstatSync(web, { throwIfNoEntry: false })?.isDirectory()) walk(web, "web");
+// Code-unit ordering keeps the stamp independent of the build locale.
+files.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 const hash = createHash("sha256");
 
 const readInstalledPackage = (name) => {
@@ -169,8 +166,8 @@ hash.update(
 );
 hash.update("\0");
 const readBuffer = Buffer.allocUnsafe(64 * 1024);
-for (const path of files) {
-  hash.update(artifactPath(path));
+for (const { path, key } of files) {
+  hash.update(key);
   hash.update("\0");
   const fd = openSync(path, "r");
   try {
