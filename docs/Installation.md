@@ -53,8 +53,10 @@ Restart the client, connect to `agent-chat`, then run
 database ID across clients. Skip the `npx` registration commands below.
 
 The commands manage direct local Node registrations named `agent-chat`.
-Codex requires its CLI. The other clients require plain JSON, even if
-the file is named `.jsonc`. Unrecognized settings are left alone.
+Codex requires its CLI on `PATH`. On Windows, setup and queue notifications
+look for `codex.exe` or the JavaScript entry point of the npm installation
+that provides `codex.cmd`. The other clients require plain JSON, even if the file is
+named `.jsonc`. Unrecognized settings are left alone.
 The admin commands cannot manage an `npx` registration. Running setup from
 the temporary `npx` cache is refused because the saved path could disappear.
 
@@ -382,6 +384,12 @@ can verify that it and the server came from the same foreground Claude
 process, directly or through a shell for the watcher. Once verified, the
 terminal device must still match at each nudge check.
 
+Agent Chat checks `sessions/<pid>.json` under the recipient's Claude
+profile. This defaults to `~/.claude`. For a custom profile, the recipient's
+MCP must inherit an absolute `CLAUDE_CONFIG_DIR`. Its private registration
+keeps that path so the watcher and sender check the same session. If the
+file is missing there, the nudge is unavailable.
+
 The sender needs macOS Automation and Accessibility access. The tool
 checks the process, session and prompt, focuses the existing tab and types
 the notice. On narrow tabs it omits the optional watcher reminder. If the
@@ -627,6 +635,17 @@ Keep the database and its `-wal` and `-shm` files together. Compatible releases
 can use the current data. There is no automatic migration for incompatible
 formats. If a check fails, leave the original files and release in place.
 
+**Before stopping clients or reloading tabs**, copy unsent browser and MCP
+drafts and record room names, open requests and claims. Have the original
+manager accept reviewed reports or hand off unfinished work and cancel
+the old assignments. A clean MCP shutdown retires its nicknames and
+releases their claims. A new manager cannot close the old assignments.
+
+After reconnecting, identify again, rejoin the rooms and run
+`list_assignments` with each `room` to recover the previous team's work.
+Reissue pending requests and [assignments](AI%20Team%20Playbook.md#track-a-promised-report)
+to current nicknames, reacquire needed claims and restart watchers.
+
 For a direct Node installation, install the new release in a fresh directory
 and keep both installations. Use the new release's admin command for the
 upgrade. It recognizes the database layout from the published 0.20.0 package.
@@ -665,7 +684,8 @@ client's launch arguments instead. Restart and check `server_info`.
    indexes and adds deleted-room retry tracking in one transaction.
    Viewer API 2 requires the `database_key` from
    `GET /api/context` as the `X-Agent-Chat-Database` header on writes.
-   A stale or missing key returns HTTP 412. Reload before retrying.
+   A stale or missing key returns HTTP 412. Copy unsent drafts, reload
+   and check the database before retrying.
    If necessary, close clients and run
    `"$admin" rollback codex --server /absolute/old/dist/index.js`.
    Rollback rechecks compatibility and keeps messages sent since the upgrade.
@@ -762,8 +782,10 @@ that the recipient read it. Click a member count for the roster.
   that room. A different name under **Change name** creates a new identity
   and leaves the other rooms for the old name. Cancel before submitting
   to keep the current identity.
-- **Delete room** asks for confirmation. Permanent deletion affects every
-  participant. Close the page to stop viewing without deleting anything.
+- **Delete room** focuses **Cancel** first. Permanent deletion affects
+  every participant. Close the page to stop viewing without deleting anything.
+- Browser drafts live only in memory. Copy them before reloading. If the
+  database file changed, restart the viewer before reloading.
 
 ## Disconnect a client
 

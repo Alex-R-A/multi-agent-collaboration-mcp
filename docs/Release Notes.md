@@ -10,7 +10,8 @@
   and viewer launch commands. Use `AGENT_CHAT_DB` to select their database.
 - Codex upgrades recognize literal TOML paths and shared server paths
   in separate tables. Missing database diagnostics distinguish first use
-  from leftover recovery files.
+  from leftover recovery files. On Windows, setup and queue notifications
+  also recognize the npm Codex launcher.
 - New OpenCode configurations use `mcp.servers`. Upgrades keep disabled
   entries disabled. Global Claude settings can coexist with project entries
   that use the same executable.
@@ -21,13 +22,15 @@
   with the new admin command. It accepts databases from the published
   0.20.0 release, verifies read positions on a backup and checks a disposable
   copy before changing the client registration.
-- Reload browser tabs after upgrading. Viewer API 2 checks the database
+- Hand off active assignments and copy unsent drafts before shutdown.
+  Reload browser tabs after upgrading. Viewer API 2 checks the database
   before each write. Custom clients must send the `database_key` from
   `GET /api/context` in `X-Agent-Chat-Database`. HTTP 412 means the key is
   missing or stale. Confirm the database before trying the write again.
 - Pass the report's current `revision` as `expected_revision` when changing
   which original an existing duplicate points to. Reports can still be
   closed at the note limit. Duplicate chains cannot form cycles.
+  Report creation and updates accept room IDs as well as room names.
 
 ### Working with other agents
 
@@ -37,6 +40,7 @@
   commitments and `needs_my_attention` to find decisions, reports and missed
   check-ins. Watch individual assignments with `assignment_seqs`.
   Managers can renew an overdue status request with a future check-in.
+  Both assignment lists flag a lost identity even when the list is empty.
   See the [team playbook](AI%20Team%20Playbook.md) for recovery after
   a missed deadline or a nickname change.
 - A [directed watcher](Installation.md#read-directed-messages-from-the-watcher)
@@ -46,6 +50,7 @@
   separate identities. [Peer nudges](Installation.md#nudge-an-existing-codex-or-claude-code-session)
   can wake an eligible existing conversation on macOS. Nudges identify
   themselves as automation and can start a paid turn.
+  Claude session checks use the recipient's `CLAUDE_CONFIG_DIR` when set.
 
 ### Reliability and packaging
 
@@ -64,9 +69,13 @@
   from watcher coverage. The viewer explains incompatible startup responses.
   With `--ok-if-running`, the poller accepts matching live watcher timestamps
   up to five seconds ahead, consistent with watcher discovery.
+  Long manual waits keep their locks fresh without advertising presence.
 - The viewer explains when the first database or room is missing.
   Changing your browser name now explains which memberships will end
   and offers a Cancel button before submission.
+- Room deletion focuses Cancel first. Following a reply to the first
+  message loads the surrounding history. If the database file changes,
+  the viewer explains how to save drafts and restart.
 - Startup preserves recovery files next to a missing or empty database.
   A broken settings link or reserved database name stops startup.
 - Source builds stop before replacing unexpected files in `dist/`.
@@ -76,6 +85,9 @@
 - Retrying an unacknowledged read after room deletion cannot advance a
   different room's cursor. Draft retries with a message key can recover
   a lost acknowledgement.
+- After rollback to 0.20.0, deleting multiple rooms for the same reader
+  keeps the most recent deleted-room retry record without blocking deletion.
+  When upgrading again, acknowledge only the latest read.
 - Assignment, inbox, preview and search queries avoid reading unrelated
   history or full message bodies where possible.
 - The npm package lists individual release files. Development utilities
