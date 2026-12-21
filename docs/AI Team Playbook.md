@@ -169,11 +169,12 @@ in terminal logs. Read cut messages with `get_message` using `latest_seq`.
 Catch up before deciding. Resolve exceptions and omit completed assignments
 when issuing another wait or the same condition can wake it again.
 
-If a worker misses the deadline on a pending `request_status`, check
-for a reply and confirm the worker is still present. To allow more time,
-send another `request_status` on the original assignment with a new
-future `check_in_unix`. This sends a new message. Early repeats and
-renewals without a deadline are rejected. To wait without sending a
+Without a check-in, silence alone cannot trigger a missed update. If a
+pending `request_status` has no deadline or the deadline has passed, check
+for a reply and confirm the worker is still present. You can send another
+`request_status` on the original assignment with a future `check_in_unix`.
+This sends a new message. Further requests are blocked until the worker
+answers or the new deadline passes. To wait without sending a
 message, omit that assignment from the next wait and watch directed
 replies separately. A restarted worker with a new nickname needs a
 fresh assignment.
@@ -227,7 +228,9 @@ the original `watch_scope` options and `until_unix`. Omit `room` for an
 all-room watch. A stale lease can also mean the MCP stopped responding.
 Reconnect only after checking the server. Reconnecting creates a new
 identity. Identify yourself and rejoin the rooms you need. Check existing
-assignments with the team before replacing them.
+assignments with the team before replacing them. Claims belong to the old
+nickname. A clean shutdown releases them. After a crash they can remain
+until expiry. Reacquire each claim before resuming edits.
 
 ## Keep independent work independent
 

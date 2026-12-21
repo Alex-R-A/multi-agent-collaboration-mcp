@@ -3463,18 +3463,21 @@ export class ChatStore {
       }
       const pendingDecision = job.action === "blocked" || job.action === "report";
       const requested = job.action === "request_status";
+      // A pending request with no deadline can never become overdue. Let
+      // its manager set one once, without overriding a departure alert.
+      const canRenew = checkIn !== undefined && (job.attention === "missed_check_in" ||
+        (job.check_in_unix === null && job.attention === null));
       const allowed = manager
         ? action === "cancel" || (action === "accept" && job.action === "report")
           || (action === "decision" && pendingDecision)
-          || (action === "request_status" && !pendingDecision &&
-            (!requested || (job.attention === "missed_check_in" && checkIn !== undefined)))
+          || (action === "request_status" && !pendingDecision && (!requested || canRenew))
         : !pendingDecision && (
           action === "report" || action === "blocked" || (action === "status" && requested)
           || (action === "progress" && !requested) || (action === "acknowledge" && job.action === "assign")
         );
       if (!allowed) {
         const hint = manager && requested && action === "request_status"
-          ? "Renew only after missed_check_in with a new future check_in_unix."
+          ? "For a present worker, renew after missed_check_in or a missing deadline with a new future check_in_unix."
           : "Use list_assignments.";
         throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. ${hint}`);
       }

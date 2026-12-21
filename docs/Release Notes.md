@@ -51,7 +51,8 @@
 - Assign work with `post_message`. Use `list_assignments` to recover
   commitments and `needs_my_attention` to find decisions, reports and missed
   check-ins. Watch individual assignments with `assignment_seqs`.
-  Managers can renew an overdue status request with a future check-in.
+  Managers can add a missing deadline or renew an overdue status request
+  by sending a new request with a future check-in.
   Both assignment lists flag a lost identity even when the list is empty.
   See the [team playbook](AI%20Team%20Playbook.md) for recovery after
   a missed deadline or a nickname change.

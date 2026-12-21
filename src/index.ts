@@ -2795,7 +2795,7 @@ server.registerTool(
         "assign: one present worker in to. For all other actions reply_to_seq must be the original assignment seq. " +
         "Worker: acknowledge, progress, blocked (needs decision), status (answer request_status), report (ready for review). " +
         "Manager: include worker in to for request_status, decision (resume blocked work or request revisions), accept (close report), cancel. " +
-        "Repeat a pending request_status only after its check-in expires and with a new future check_in_unix. " +
+        "Repeat a pending request_status only if its deadline is missing or expired. Supply a new future check_in_unix. " +
         "Use content for the actual instructions, question, status or evidence. Omit for ordinary chat.",
       ),
       check_in_unix: z.number().int().positive().optional().describe(
@@ -3209,6 +3209,13 @@ server.registerTool(
       if (res.priority && !tagged.length && reply_to_seq == null) {
         delivery_warnings.push(
           "Priority broadcasts do not wake mentions-only watchers. Tag anyone who needs to act.",
+        );
+      }
+      if (check_in_unix === undefined &&
+          (assignment === "assign" || assignment === "decision" || assignment === "request_status")) {
+        delivery_warnings.push(
+          "No check-in is scheduled. Silence alone will not wake an assignment watcher. " +
+          "For a timed update, send request_status with a future check_in_unix on the original assignment.",
         );
       }
       if (res.omittedRecipients) {
@@ -4712,7 +4719,8 @@ server.registerTool(
       "Omit note to keep it and ttl_seconds to keep at least 900 seconds without shortening a longer claim. " +
       "Retain that id for release_claim. Advisory only: " +
       "nothing is physically locked, and expiry does not prove a writer " +
-      "stopped. Ownership is per agent_id. Claims are room-local unless " +
+      "stopped. Claims belong to one agent_id. After a nickname change, " +
+      "reacquire each claim before resuming edits. Claims are room-local unless " +
       "shared_scope explicitly selects one database-local namespace across " +
       "rooms. Pass room to choose your joined context without changing the " +
       "active room.",

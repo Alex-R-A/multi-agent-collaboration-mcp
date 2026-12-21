@@ -628,7 +628,35 @@ test("assignment waits ignore chatter and partial reports but surface decisions 
   });
 });
 
-test("only an expired status request can be renewed while waiting for two reports", async () => {
+test("a manager can add a missing check-in once without duplicating a status request on retry", async () => {
+  await fixture(async ({ a, room, store }) => {
+    const to = ["peer"];
+    const job = await a("post_message", { assignment: "assign", content: "Check", to });
+    expect(job.delivery_warnings).toContainEqual(expect.stringContaining("No check-in"));
+    const request = { assignment: "request_status", reply_to_seq: job.seq, to, content: "Update?" };
+    const initial = await a("post_message", { ...request, client_message_id: "initial" });
+    expect(initial.delivery_warnings).toContainEqual(expect.stringContaining("future check_in_unix"));
+    expect((await a("needs_my_attention")).assignments).toEqual([]);
+    await a("post_message", request, /future check_in_unix/);
+    const timed = { ...request, check_in_unix: Math.floor(Date.now() / 1000) + 600, client_message_id: "timed" };
+    store.leaveRoom(room, "peer");
+    await a("post_message", timed, /Invalid assignment/);
+    store.joinRoom(room, "peer");
+    const added = await a("post_message", timed);
+    expect(added.seq).toBe(initial.seq + 1);
+    expect(added.delivery_warnings).toBeUndefined();
+    expect(await a("post_message", timed)).toMatchObject({ deduplicated: true, seq: added.seq });
+    await a("post_message", { ...timed, client_message_id: "early" }, /Invalid assignment/);
+    expect((await a("list_assignments")).assignments).toMatchObject([
+      { latest_seq: added.seq, check_in_unix: timed.check_in_unix, attention: null },
+    ]);
+    store.db.prepare("UPDATE assignment_events SET check_in_unix = unixepoch() WHERE message_id = " +
+      "(SELECT id FROM messages WHERE room_id = ? AND seq = ?)").run(room, added.seq);
+    expect((await a("needs_my_attention")).assignments).toMatchObject([{ attention: "missed_check_in" }]);
+  });
+});
+
+test("a dated status request can only be renewed after expiry while waiting for two reports", async () => {
   await fixture(async ({ a, b, room, store, env }) => {
     const worker = (await b("identify_persona", tuple)).agent_id;
     await b("join_room", { room });
