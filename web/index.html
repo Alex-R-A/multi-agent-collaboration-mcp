@@ -1454,7 +1454,7 @@
           </div>
         </div>
         <div id="banner" hidden>Connection lost. Retrying.</div>
-        <div id="viewer-update" role="status" hidden>This page and the running Agent Chat server use different versions. Restart the app serving this page, then reload. Some controls may fail until then.</div>
+        <div id="viewer-update" role="status" hidden>This page and the running Agent Chat server use different versions. Copy any unsent drafts, restart the app serving this page, then reload.</div>
         <section id="stream-wrap" hidden>
           <div id="search-bar" hidden>
             <span id="search-info" role="status"></span>
@@ -1935,13 +1935,16 @@
           const headers = { ...options.headers };
           if (databaseKey) headers["X-Agent-Chat-Database"] = databaseKey;
           const r = await fetch(url, { ...options, headers, signal: controller.signal });
-          if (r.status === 412) {
-            const banner = document.getElementById("viewer-update");
-            banner.textContent = "The viewer database changed. Reload before continuing.";
-            banner.hidden = false;
-          }
           if (!r.ok) {
             const data = await r.json().catch(() => null);
+            const replaced = r.status === 503 && data?.code === "CHAT_DB_CHANGED";
+            if (r.status === 412 || replaced) {
+              const banner = document.getElementById("viewer-update");
+              banner.textContent = replaced
+                ? "The database file changed. Copy any unsent drafts, restart the viewer, then reload this page."
+                : "The viewer database changed. Copy any unsent drafts before reloading this page.";
+              banner.hidden = false;
+            }
             const error = new Error(data?.error || "HTTP " + r.status);
             error.httpStatus = r.status;
             throw error;
@@ -2162,7 +2165,7 @@
       function noteFail() {
         state.failures++;
         if (state.failures >= 2) {
-          el.banner.hidden = false;
+          el.banner.hidden = !document.getElementById("viewer-update").hidden;
           el.liveDot.className = "dot bad";
           el.liveDot.title = "connection lost";
         }
@@ -3058,11 +3061,9 @@
           let releaseLoad;
           state.msgsLoad = new Promise((r) => (releaseLoad = r));
           try {
-            const anchor = seq === 1 ? "before=2&limit=1" : `after=${seq - 1}&limit=${PAGE}`;
-            const data = await fetchJson(`/api/messages?room=${room.id}&${anchor}`);
+            const data = await fetchJson(`/api/messages?room=${room.id}&after=${seq - 1}&limit=${PAGE}`);
             if (!stillCurrent() || data.error || !data.messages) return;
-            // Both anchors put an existing target at row zero. Check before
-            // freezing or replacing the live stream because targets can prune.
+            // A pruned target must not freeze or replace the live stream.
             if (data.messages[0]?.seq !== seq) return;
             state.msgs = data.messages;
             state.historicalWindow = true;
@@ -4480,7 +4481,7 @@
           `Permanently delete "${room.name}" with all messages` +
           ", its memberships, read positions, and claims? This cannot be undone.";
         el.deleteConfirm.hidden = false;
-        el.deleteYes.focus();
+        el.deleteNo.focus();
       }
 
       async function confirmDelete() {
@@ -4796,6 +4797,7 @@
       el.deleteYes.addEventListener("click", confirmDelete);
       el.deleteNo.addEventListener("click", () => {
         el.deleteConfirm.hidden = true;
+        el.deleteRoom.focus();
       });
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;

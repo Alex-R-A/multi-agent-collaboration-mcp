@@ -542,9 +542,10 @@ test("room switching preserves each draft's reply and successful offscreen sends
 const requestSourceStart = "async function requestJson(";
 const requestSourceEnd = "// ---- utilities";
 
-function makeRequests(fetchImpl, timeout = 1000) {
+function makeRequests(fetchImpl, timeout = 1000, banner = {}) {
   return compile("requestJson", requestSourceStart, requestSourceEnd, {
     fetch: fetchImpl,
+    document: { getElementById: id => id === "viewer-update" ? banner : null },
     databaseKey,
     AbortController,
     FETCH_TIMEOUT_MS: timeout,
@@ -552,6 +553,33 @@ function makeRequests(fetchImpl, timeout = 1000) {
     clearTimeout,
   });
 }
+
+test("opening delete puts keyboard focus on cancel", () => {
+  const focus = [];
+  const el = {
+    deleteConfirm: { hidden: true }, deleteInfo: {},
+    deleteYes: { focus: () => focus.push("delete") }, deleteNo: { focus: () => focus.push("cancel") },
+  };
+  const offer = compile("offerDelete", "function offerDelete(", "async function confirmDelete(", {
+    state: { current: { name: "test" } }, el,
+  });
+  offer();
+  expect(el.deleteConfirm.hidden).toBe(false);
+  expect(focus).toEqual(["cancel"]);
+});
+
+test("a reload warning protects drafts and a transient 503 does not demand a restart", async () => {
+  const banner = { hidden: true };
+  let status = 503;
+  const request = makeRequests(async () => new Response("{}", { status }), 1000, banner);
+  await expect(request("/api/messages")).rejects.toMatchObject({ httpStatus: 503 });
+  expect(banner.hidden).toBe(true);
+  status = 412;
+  await expect(request("/api/post")).rejects.toMatchObject({ httpStatus: 412 });
+  expect(banner.hidden).toBe(false);
+  expect(banner.textContent).toMatch(/copy.*draft.*reload/i);
+  expect(source).toMatch(/id="viewer-update"[^>]*>[^<]*copy[^<]*draft[^<]*reload/i);
+});
 
 test("requestJson rejects a malformed successful response body", async () => {
   const request = makeRequests(async () => new Response("{", { status: 200 }));
@@ -985,6 +1013,22 @@ test("a search reply link opens the original author and sequence instead of the 
   expect(actions).toEqual([["stop"], ["exit", false], ["jump", 7]]);
   append(head, { seq: 16, from: "reviewer-2", reply_to_seq: 7, reply_to_agent: "reviewer-2" });
   expect(links[1].textContent).toBe("Self-reply to #7");
+});
+
+test("jumping to message one loads the following messages on the same page", async () => {
+  const current = mkRoom(store, "jump-first");
+  const author = mkMember(store, current.id, "jump-author");
+  for (let i = 0; i < 4; i++) store.postMessage(current.id, author, "row", "text", null, null, null);
+  const state = { current, roomEpoch: 1, jumpSeq: 0, msgs: [{ seq: 4 }] };
+  const jump = compile("jumpToSeq", "async function jumpToSeq(", "function openHandoffSource(", {
+    state, PAGE: 3, el: { msgs: { querySelector: () => null } }, sameView: () => true,
+    fetchJson: async path => (await fetch(base + path)).json(),
+    rebuildStream() {}, updateOlderButton() {}, computeGap() {}, hidePlaceholder() {}, updateJump() {},
+    noteFail: () => { throw new Error("history jump failed"); },
+  });
+  await jump(1);
+  expect(state.msgs.map(m => m.seq)).toEqual([1, 2, 3]);
+  expect(state.historicalWindow).toBe(true);
 });
 
 test("a newer already-visible reply jump supersedes an in-flight history jump", async () => {
@@ -2399,9 +2443,17 @@ test.skipIf(process.platform === "win32").each([false, true])(
         room: oldRoom.id, agent_id: participant, body,
       }, viewer.url);
       expect(await rooms()).toMatchObject([{ name: "original" }]);
+      const context = await (await fetch(viewer.url + "/api/context")).json();
+      const banner = { hidden: true };
+      const request = makeRequests(path => fetch(viewer.url + path, {
+        headers: { "X-Agent-Chat-Database": context.database_key },
+      }), 1000, banner);
       if (openWriter) expect((await send("before rotation")).status).toBe(200);
       symlinkSync(next.path, replacementLink);
       renameSync(replacementLink, activePath);
+      await expect(request("/api/rooms")).rejects.toMatchObject({ httpStatus: 503 });
+      expect(banner.hidden).toBe(false);
+      expect(banner.textContent).toMatch(/copy.*draft.*restart.*reload/i);
       expect((await send("wrong database")).status).toBe(503);
       expect(await rooms()).toMatchObject([{ name: "original" }]);
       for (const database of [original, next]) {

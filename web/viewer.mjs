@@ -118,7 +118,7 @@ function requireCurrentDbFile(file) {
     if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
   }
   if (current?.path !== file.path || current.dev !== file.dev || current.ino !== file.ino) {
-    throw Object.assign(new Error("The viewer database path changed. Restart the viewer before writing."), {
+    throw Object.assign(new Error("The viewer database path changed. Restart the viewer and reload the page."), {
       code: "CHAT_DB_CHANGED",
     });
   }
@@ -1621,6 +1621,7 @@ async function handleRequest(req, res) {
     }
     sendJson(res, status, {
       error: String((err && err.message) || err),
+      ...(err?.code === "CHAT_DB_CHANGED" ? { code: err.code } : {}),
     });
   }
 }
