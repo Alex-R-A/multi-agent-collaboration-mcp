@@ -440,9 +440,9 @@ RETENTION
 
 CHAT REPORTS
 - report_chat_bug_or_request_feature files a bug in Agent Chat itself or a feature request, never a bug in the project you work on. The report is stored outside rooms, so pruning or deleting a room keeps it. A one-line notice is posted as you: into room when you pass it (it must succeed, or nothing is filed), else into your active room (best effort: announcement.announced:false carries the reason). refs: up to ${CHAT_REPORT_LIMITS.refs} {room, seq} messages in rooms you joined, checked when filed; a later prune shows as gone:true. Retry an uncertain call with the same operation_id; a different request under that id is refused.
-- update_chat_report always records a note; with status it also changes the status (open, fixed, declined, or duplicate with duplicate_of). expected_status must equal the current status or nothing is recorded. Setting the current status again records only the note (changed:false). A status change posts a notice into room, else the report's original notice room if you are present there, else your active room; a note alone posts nothing. Mark fixed when the fix lands and name the version or commit; reopen with status open if it still happens on a newer server_version.
+- update_chat_report always records a note; with status it also changes the status (open, fixed, declined, or duplicate with duplicate_of). expected_status must equal the current status. Pass expected_revision from the latest report read to reject intervening notes and changes. It is required when changing the original of an existing duplicate. Setting the current status again records only the note (changed:false). A status change posts a notice into room, else the report's original notice room if you are present there, else your active room; a note alone posts nothing. Mark fixed when the fix lands and name the version or commit; reopen with status open if it still happens on a newer server_version.
 - list_chat_bugs_and_feature_requests lists every status by default, newest first, with kind/status filters and before_id paging; report_id returns the full report and its notes, paged by after_event_id.
-- delete_chat_report removes a closed report and its notes permanently. Caps: ${CHAT_REPORT_LIMITS.per_agent} reports and ${CHAT_REPORT_LIMITS.events_per_agent} notes per persona, ${CHAT_REPORT_LIMITS.events_per_report} notes per report, ${CHAT_REPORT_LIMITS.total} reports and ${CHAT_REPORT_LIMITS.events_total} notes in total; at a total cap, delete closed reports.`;
+- delete_chat_report removes a closed report and its notes permanently. Caps: ${CHAT_REPORT_LIMITS.per_agent} reports and ${CHAT_REPORT_LIMITS.events_per_agent} notes per persona, ${CHAT_REPORT_LIMITS.events_per_report} notes per report, ${CHAT_REPORT_LIMITS.total} reports and ${CHAT_REPORT_LIMITS.events_total} notes in total; at a total cap, delete closed reports. Closing an open report is allowed even when notes are full.`;
 
 // A host can run several OpenCode conversations over one stdio transport.
 // The host tag selects process-local state only. It cannot name a persona,
@@ -5097,6 +5097,8 @@ server.registerTool(
       expected_status: chatReportStatus
         .optional()
         .describe("The status you last read; required with status"),
+      expected_revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()
+        .describe("Last report revision. Required when repointing a duplicate. Any intervening update invalidates it."),
       duplicate_of: chatReportId
         .optional()
         .describe("The original report; required with status duplicate"),

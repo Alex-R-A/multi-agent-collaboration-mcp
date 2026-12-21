@@ -371,6 +371,7 @@ export type ChatReportUpdateInput = {
   note: string;
   status?: ChatReportStatus;
   expected_status?: ChatReportStatus;
+  expected_revision?: number;
   duplicate_of?: number;
   refs?: ChatReportRefInput[];
   room?: string;
@@ -378,6 +379,7 @@ export type ChatReportUpdateInput = {
 export type ChatReportRef = { room_id: number; seq: number; gone?: true };
 export type ChatReportSummary = {
   report_id: number;
+  revision: number;
   kind: ChatReportKind;
   status: ChatReportStatus;
   duplicate_of?: number;
@@ -7028,6 +7030,9 @@ export class ChatStore {
         throw new Error("a report cannot be a duplicate of itself");
       }
     }
+    if (input.expected_revision !== undefined) {
+      requireIntegerInRange(input.expected_revision, "expected_revision", 0, Number.MAX_SAFE_INTEGER);
+    }
     const requestJson = JSON.stringify([
       input.report_id,
       input.note,
@@ -7036,6 +7041,8 @@ export class ChatStore {
       input.duplicate_of ?? null,
       (input.refs ?? []).map((r) => [r.room, r.seq]),
       input.room ?? null,
+      // Keep old receipts replayable when the precondition is omitted.
+      ...(input.expected_revision === undefined ? [] : [input.expected_revision]),
     ]);
     const tx = this.db.transaction(() => {
       this.requireLive(agentId);
@@ -7105,12 +7112,21 @@ export class ChatStore {
         );
       }
       if (input.duplicate_of !== undefined) {
-        const canonical = this.db
-          .prepare("SELECT 1 FROM chat_reports WHERE report_id = ?")
-          .get(input.duplicate_of);
-        if (canonical === undefined) {
-          throw new Error(`duplicate_of names no chat report ${input.duplicate_of}`);
+        if (report.status === "duplicate" && report.duplicate_of !== input.duplicate_of &&
+            input.expected_revision === undefined) {
+          throw new Error("changing duplicate_of requires expected_revision from the last read");
         }
+        // UNION terminates even for a cycle already present in an older inbox.
+        const chain = this.db.prepare(
+          `WITH RECURSIVE links(id, target) AS (
+             SELECT report_id, duplicate_of FROM chat_reports WHERE report_id = ?
+             UNION
+             SELECT r.report_id, r.duplicate_of FROM links l JOIN chat_reports r ON r.report_id = l.target
+           )
+           SELECT COUNT(*) AS n, MAX(id = ?) AS cycle, MAX(target IS NULL) AS rooted FROM links`,
+        ).get(input.duplicate_of, input.report_id) as { n: number; cycle: number; rooted: number };
+        if (!chain.n) throw new Error(`duplicate_of names no chat report ${input.duplicate_of}`);
+        if (chain.cycle || !chain.rooted) throw new Error("duplicate_of creates a cycle or lacks a surviving original");
       }
       const counts = this.db
         .prepare(
@@ -7119,18 +7135,24 @@ export class ChatStore {
                   (SELECT COUNT(*) FROM chat_report_events) AS total`,
         )
         .get({ r: input.report_id, a: agentId }) as { per_report: number; per_agent: number; total: number };
-      if (counts.total >= CHAT_REPORT_LIMITS.events_total) {
+      if (input.expected_revision !== undefined && counts.per_report !== input.expected_revision) {
+        throw new Error(`report revision is now ${counts.per_report}. Re-read it before retrying`);
+      }
+      // A full report must still be closable and then deletable. Reopening
+      // consumes normal capacity so each open report can exceed it only once.
+      const closing = report.status === "open" && input.status !== undefined && input.status !== "open";
+      if (!closing && counts.total >= CHAT_REPORT_LIMITS.events_total) {
         throw new Error(
           `the report inbox holds ${CHAT_REPORT_LIMITS.events_total} notes; ` +
             "delete closed reports with delete_chat_report",
         );
       }
-      if (counts.per_report >= CHAT_REPORT_LIMITS.events_per_report) {
+      if (!closing && counts.per_report >= CHAT_REPORT_LIMITS.events_per_report) {
         throw new Error(
           `report ${input.report_id} already has ${CHAT_REPORT_LIMITS.events_per_report} notes`,
         );
       }
-      if (counts.per_agent >= CHAT_REPORT_LIMITS.events_per_agent) {
+      if (!closing && counts.per_agent >= CHAT_REPORT_LIMITS.events_per_agent) {
         throw new Error(
           `this persona has already added ${CHAT_REPORT_LIMITS.events_per_agent} notes`,
         );
@@ -7283,7 +7305,7 @@ export class ChatStore {
             WHERE report_id < @before AND ${filter}
             ORDER BY report_id DESC LIMIT @limit`,
         )
-        .all({ before, kind, status, limit: lim + 1 }) as (Omit<ChatReportSummary, "duplicate_of"> & {
+        .all({ before, kind, status, limit: lim + 1 }) as (Omit<ChatReportSummary, "revision" | "duplicate_of"> & {
         duplicate_of: number | null;
       })[];
       const { total } = this.db
@@ -7295,6 +7317,7 @@ export class ChatStore {
         const cut = description.length > CHAT_REPORT_LIMITS.preview;
         return {
           ...rest,
+          revision: r.note_count,
           ...(duplicate_of !== null ? { duplicate_of } : {}),
           description: cut ? safeCut(description, CHAT_REPORT_LIMITS.preview) : description,
           ...(cut ? { description_truncated: true as const } : {}),
@@ -7349,7 +7372,7 @@ export class ChatStore {
              FROM chat_reports r WHERE report_id = ?`,
         )
         .get(reportId) as
-        | (Omit<ChatReportSummary, "duplicate_of" | "description_truncated"> & {
+        | (Omit<ChatReportSummary, "revision" | "duplicate_of" | "description_truncated"> & {
             duplicate_of: number | null;
             observed: string | null;
             expected: string | null;
@@ -7363,6 +7386,7 @@ export class ChatStore {
       const refs = this.renderChatReportRefs(refs_json);
       const report = {
         ...rest,
+        revision: r.note_count,
         ...(duplicate_of !== null ? { duplicate_of } : {}),
         ...(refs !== undefined ? { refs } : {}),
         announcement: this.renderChatReportAnnouncement(announce_room_id, announce_message_id),

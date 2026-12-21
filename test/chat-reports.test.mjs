@@ -181,7 +181,12 @@ test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () =
     await a.call(UPDATE, { ...dup, operation_id: randomUUID(), status: "duplicate", duplicate_of: filed.report_id });
     // Re-pointing a duplicate at a different original is a change, too.
     const third = await a.call(REPORT, { operation_id: randomUUID(), kind: "feature", title: "Room copies", description: "Same need." });
-    const repoint = await a.call(UPDATE, { operation_id: randomUUID(), report_id: second.report_id, note: "closer match", status: "duplicate", expected_status: "duplicate", duplicate_of: third.report_id });
+    const revision = (await a.call(LIST, { report_id: second.report_id })).report.revision;
+    const change = { operation_id: randomUUID(), report_id: second.report_id, note: "closer match", status: "duplicate", expected_status: "duplicate", duplicate_of: third.report_id };
+    expect((await a.call(UPDATE, change)).error).toMatch(/expected_revision/);
+    const repoint = await a.call(UPDATE, { ...change, expected_revision: revision });
+    expect((await a.call(UPDATE, { ...change, expected_revision: revision })).replayed).toBe(true);
+    expect((await a.call(UPDATE, { ...change, operation_id: randomUUID(), expected_revision: revision, duplicate_of: filed.report_id })).error).toMatch(/revision/);
     expect(repoint).toMatchObject({ changed: true, status: "duplicate" });
     expect((await a.call(LIST, { report_id: second.report_id })).report.duplicate_of).toBe(third.report_id);
     await a.call(UPDATE, { operation_id: randomUUID(), report_id: third.report_id, note: "done", status: "fixed", expected_status: "open" });
@@ -241,6 +246,31 @@ test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () =
   }
 }, 30_000);
 
+test("duplicate chains require a surviving root and revisions catch reopened reports", () => {
+  const store = new ChatStore(":memory:");
+  try {
+    const agent = mkMember(store, mkRoom(store, "r").id, "reporter");
+    const [a, b, c, d] = Array.from({ length: 4 }, () => store.reportChatIssue(agent,
+      { kind: "bug", operation_id: randomUUID(), title: "test", description: "test" }, "test").report_id);
+    const link = (report_id, duplicate_of) => store.updateChatReport(agent, {
+      operation_id: randomUUID(), report_id, note: "same", status: "duplicate", expected_status: "open", duplicate_of,
+    });
+    link(a, b);
+    expect(() => link(b, a)).toThrow(/cycle/);
+    link(b, c);
+    expect(() => link(c, a)).toThrow(/cycle/);
+    const close = { operation_id: randomUUID(), report_id: c, note: "done", expected_status: "open", status: "fixed", expected_revision: 0 };
+    store.updateChatReport(agent, close);
+    store.updateChatReport(agent, { ...close, operation_id: randomUUID(), status: "open", expected_status: "fixed", expected_revision: 1 });
+    expect(() => store.updateChatReport(agent, { ...close, operation_id: randomUUID() })).toThrow(/revision/);
+    store.updateChatReport(agent, { ...close, operation_id: randomUUID(), expected_revision: 2 });
+    store.deleteChatReport(agent, c);
+    expect(() => link(d, a)).toThrow(/original/);
+  } finally {
+    store.close();
+  }
+});
+
 test("store: content guards, caps, retired persona", () => {
   const dir = mkdtempSync(join(tmpdir(), "agent-chat-reports-store-"));
   const path = join(dir, "chat.db");
@@ -282,6 +312,10 @@ test("store: content guards, caps, retired persona", () => {
     const other = file(b);
     expect(() => note(a, other.report_id)).toThrow(/already added 200 notes/);
 
+    expect(note(a, first.report_id, { expected_status: "open", status: "fixed" }).changed).toBe(true);
+    expect(() => note(b, first.report_id, { expected_status: "fixed", status: "open" })).toThrow(/already has/);
+    expect(store.deleteChatReport(a, first.report_id).notes).toBe(201);
+
     // Retired persona cannot file or note.
     const w = new Database(path);
     w.prepare("UPDATE agents SET retired_at = datetime('now'), connection_id = NULL WHERE id = ?").run(b);
@@ -310,6 +344,8 @@ test("store: content guards, caps, retired persona", () => {
     fill.close();
     expect(() => file(c)).toThrow(/inbox is full/);
     expect(() => note(c, target)).toThrow(/holds 100000 notes/);
+    expect(note(c, target, { expected_status: "open", status: "declined" }).changed).toBe(true);
+    expect(store.deleteChatReport(c, target).notes).toBe(1);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
