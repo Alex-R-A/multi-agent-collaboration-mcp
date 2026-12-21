@@ -110,10 +110,18 @@ test("runtime web changes affect build identity while restamps and docs do not",
 
 test("npm lists individual runtime files and omits development scripts", () => {
   const { files, bin } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  const { file_hashes } = readBuildInfo(ROOT);
+  for (const command of Object.values(bin)) {
+    // npm can rewrite a CRLF shebang after the file has been stamped.
+    expect(readFileSync(join(ROOT, command), "utf8").split("\n", 1)[0], command).toBe("#!/usr/bin/env node");
+  }
   for (const file of files) {
     expect(file).toMatch(/^[\w-]+\/[\w./ -]+$/);
     // A source checkout can run tests before building the Linux binaries.
     if (!file.startsWith("prebuilds/")) expect(lstatSync(join(ROOT, file)).isFile()).toBe(true);
+    if (/^(dist|web|scripts)\//.test(file) && file !== "dist/build-info.json") {
+      expect(file_hashes[file], file).toBe(createHash("sha256").update(readFileSync(join(ROOT, file))).digest("hex"));
+    }
   }
   expect(files.filter(file => file.startsWith("scripts/")).sort()).toEqual([
     "scripts/admin.mjs", "scripts/prepare.mjs", "scripts/settings-recovery.mjs",
