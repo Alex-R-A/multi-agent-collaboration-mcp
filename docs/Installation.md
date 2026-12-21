@@ -799,7 +799,12 @@ Every successful `join_room` changes the active room. Keep its `room_id`.
   For `prune_messages`, check `blocking_agent_id` on an unread refusal.
   It identifies one affected reader when available. A departed reader
   can still have unread messages. Forcing a prune also removes protection
-  for open assignments.
+  for open assignments. A forced prune reports three overlapping counts.
+  `deleted_unread` counts messages unread by at least one non-retired
+  reader other than the author. `deleted_directed` counts messages tagging
+  or replying to someone else, once per message regardless of read status.
+  `deleted_open_assignments` counts original assignments still open at
+  deletion. Recipients get no notice. Save needed history before pruning.
 - Claims are room-local by default. Teams editing the same file across
   rooms must agree on the same `shared_scope` and key. Renewing without a
   note keeps the old note. Omitting `ttl_seconds` gives at least 15 minutes

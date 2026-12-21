@@ -4864,7 +4864,8 @@ server.registerTool(
       "not reversible. By default REFUSES (refused:true with " +
       "would_delete_unread, min_read_seq and a blocking_agent_id when available) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
-      "prunes anyway. Generate a unique operation_id for a new prune; retry " +
+      "prunes anyway and reports deleted_unread, deleted_directed and deleted_open_assignments. " +
+      "These counts overlap. No recipients are notified. Generate a unique operation_id for a new prune; retry " +
       "an uncertain response with the same id. " + ACK_RULE,
     inputSchema: z.object({
       expected_room: expectedActiveRoom.describe("Required for new prunes. Use the numeric room_id. Old retries may omit it."),
@@ -4896,7 +4897,7 @@ server.registerTool(
         .boolean()
         .optional()
         .describe(
-          "Delete even messages a member (present or left) has not read yet",
+          "Delete unread messages and open assignment roots too. This permanently ends their tracking.",
         ),
     }).strict(),
   },

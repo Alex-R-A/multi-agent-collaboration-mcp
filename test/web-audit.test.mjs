@@ -2352,6 +2352,9 @@ test("room detail exposes bounded handoff provenance and survives source pruning
   expect(store.pruneMessages(handoffRoom.id, author, 1, true)).toEqual({
     deleted: 1,
     kept: 1,
+    deleted_unread: 0,
+    deleted_directed: 0,
+    deleted_open_assignments: 0,
   });
   const pruned = await (
     await fetch(base + `/api/room?id=${handoffRoom.id}`)

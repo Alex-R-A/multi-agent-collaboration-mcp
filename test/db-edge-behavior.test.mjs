@@ -41,7 +41,9 @@ describe("ChatStore edge behavior", () => {
         expect(() => store.pruneMessages(room.id, id, limit, true)).toThrow(/keep_last/);
         expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq).sort()).toEqual([1, 2, 3]);
       }
-      expect(store.pruneMessages(room.id, id, 1, true)).toEqual({ deleted: 2, kept: 1 });
+      expect(store.pruneMessages(room.id, id, 1, true)).toEqual({
+        deleted: 2, kept: 1, deleted_unread: 0, deleted_directed: 0, deleted_open_assignments: 0,
+      });
       expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([3]);
     });
   });
@@ -70,7 +72,9 @@ describe("ChatStore edge behavior", () => {
         });
 
       const first = deliver("prune-1", "keep-three-force");
-      expect(first).toEqual({ deleted: 2, kept: 3 });
+      expect(first).toEqual({
+        deleted: 2, kept: 3, deleted_unread: 0, deleted_directed: 0, deleted_open_assignments: 0,
+      });
       for (let seq = 6; seq <= 7; seq++) {
         store.postMessage(room.id, id, `message ${seq}`, "text", null, null, null);
       }
@@ -89,7 +93,7 @@ describe("ChatStore edge behavior", () => {
       );
 
       const second = deliver("prune-2", "keep-three-force", "prune-1");
-      expect(second).toEqual({ deleted: 2, kept: 3 });
+      expect(second).toEqual(first);
       expect(store.readHistory(room.id, 10).messages.map(({ seq }) => seq)).toEqual([
         5, 6, 7,
       ]);

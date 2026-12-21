@@ -689,6 +689,38 @@ test("assignment check-ins, membership changes and replacement identities remain
   });
 });
 
+test("a forced prune reports distinct affected messages and replays the original counts", async () => {
+  await fixture(async ({ a, room, other, agent, store, post }) => {
+    const extra = mkMember(store, room, "extra");
+    const parent = post("broadcast");
+    const { seq: reply } = await a("post_message", { content: "both", to: ["peer", extra], reply_to_seq: parent });
+    const job = { content: "review", assignment: "assign", to: ["peer"] };
+    const closed = await a("post_message", job);
+    await a("post_message", { ...job, assignment: "cancel", reply_to_seq: closed.seq });
+    const open = await a("post_message", job);
+    await a("post_message", { content: "self", reply_to_seq: open.seq });
+    store.postMessage(room, "peer", "implicit reply", "text", null, reply, null);
+    const kept = await a("post_message", job);
+    store.markRead(room, "peer", closed.seq);
+    store.markRead(room, extra, kept.seq);
+    store.markRead(room, agent, kept.seq);
+    store.leaveRoom(room, "peer");
+    const args = { expected_room: room, keep_last: 1, operation_id: "trim" };
+    await a("prune_messages", args, /open assignment/);
+    const forced = { ...args, force: true };
+    const result = await a("prune_messages", forced);
+    expect(result).toMatchObject({
+      deleted: 7, kept: 1, deleted_unread: 3, deleted_directed: 5, deleted_open_assignments: 1,
+    });
+    expect(store.readHistory(room, 10).messages.map(m => m.seq)).toEqual([kept.seq]);
+    await a("join_room", { room: other });
+    expect(await a("prune_messages", forced)).toEqual(result);
+    await a("join_room", { room });
+    expect(await a("prune_messages", { ...forced, operation_id: "noop", ack_operation_id: "trim" }))
+      .toMatchObject({ deleted: 0, kept: 1, deleted_unread: 0, deleted_directed: 0, deleted_open_assignments: 0 });
+  });
+});
+
 test("rejected assignments preserve draft metadata, enforce roles and protect open roots from pruning", async () => {
   await fixture(async ({ a, room, agent, store }) => {
     const job = { content: "Inspect", assignment: "assign", to: ["unknown"] };

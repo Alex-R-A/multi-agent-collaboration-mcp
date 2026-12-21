@@ -7,6 +7,8 @@
 - Each new `prune_messages` call requires the active numeric `room_id` as
   `expected_room`, even with `force`. Retrying an earlier saved request
   still works after switching rooms. An unread refusal can name a blocker.
+  Forced prunes report how many unread messages, directed messages and
+  open assignments were removed. These counts can overlap.
 - Use quoted strings for large integers in structured posts. Unsafe
   integer values are rejected to prevent silent rounding.
 - Use [the command and tool reference](Installation.md#commands-and-tools)

@@ -878,6 +878,9 @@ export type CatchUpDelivery = {
 export type PruneResult = {
   deleted: number;
   kept: number;
+  deleted_unread?: number;
+  deleted_directed?: number;
+  deleted_open_assignments?: number;
   refused?: boolean;
   would_delete_unread?: number;
   min_read_seq?: number;
@@ -6467,66 +6470,83 @@ export class ChatStore {
         const { c: total } = this.db
           .prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ?")
           .get(roomId) as { c: number };
-        if (total <= keepLast) return { deleted: 0, kept: total };
+        const impact = force
+          ? { deleted_unread: 0, deleted_directed: 0, deleted_open_assignments: 0 }
+          : null;
+        if (total <= keepLast) return { deleted: 0, kept: total, ...impact };
         const cutoff = this.db
           .prepare(
             "SELECT seq FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
           )
           .get(roomId, keepLast - 1) as { seq: number };
-        if (!force) {
-          const open = this.db.prepare(`
-            SELECT g.seq FROM assignment_events a JOIN messages g ON g.id = a.message_id
-            JOIN agents owner ON owner.id = g.agent_id
-            WHERE a.action = 'assign' AND g.room_id = ? AND g.seq < ? AND owner.retired_at IS NULL
-              AND (SELECT action FROM assignment_events WHERE assignment_id = a.message_id
-                   ORDER BY message_id DESC LIMIT 1) NOT IN ('accept','cancel') LIMIT 1
-          `).get(roomId, cutoff.seq) as { seq: number } | undefined;
+        // A retired manager no longer blocks pruning, but the open task
+        // still appears in the room and is lost when its root is removed.
+        const openRoots = `
+          SELECT g.seq FROM assignment_events a JOIN messages g ON g.id = a.message_id
+          JOIN agents owner ON owner.id = g.agent_id
+          WHERE a.action = 'assign' AND g.room_id = ? AND g.seq < ?
+            AND (SELECT action FROM assignment_events WHERE assignment_id = a.message_id
+                 ORDER BY message_id DESC LIMIT 1) NOT IN ('accept','cancel')`;
+        if (impact) {
+          impact.deleted_open_assignments = this.db.prepare(`SELECT COUNT(*) FROM (${openRoots})`)
+            .pluck().get(roomId, cutoff.seq) as number;
+          // Count a message once, even if both a reply and a mention point to a peer.
+          impact.deleted_directed = this.db.prepare(`
+            SELECT COUNT(*) FROM messages g INDEXED BY idx_messages_directed_candidates
+            WHERE g.room_id = ? AND g.seq < ? AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
+              AND (g.reply_to_agent <> g.agent_id OR EXISTS (
+                SELECT 1 FROM json_each(g.mentions) WHERE value <> g.agent_id
+              ))`).pluck().get(roomId, cutoff.seq) as number;
+        } else {
+          const open = this.db.prepare(`${openRoots} AND owner.retired_at IS NULL LIMIT 1`)
+            .get(roomId, cutoff.seq) as { seq: number } | undefined;
           if (open) throw new Error(`Pruning would delete open assignment ${open.seq}. Close it or keep more messages.`);
-          // Refuse to delete a message that ANY member who did NOT author it has
-          // not yet read. Members that left are included: soft leave preserves the
-          // read position for resume, so their unread is real until they return.
-          // (The author has implicitly "seen" its own message, matching catch_up's
-          // self-exclusion.) Pass force=true to prune past this.
-          //
-          // RETIRED LLM identities are the one exclusion, and it is required
-          // rather than optional: retirement soft-leaves their memberships, and
-          // a left membership blocks by design because it can come back. A
-          // retired one cannot, so without this join a single model transition
-          // would freeze the room's history permanently behind a cursor no
-          // reader will ever advance. Humans that left stay blockers -- they are
-          // resumable, which is exactly the difference.
-          // For each message only its own author is exempt. The two lowest
-          // live cursors therefore contain the first eligible blocker.
-          const [first, second] = this.db.prepare(
-            `SELECT m.agent_id, m.last_read_seq FROM memberships m JOIN agents a ON a.id=m.agent_id
-             WHERE m.room_id=? AND a.retired_at IS NULL AND m.last_read_seq<?
-             ORDER BY m.last_read_seq LIMIT 2`,
-          ).all(roomId, cutoff.seq) as { agent_id: string; last_read_seq: number }[];
-          const { u, otherAuthor } = first ? this.db.prepare(
-            `SELECT COUNT(*) AS u, MAX(agent_id<>@author) AS otherAuthor
-             FROM messages WHERE room_id=@room AND seq>@first AND seq<@cutoff
-             AND (agent_id<>@author OR seq>@second)`,
-          ).get({ room: roomId, first: first.last_read_seq, author: first.agent_id,
-            second: second?.last_read_seq ?? null, cutoff: cutoff.seq }) as { u: number; otherAuthor: number | null }
-            : { u: 0, otherAuthor: null };
-          if (u > 0) {
-            // If the first reader authored every affected message, only
-            // another reader can block deletion, even when the cursors tie.
-            const blocker = otherAuthor ? first : second;
-            return {
-              deleted: 0,
-              kept: total,
-              refused: true,
-              would_delete_unread: u,
-              min_read_seq: blocker.last_read_seq,
-              blocking_agent_id: blocker.agent_id,
-            };
-          }
         }
+        // Refuse to delete a message that ANY member who did NOT author it has
+        // not yet read. Members that left are included: soft leave preserves the
+        // read position for resume, so their unread is real until they return.
+        // (The author has implicitly "seen" its own message, matching catch_up's
+        // self-exclusion.) Pass force=true to prune past this.
+        //
+        // RETIRED LLM identities are the one exclusion, and it is required
+        // rather than optional: retirement soft-leaves their memberships, and
+        // a left membership blocks by design because it can come back. A
+        // retired one cannot, so without this join a single model transition
+        // would freeze the room's history permanently behind a cursor no
+        // reader will ever advance. Humans that left stay blockers -- they are
+        // resumable, which is exactly the difference.
+        // For each message only its own author is exempt. The two lowest
+        // live cursors therefore contain the first eligible blocker.
+        const [first, second] = this.db.prepare(
+          `SELECT m.agent_id, m.last_read_seq FROM memberships m JOIN agents a ON a.id=m.agent_id
+           WHERE m.room_id=? AND a.retired_at IS NULL AND m.last_read_seq<?
+           ORDER BY m.last_read_seq LIMIT 2`,
+        ).all(roomId, cutoff.seq) as { agent_id: string; last_read_seq: number }[];
+        const { u, otherAuthor } = first ? this.db.prepare(
+          `SELECT COUNT(*) AS u, MAX(agent_id<>@author) AS otherAuthor
+           FROM messages WHERE room_id=@room AND seq>@first AND seq<@cutoff
+           AND (agent_id<>@author OR seq>@second)`,
+        ).get({ room: roomId, first: first.last_read_seq, author: first.agent_id,
+          second: second?.last_read_seq ?? null, cutoff: cutoff.seq }) as { u: number; otherAuthor: number | null }
+          : { u: 0, otherAuthor: null };
+        if (!force && u > 0) {
+          // If the first reader authored every affected message, only
+          // another reader can block deletion, even when the cursors tie.
+          const blocker = otherAuthor ? first : second;
+          return {
+            deleted: 0,
+            kept: total,
+            refused: true,
+            would_delete_unread: u,
+            min_read_seq: blocker.last_read_seq,
+            blocking_agent_id: blocker.agent_id,
+          };
+        }
+        if (impact) impact.deleted_unread = u;
         const info = this.db
           .prepare("DELETE FROM messages WHERE room_id = ? AND seq < ?")
           .run(roomId, cutoff.seq);
-        return { deleted: info.changes, kept: total - info.changes };
+        return { deleted: info.changes, kept: total - info.changes, ...impact };
       })();
 
       if (delivery !== null) {

@@ -272,6 +272,9 @@ test("room handoff is a same-room revisioned pointer with durable provenance", (
     expect(first.pruneMessages(room.id, selector.agentId, 1, true)).toEqual({
       deleted: 2,
       kept: 1,
+      deleted_unread: 2,
+      deleted_directed: 0,
+      deleted_open_assignments: 0,
     });
     expect(first.getRoomHandoff(room.id)?.source).toMatchObject({
       seq: seqB,
