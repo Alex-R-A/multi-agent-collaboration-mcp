@@ -31,7 +31,7 @@ function run(args, env = {}, status = 0) {
 }
 
 function candidate() {
-  for (const path of ["dist", "web", "package.json"]) {
+  for (const path of ["dist", "web", "scripts", "package.json"]) {
     cpSync(join(root, path), join(home, path), { recursive: true });
   }
   symlinkSync(join(root, "node_modules"), join(home, "node_modules"), "junction");
@@ -507,6 +507,22 @@ test("a broken release or a layout change cannot alter settings or the original 
   finally { db.close(); }
 });
 
+test("doctor distinguishes a bare client command from an absolute Node path", () => {
+  new ChatStore(database).close();
+  for (const command of ["node", process.execPath]) {
+    const entry = { command, args: [original], env: { PATH: join(home, "missing") } };
+    const saved = JSON.stringify({ mcpServers: { "agent-chat": entry } });
+    writeFileSync(config, saved);
+    const result = spawnSync(process.execPath, [cli, "doctor", "claude"], {
+      env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, encoding: "utf8", timeout: 20000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).node).toBe(command);
+    expect(result.stderr.includes("client's PATH")).toBe(command === "node");
+    expect(readFileSync(config, "utf8")).toBe(saved);
+  }
+});
+
 test("an incomplete installation is detected and remains replaceable", () => {
   const server = candidate();
   new ChatStore(database).close();
@@ -517,6 +533,11 @@ test("an incomplete installation is detected and remains replaceable", () => {
   writeFileSync(asset, "");
   expect(run(["doctor", "claude"], {}, 2)).toContain(asset);
   cpSync(join(root, "web/index.html"), asset);
+  const helper = join(home, "scripts/settings-recovery.mjs");
+  rmSync(helper);
+  expect(run(["doctor", "claude"], {}, 2)).toContain(helper);
+  expect(run(["upgrade", "claude", "--server", server], {}, 2)).toContain(helper);
+  cpSync(join(root, "scripts/settings-recovery.mjs"), helper);
   const module = join(home, "dist/db.js");
   rmSync(module);
   expect(run(["doctor", "claude"], {}, 2)).toContain(module);

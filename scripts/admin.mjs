@@ -423,7 +423,7 @@ function release(server, verifyFiles = true) {
     check(object(pkg.bin) && Array.isArray(pkg.files), "Incomplete Agent Chat package manifest for " + server);
     const files = new Set(["dist/db.js", "web/index.html", ...Object.values(pkg.bin), ...pkg.files]);
     for (const file of files) {
-      if (!file.startsWith("dist/") && !file.startsWith("web/")) continue;
+      if (!file.startsWith("dist/") && !file.startsWith("web/") && !file.startsWith("scripts/")) continue;
       const path = join(dirname(server), "..", file);
       const entry = stat(path);
       check(entry?.isFile() && entry.size > 0, "Incomplete Agent Chat release at " + path +
@@ -507,6 +507,10 @@ async function main() {
     check(item.environment[key] === undefined || typeof item.environment[key] === "string", key + " must be a string in " + item.path);
   }
   const settings = loadConfig(item.environment);
+  if (!isAbsolute(node)) {
+    console.error("This check resolves Node in the admin shell. The client's PATH or working directory may differ. " +
+      "Use an absolute Node path in the registration to verify the same executable.");
+  }
   const runtime = spawnSync(node, ["-p", "process.versions.napi"], { timeout: 5000, encoding: "utf8" });
   check(runtime.status === 0 && Number(runtime.stdout) >= 10, "Configured Node is missing or lacks Node-API 10: " + node +
     ". Close the client and check the agent-chat command in " + item.path + ". This admin command uses " + process.execPath + ".");
