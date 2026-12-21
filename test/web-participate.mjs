@@ -1329,6 +1329,18 @@ try {
       );
       const small = data.messages.find((x) => x.seq === 1);
       check("small bodies carry no cap bookkeeping", small && small.body_length === undefined && small.body_truncated === undefined, small);
+      const large = new ChatStore(DB);
+      try {
+        const text = "prefix " + "ab\u{1F600}".repeat(340_000);
+        const row = large.postMessage(1, "bot", text, "text", null, null, null);
+        const expected = Array.from(text.slice(0, 200_000)).slice(0, 100_000).join("");
+        const read = async () => (await (await fetch(base + "/api/messages?room=1&after=" + (row.seq - 1))).json()).messages[0];
+        const first = await read();
+        check("large preview preserves codepoints and full length", first?.body === expected &&
+          first.body_truncated === true && first.body_length === text.length);
+        large.db.prepare("DELETE FROM message_body_chunks WHERE message_id = ? AND chunk_no = 1").run(row.id);
+        check("missing preview chunk falls back to stored text", (await read())?.body === expected);
+      } finally { large.close(); }
     }
     // 201-char mention runs are skipped, not mistagged as their 200-prefix.
     {

@@ -438,9 +438,17 @@ function insertMessageBodyChunks(d, messageId, body) {
   }
 }
 
+// Direct substr is cheaper for ordinary bodies. For very large values read
+// only the prefix chunks, falling back to the original text if incomplete.
+const PREVIEW_CHUNKS = Math.ceil(MAX_BODY_CHARS / MESSAGE_BODY_CHUNK_CODEPOINTS);
 const MSG_COLS = `g.seq, g.agent_id AS "from",
               a.brand, a.model, a.version, a.is_human,
-              substr(g.body, 1, ${MAX_BODY_CHARS}) AS body,
+              COALESCE(CASE WHEN g.body_cp > 1000000 THEN (
+                SELECT CASE WHEN SUM(c.body_cp) = ${PREVIEW_CHUNKS * MESSAGE_BODY_CHUNK_CODEPOINTS}
+                  THEN substr(group_concat(c.body, '' ORDER BY c.chunk_no), 1, ${MAX_BODY_CHARS}) END
+                FROM message_body_chunks c
+                WHERE c.message_id = g.id AND c.chunk_no < ${PREVIEW_CHUNKS}
+              ) END, substr(g.body, 1, ${MAX_BODY_CHARS})) AS body,
               g.body_len AS body_length,
               g.format, g.priority,
               g.mentions, g.reply_to_seq, g.reply_to_agent, g.supersedes_seq,
