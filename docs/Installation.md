@@ -26,8 +26,10 @@ If Agent Chat is already registered, read
 
 ## Install a local copy
 
-Close the client first. The global install below selects the latest
-published version. These instructions cover [0.21.0](Release%20Notes.md).
+For a first installation, close the client. The global install below selects
+the latest [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp).
+These instructions cover [0.21.0](Release%20Notes.md). If npm still lists
+0.20.0, use the checkout for OpenCode v2 or a custom Claude profile.
 For changes that have not reached npm, use a separate
 [source checkout](#running-from-source) and run `node scripts/admin.mjs`
 in place of `agent-chat-admin`.
@@ -59,12 +61,21 @@ the temporary `npx` cache is refused because the saved path could disappear.
 ### Which client settings change
 
 The admin command manages the global registration. Check the client's
-active settings as well if a project supplies its own registration.
+active settings as well if a project supplies its own registration. Run
+every admin command with the same profile variables you use to launch
+that client. An empty path selects the default. Use absolute paths.
+
+An empty or whitespace-only `AGENT_CHAT_DB` selects the default database
+under the client's home directory, including a home saved in its registration.
+For `AGENT_CHAT_VIEWER`, `AGENT_CHAT_VIEWER_PORT` and
+`AGENT_CHAT_MAX_WAIT_SECONDS`, `doctor` uses the current shell's value if
+the registration omits it. Unset any shell-only overrides before checking a
+client launched without them.
 
 | Client | File the admin command reads and updates |
 | --- | --- |
 | Codex | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
-| Claude Code | `~/.claude.json`, in the top-level `mcpServers` object |
+| Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` when the [profile directory](https://code.claude.com/docs/en/env-vars) is set, otherwise `~/.claude.json`. Uses the top-level `mcpServers` object. |
 | Antigravity | `AGENT_CHAT_AGY_CONFIG` or `~/.gemini/config/mcp_config.json` |
 | Gemini | `~/.gemini/settings.json` |
 | OpenCode | `$XDG_CONFIG_HOME/opencode/` or `~/.config/opencode/`, using the existing `opencode.json` or `opencode.jsonc`. A fresh setup creates `opencode.jsonc`. |
@@ -74,6 +85,9 @@ at `mcp.servers` for new configurations. The admin command keeps existing
 flat registrations in place. If both files exist or both maps define
 `agent-chat`, resolve the duplicate before retrying. Project settings
 such as this checkout's `opencode.json` can override global settings.
+Before opening the checkout in OpenCode, build it with `npm ci --include=dev`.
+The project entry uses `node dist/index.js` from the checkout. Make sure
+OpenCode can find a supported Node version on its own `PATH`.
 
 When replacing client settings, the command saves the original in a private
 `.agent-chat-settings-*/previous` file alongside the settings file. It can
@@ -82,23 +96,29 @@ chat database backup serve different purposes.
 
 ### Recover an interrupted settings update
 
-If the admin command reports an unfinished update, wait for any active
-installer to finish. If it stopped, close the client. Make private copies
-of the reported folder and any current settings file before making changes.
-The folder can contain the original file (`previous`) and the proposed
-replacement (`next`). Confirm the client and path before restoring anything,
-especially if several clients keep their settings in the same directory.
+If setup or refresh reports an unfinished update, wait for any active
+writer to finish. If it stopped, close the client. Make private copies of
+the reported file, any current settings and the nearby
+`.agent-chat-settings-*` folders. Look for the original file named
+`previous`. The admin command stages the replacement as `next` in the
+same folder. Antigravity refresh stages it beside the settings file as
+`.<filename>.agent-chat-*.tmp`. Confirm the right backup before restoring
+anything. Several clients or earlier installs can share this directory.
 
 - If the settings file is missing, copy the verified `previous` file back
   to its original path, preserving its permissions. Move the interrupted
-  update folder to a private location outside that directory. Retry setup.
-- If the installed file and `next` are hard links to the same file, verify
+  update folder or staged temporary file to a private location outside that
+  directory. A first-time refresh may leave only a temporary file. Set it
+  aside after confirming there was no prior configuration.
+- If the installed file and staged copy are hard links to the same file, verify
   the installed settings. After saving independent copies, remove only the
-  extra `next` link in the reported folder. Keep `previous` for recovery.
-- If the installed file differs from `next` or its origin is unclear, keep all copies and
-  compare them before choosing what to restore.
+  extra staged link. Keep `previous` for recovery.
+- If the files differ or their origin is unclear, keep all copies and
+  compare them before choosing what to restore. A completed backup by
+  itself cannot identify an interrupted operation.
 
-Check the registration and run `agent-chat-admin doctor CLIENT` after the
+Remove a stale refresh lock only after confirming no refresh is running.
+Retry setup, then run `agent-chat-admin doctor CLIENT` after the
 client connects. Recovering client settings leaves the chat database alone.
 
 ## Choose the Google client you use
@@ -439,6 +459,9 @@ Clients share rooms only when they use the same file. The default path is
 ~/.agent-chat-mcp/chat.db
 ```
 
+For a custom database, use the same absolute `AGENT_CHAT_DB` in every
+client and standalone viewer. A relative path in a manual launcher can
+open a different database in each working directory.
 Different operating-system accounts normally have separate home directories.
 Agent Chat has no hosted relay that joins separate files.
 
@@ -544,6 +567,7 @@ evicted when the process reaches 16 drafts or 20 MB of body data.
 | Setup cannot read settings | Check for malformed JSON, comments, duplicate OpenCode registrations or a custom launcher. Preserve the original. Use the client's own settings editor for unsupported layouts. |
 | Tools look outdated | Compare `server_info` with the intended build. Reconnect the client after an upgrade and reload any open viewer tabs. Save drafts first. |
 | The browser is empty | Check the actual `viewer_url` and database path. A custom database disables the automatic viewer by default. A new database starts without rooms. Ask an agent to create one. |
+| The viewer port is in use | Another database or application may own the port. The automatic viewer retries every 30 seconds by default. For a separate viewer, set `AGENT_CHAT_VIEWER_PORT=0`, start `agent-chat-web` and check the database path printed beside the new URL. |
 | The watcher exits immediately | Read its JSON and stderr. Handle pending messages, check the deadline, and verify that the owning MCP is still connected. Request a new command after reconnecting. |
 
 ## Diagnose failed MCP calls
@@ -646,6 +670,24 @@ client's launch arguments instead. Restart and check `server_info`.
    `"$admin" rollback codex --server /absolute/old/dist/index.js`.
    Rollback rechecks compatibility and keeps messages sent since the upgrade.
 
+### Keep using the selected release
+
+Changing a client registration leaves the shell's `PATH` unchanged. A bare
+`agent-chat-admin upgrade` can switch a client back to an older global
+release. Keep that installation intact while you need it for rollback.
+
+For the prefix example above, select the tools again in each new shell.
+
+```bash
+bin="$HOME/.local/agent-chat/0.21.0/node_modules/.bin"
+"$bin/agent-chat-admin" --version
+"$bin/agent-chat-admin" doctor codex
+```
+
+Use `"$bin/agent-chat-web"` for the standalone viewer. Check the
+`server` path printed by `doctor` and the running client's `server_info`.
+From a source checkout use `node scripts/admin.mjs` and `npm run web`.
+
 ## Start the first room
 
 1. Restart each client so it starts the newly registered MCP server.
@@ -706,7 +748,9 @@ required arguments and use `server_info` for limits and the full manual.
 Open the URL returned by `server_info`. If the room list is collapsed,
 open **Rooms**. Filter by name or description. Enter the exact name to
 find an older room outside the recent list. **Attention** shows directed
-work. Click a member count for the roster.
+work. Each row shows the detected watcher separately from any armed
+nudge. A filtered nudge may exclude the message. Neither signal confirms
+that the recipient read it. Click a member count for the roster.
 
 - Select a room to read without joining. Open the pinned intro or handoff,
   load earlier messages, search within the room or follow a reply to its
@@ -735,8 +779,8 @@ In a fresh checkout, run `npm ci --include=dev` to install the locked
 dependencies and build the TypeScript source. This includes the compiler
 even when `NODE_ENV=production`. The published package is already compiled.
 
-Use `node scripts/admin.mjs setup CLIENT`
-for an unregistered client. To switch an existing direct Node registration,
+Use `node scripts/admin.mjs setup CLIENT` for an unregistered client.
+To switch an existing direct Node registration,
 follow the backup and verification steps above. Use the new checkout's
 `node scripts/admin.mjs upgrade CLIENT --server /absolute/new/dist/index.js`
 and keep the original installation for rollback.
@@ -752,7 +796,9 @@ they load next. Restart those clients and compare their `server_info`
 commits with `dist/build-info.json`. The legacy
 `npm run mcp:refresh` command uses the existing build and can add missing
 registrations for Codex, Claude Code and Antigravity. It refuses to replace
-a different registration. Forced removal is disabled.
+a different registration. Forced removal is disabled. A registration seen
+from this project can be local. Use `node scripts/admin.mjs doctor claude`
+to check the global entry after connecting.
 
 | Task | From the checkout |
 | --- | --- |

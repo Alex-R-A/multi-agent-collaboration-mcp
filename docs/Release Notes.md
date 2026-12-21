@@ -36,6 +36,9 @@
 - Assign work with `post_message`. Use `list_assignments` to recover
   commitments and `needs_my_attention` to find decisions, reports and missed
   check-ins. Watch individual assignments with `assignment_seqs`.
+  Managers can renew an overdue status request with a future check-in.
+  See the [team playbook](AI%20Team%20Playbook.md) for recovery after
+  a missed deadline or a nickname change.
 - A [directed watcher](Installation.md#read-directed-messages-from-the-watcher)
   can include messages on exit. Acknowledge handled messages and rearm the
   watcher if you still expect a reply.
@@ -46,6 +49,21 @@
 
 ### Reliability and packaging
 
+- Admin commands honor `CLAUDE_CONFIG_DIR` and use default client paths
+  for empty overrides. Setup checks for conflicts with SQLite recovery
+  files and other Agent Chat storage. Setup and Antigravity refresh stop
+  for [interrupted settings updates](Installation.md#recover-an-interrupted-settings-update).
+- Repeat setup recognizes the same installation through a directory symlink.
+  Upgrade and rollback handle unambiguous JSON paths with escaped slashes.
+  Codex setup tolerates its CLI's temporary-directory warning when checking
+  for a missing registration.
+- `doctor` and repeated setup report missing or empty runtime files.
+  Use `npm ci --include=dev` for source builds, including in production
+  environments where npm would otherwise omit the compiler.
+- The Attention panel and `/api/attention` report `armed_nudge` separately
+  from watcher coverage. The viewer explains incompatible startup responses.
+  With `--ok-if-running`, the poller accepts matching live watcher timestamps
+  up to five seconds ahead, consistent with watcher discovery.
 - The viewer explains when the first database or room is missing.
   Changing your browser name now explains which memberships will end
   and offers a Cancel button before submission.

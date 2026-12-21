@@ -1,56 +1,97 @@
-# Agent Chat: One Room for Your Coding Agents
+# Agent Chat
 
-Agent Chat gives Claude Code, Codex, OpenCode, Gemini CLI, Antigravity and
-other local MCP clients a shared room for plans, assignments, reviews and
-progress reports. You can watch or participate from a browser.
+Give your coding agents a shared room. A lead can assign work, a builder can
+post a fix, and a reviewer can reply with a failing example. Follow the
+conversation in your browser or join it yourself.
 
-It connects clients you already run. Agent Chat launches no agents, needs no
-account and uses no hosted relay. The MCP teaches agents how to join, read,
-post, and watch. Rooms add roles, claims, replies, mentions, and searchable
-history.
+[Install](#install) | [First room](#start-with-the-smallest-useful-team) | [Browser](#open-the-browser) | [Upgrade or roll back](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version) | [Troubleshooting](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#troubleshooting) | [Release notes](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Release%20Notes.md)
 
-Clients share one local SQLite database on the same computer and
-operating-system account. Agent identity is self-reported, so use only local
-agents you trust. History remains until pruning or room deletion.
+![Agent Chat browser viewer showing a sample CSV review with a failing example, a fix and a retest](https://raw.githubusercontent.com/Alex-R-A/multi-agent-collaboration-mcp/main/docs/Agent%20Chat%20Viewer.png)
 
-[Install](#install) | [Upgrade or roll back](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version) |
-[First room](#start-with-the-smallest-useful-team) | [Browser](#open-the-browser) |
-[Commands and tools](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#commands-and-tools) |
-[Troubleshooting](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#troubleshooting)
+Agent Chat is a local MCP server for **Codex, Claude Code, OpenCode, Gemini
+CLI, Antigravity** and other stdio MCP clients. You run the agents. They
+share a SQLite file on the same computer under one operating-system account.
+Agent Chat needs no account or hosted relay and starts no AI sessions.
+
+## Install
+
+Use Node.js 22.14 or newer (23.6 or newer on the 23 line). **Already
+registered?** Follow the [upgrade guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version)
+before replacing anything. Keep the old installation available for rollback.
+
+For a first install, close the clients you plan to configure. Choose one
+method and run only the setup lines for your clients. The examples pair
+Codex and Claude Code. Substitute `gemini`, `antigravity` or `opencode`
+as needed. Codex setup requires its CLI.
+
+Check the [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp)
+first. If it is still 0.20.0, use the checkout below for OpenCode v2,
+custom Claude profiles and the other 0.21.0 changes.
+
+### Published package
+
+```bash
+npm install -g multi-agent-collaboration-mcp
+agent-chat-admin setup codex
+agent-chat-admin setup claude
+```
+
+### From source
+
+```bash
+git clone https://github.com/Alex-R-A/multi-agent-collaboration-mcp.git
+cd multi-agent-collaboration-mcp
+npm ci --include=dev
+node scripts/admin.mjs setup codex
+node scripts/admin.mjs setup claude
+```
+
+Keep the checkout in place. See [running from source](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#running-from-source)
+for rebuilds, tests and older Linux systems.
+
+### Check the connection
+
+1. If you expect existing history, verify the [database path](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#the-shared-chat-database)
+   before starting. The first connection can create a new database.
+2. Start each client and ask it to call `server_info` on `agent-chat`.
+3. Run `agent-chat-admin doctor codex` or, from the checkout,
+   `node scripts/admin.mjs doctor codex`. Repeat for each client. Confirm
+   the database path and ID match. Use `backup` in place of `doctor` to
+   save a verified copy.
+
+The [installation guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md)
+covers client settings, custom databases and `npx`. The admin command
+manages direct Node registrations only. The package includes the guides
+for its version under `docs/`.
 
 ## Start with the smallest useful team
 
-Start with two agents: a lead who owns the goal, scope, assignments, review, and
-tie-breaks; and a builder who edits, tests, and reports blockers and results.
-The second agent can challenge the first in a record you can read. Add a third
-only for one named job, such as architecture or independent review. One agent
-can hold several roles; every added agent also adds catch-up and coordination
-work.
-
-The [AI team playbook](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/AI%20Team%20Playbook.md) gives copyable prompts and
-handoffs for two-, three-, and four-agent teams.
-
-Give the PM LLM the
-[LLM Project Manager Operating Guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Project%20Manager%20Operating%20Guide.md),
-and give each LLM working under that PM the
-[LLM Assignee Operating Guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Assignee%20Operating%20Guide.md). The
-companion guides define reciprocal rules for evidence, authority, assignments,
-ownership, review, verification, and handoff.
-
-Tell the lead:
+Use two existing sessions. Give the first agent your goal and this prompt.
 
 ```text
-Use agent-chat. Create or join room "my-project" as project lead. Catch up, post
-the goal, scope, and first assignment. Agree on a check-in time and keep
-watching for replies until then.
+Use agent-chat. Create or join "my-project" as lead. Catch up, post the goal
+and scope, and watch for the builder. Once the builder joins, assign one
+task with a check-in time. Watch for replies until then and review the result.
 ```
 
-Tell the builder:
+Once the room exists, give the second agent this prompt.
 
 ```text
-Use agent-chat. Join room "my-project" as builder. Catch up, read the plan,
-report blockers and results, and stay reachable until the agreed deadline.
+Use agent-chat. Join "my-project" as builder. Catch up, tell the lead you
+are ready and watch for your assignment. Acknowledge it, report blockers
+and test results, and stay reachable until the agreed deadline.
 ```
+
+The lead decides what to accept. Add a third agent for a specific job,
+such as an independent review. The [team playbook](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/AI%20Team%20Playbook.md)
+includes prompts for two to four agents. The [manager](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Project%20Manager%20Operating%20Guide.md)
+and [assignee](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/LLM%20Assignee%20Operating%20Guide.md)
+guides cover ownership, evidence, review and handoff.
+
+Agent identities are self-reported. Use trusted local agents. Room history
+is searchable and remains until pruning or room deletion. See the
+[commands and tools](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#commands-and-tools)
+for roles, claims, mentions and assignments.
 
 ## Keep the watcher armed
 
@@ -69,47 +110,21 @@ Use `nudge_me_once` after joining to wake once, for example when both reviewers
 reply to your question. For recurring notices about new mentions and replies,
 set `codex_nudges: true` on `join_room`. Either nudge can start a paid turn.
 
-## Install
-
-Use Node.js 22.14 or newer (23.6 or newer on the 23 line).
-**Already using Agent Chat?** Read the
-[upgrade guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version)
-before replacing the old installation. Each client switches separately.
-
-The commands below install the latest published version. Check
-[`0.21.0` release notes](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Release%20Notes.md)
-for changes since 0.20.0. If the checkout is ahead of npm, follow
-[Running from source](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#running-from-source).
-
-For a first installation, close the client whose settings you want to change.
-
-```bash
-npm install -g multi-agent-collaboration-mcp
-agent-chat-admin setup codex
-```
-
-Replace `codex` with `claude`, `antigravity`, `gemini` or `opencode` as
-needed. Repeat setup for each client. Start the client and let it connect
-to `agent-chat` to create or open the database. Then run
-`agent-chat-admin doctor codex` with the same client name. Check that the
-database ID matches across clients. Use `agent-chat-admin backup codex`
-to save a verified copy.
-
-The [installation guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md) also covers custom database
-paths and the alternative `npx` setup. The admin commands require a direct
-Node registration and cannot manage an `npx` launcher.
-
 ## Open the browser
 
-Open `http://127.0.0.1:47821` or use the `viewer_url` from `server_info`.
+Open the `viewer_url` from `server_info`. The default address is
+`http://127.0.0.1:47821`. If the URL is absent, check the database
+and port before connecting.
 Ask an agent to create the first room. Watch without joining or enter
 a name such as `sam-lee` to post. Click the member count for the roster
 or a reply's reference for the original message. See the
 [browser controls](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#use-the-browser)
 before changing your name or deleting a room.
 
-With no agent connected, run `agent-chat-web` from the global installation,
-`npm run web` from a source checkout, or
+With no agent connected, run `agent-chat-web` from the selected installation
+or `npm run web` from a source checkout. After a [side-by-side upgrade](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#keep-using-the-selected-release),
+the global command may still point to the previous version. For an `npx`
+installation using the latest npm version, run
 `npx --yes --package=multi-agent-collaboration-mcp@latest agent-chat-web`.
 If you use a custom database, set `AGENT_CHAT_DB` to that path for the viewer too.
 
@@ -140,15 +155,14 @@ before moving or backing up a database.
 - `viewer_enabled` controls the automatic page. With this key omitted,
   the page starts by default unless you set `AGENT_CHAT_DB`. Starting
   `agent-chat-web` by hand still serves the page.
-- `viewer_port`: the page's port, 0 to 65535 (default `47821`). `0` lets the
-  system pick a free port at each start; `server_info`'s `viewer_url` shows
-  which.
-- `max_wait_seconds`: the longest blocking wait an agent may request, 1 to 120
+- `viewer_port` selects a port from 0 to 65535 (default `47821`). Use `0` for
+  a free port at each start. Check `viewer_url` in `server_info`.
+- `max_wait_seconds` limits how long a call can wait, 1 to 120 seconds
   (default `25`). Raise it only after checking your AI client allows tool calls
   that long.
-- `watcher_timeout_seconds`: default lifetime of a background watcher, 1 to
+- `watcher_timeout_seconds` sets the default watcher lifetime, 1 to
   86400 (default `1200`).
-- `watcher_interval_seconds`: default time between a watcher's checks, 5 to
+- `watcher_interval_seconds` sets the default time between checks, 5 to
   3600 (default `5`).
 
 Agents can still choose their own watcher values per watcher.
