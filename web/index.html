@@ -2609,8 +2609,11 @@
           const watcher = w && typeof w === "object"
             ? `Watcher for ${w.all_rooms ? "all rooms" : "this room"}${w.mentions_only ? " (mentions only)" : ""}`
             : "No watcher detected";
-          activity.textContent = seen + "\n" + watcher;
-          activity.title = "A client or background watcher can check in even if the recipient has not read the message.";
+          const nudge = row.armed_nudge === "once" ? "One-time nudge armed"
+            : row.armed_nudge === "filtered_once" ? "Filtered one-time nudge armed"
+            : row.armed_nudge === "recurring" ? "Recurring nudges armed" : "";
+          activity.textContent = [seen, watcher, nudge].filter(Boolean).join("\n");
+          activity.title = "Activity and notification settings do not confirm a read. A filter may exclude this message.";
           card.append(facts, activity);
           card.addEventListener("click", () => openAttentionRow(row));
           el.rooms.append(card);
@@ -4922,7 +4925,14 @@
               showPlaceholder("Waiting for database.", context.error || "");
               return false;
             }
-            if (context.viewer_api !== 2 || !/^[a-f0-9]{64}$/.test(context.database_key)) return false;
+            if (context.viewer_api !== 2) {
+              showPlaceholder("Viewer version mismatch.", "Reload this page. If the problem persists, restart the viewer and reload again.");
+              return false;
+            }
+            if (typeof context.database_key !== "string" || !/^[a-f0-9]{64}$/.test(context.database_key)) {
+              showPlaceholder("Could not verify the database.", "Check the running viewer and reload this page.");
+              return false;
+            }
             databaseKey = context.database_key;
             setDatabaseScope(context.database_id);
             state.seen = loadSeen();

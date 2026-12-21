@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { openDatabase } from "./sqlite-native.mjs";
 import { loadConfig, resolveDbPath } from "./config.mjs";
 import { issueCode, writeIssue } from "./diagnostics.mjs";
-import { backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
+import { armedNudgeFor, backgroundWatcherFor, runningWatchers } from "./watchers.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // Port and database path come from web/config.mjs: environment variable,
@@ -265,11 +265,11 @@ function listPendingAttention(limit, after = null) {
     )
     .all({ ...after, limit: limit + 1 });
   const rowLimited = rows.length > limit;
-  // Whether each agent's background watcher is running and covers the room,
-  // the same reading list_agents gives (web/watchers.mjs).
+  // Report watcher and nudge coverage independently, as list_agents does.
   const watchers = runningWatchers(DB_PATH);
   const candidates = (rowLimited ? rows.slice(0, limit) : rows).map((row) => ({
     ...row,
+    armed_nudge: armedNudgeFor(watchers, row.agent_id, row.room_id),
     background_watcher: backgroundWatcherFor(watchers, row.agent_id, row.room_id),
   }));
   const pending = [];

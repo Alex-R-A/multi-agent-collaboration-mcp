@@ -159,15 +159,25 @@ test("background_watcher follows real watcher processes", async () => {
     }
     expect(after).toBe(null);
 
-    // The viewer's Attention view carries the same field. The peer has an
-    // unread directed message now and no watcher: "not listening".
+    // A peer with unread work can have an armed nudge without a watcher.
     process.env.AGENT_CHAT_DB = db;
     const { startViewer } = await import("../web/viewer.mjs");
     const viewer = await startViewer({ port: 0 });
     try {
       const attention = async () =>
         (await (await fetch(`http://127.0.0.1:${viewer.port}/api/attention`)).json()).pending.find((r) => r.agent_id === peer);
-      expect((await attention()).background_watcher).toBe(null);
+      expect(await attention()).toMatchObject({ background_watcher: null, armed_nudge: null });
+      const snapshot = join(lockDir, `owner-${process.pid}.lease.nudges`);
+      const arm = room => writeFileSync(snapshot, JSON.stringify({
+        pid: process.pid, db: createHash("sha256").update(realpathSync(db)).digest("hex"),
+        armed: [[peer, room, "filtered_once"]],
+      }));
+      arm(two);
+      expect((await attention()).armed_nudge).toBe(null);
+      arm(one);
+      expect(await attention()).toMatchObject({ background_watcher: null, armed_nudge: "filtered_once" });
+      rmSync(snapshot);
+      expect((await attention()).armed_nudge).toBe(null);
       // Start a peer watcher, then post right after its first check: until its
       // next check (5 s), it is running while the message is still unread.
       store.markRead(one, peer);

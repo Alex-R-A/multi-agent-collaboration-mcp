@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -1674,6 +1674,17 @@ test("directed-attention rendering distinguishes empty, partial, and failed stat
   expect(partial).toContain("Oldest #9, 2m ago");
   expect(partial).toContain("Client activity 3m ago\nNo watcher detected");
   expect(partial).not.toMatch(/\b(?:working|stalled|awake|finished)\b/i);
+  for (const [mode, label] of [
+    ["once", "One-time nudge armed"], ["filtered_once", "Filtered one-time nudge armed"],
+    ["recurring", "Recurring nudges armed"],
+  ]) {
+    pending.armed_nudge = mode;
+    renderAttention();
+    expect(flatten(el.rooms)).toContain("No watcher detected\n" + label);
+  }
+  pending.background_watcher = { mentions_only: true, all_rooms: false };
+  renderAttention();
+  expect(flatten(el.rooms)).toContain("Watcher for this room (mentions only)\nRecurring nudges armed");
   state.attentionSizeTrimmed = true;
   renderAttention();
   expect(flatten(el.rooms)).toContain(
@@ -1850,6 +1861,49 @@ test("other-tab membership refresh replaces controls bound to the old epoch", ()
   Function(...Object.keys(bindings), section('window.addEventListener("storage"', "let viewerInitialized"))(...Object.values(bindings));
   listener({ key: "joined" });
   expect(buttonEpoch).toBe(state.roomEpoch);
+});
+
+test("viewer explains incompatible context and recovers on a compatible retry", async () => {
+  const current = await (await fetch(base + "/api/context")).json();
+  const banner = { hidden: true };
+  const opened = [];
+  let context, message;
+  const init = compile("initializeViewer", "function checkViewerVersion(", "setInterval(() => {", {
+    document: { getElementById: () => banner },
+    viewerInitialized: false, initialization: null, databaseId: null, databaseKey: null, state: {},
+    requestJson: async () => context,
+    showPlaceholder: (title, hint) => { message = title + " " + hint; },
+    setDatabaseScope: id => opened.push(id),
+    loadSeen() {}, reloadIdentityState() {}, recoverPendingAllocation() {}, loadRooms() {}, resolveSavedRoom() {},
+  });
+  for (const [response, expected] of [
+    [{ database_id: null }, "Waiting for database."],
+    [{ ...current, viewer_api: 1 }, "Viewer version mismatch."],
+    [{ ...current, database_key: undefined }, "Could not verify the database."],
+    [{ ...current, database_key: "abc" }, "Could not verify the database."],
+  ]) {
+    context = response;
+    expect(await init()).toBe(false);
+    expect(message).toContain(expected);
+    if (context.database_id) expect(message).toMatch(/reload/i);
+    expect(opened).toEqual([]);
+  }
+  context = current;
+  expect(await init()).toBe(true);
+  expect(opened).toEqual([current.database_id]);
+  expect(banner.hidden).toBe(true);
+});
+
+test("a busy viewer port never implies the selected database is already served", async () => {
+  const path = join(directory, "other-port.db");
+  new ChatStore(path).close();
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../web/server.mjs", import.meta.url))], {
+    env: { ...process.env, AGENT_CHAT_DB: path, AGENT_CHAT_VIEWER_PORT: new URL(base).port },
+    encoding: "utf8", timeout: 5000,
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/different database.*AGENT_CHAT_VIEWER_PORT=0/);
+  expect((await (await fetch(base + "/api/context")).json()).database_key).toBe(databaseKey);
 });
 
 test("viewer context is stable across restart and distinct for a fresh database", async () => {
@@ -2049,11 +2103,10 @@ test("attention endpoint matches pendingDirected across pages without moving mar
       expect(page.pending.at(-1)).toMatchObject(page.next_after);
       after = page.next_after;
     }
-    // background_watcher is a viewer annotation from the watcher lock files
-    // (web/watchers.mjs), not part of the mirrored SQL; no watcher runs here.
-    expect(actual.every((entry) => entry.background_watcher === null)).toBe(true);
+    // This fixture has no notification snapshots or watcher locks.
+    expect(actual.every(row => row.background_watcher === null && row.armed_nudge === null)).toBe(true);
     const durable = (rows) =>
-      rows.map(({ idle_seconds: _idleSeconds, background_watcher: _watcher, ...entry }) => entry);
+      rows.map(({ idle_seconds: _idleSeconds, background_watcher: _watcher, armed_nudge: _nudge, ...entry }) => entry);
     expect(durable(actual)).toEqual(durable(expected));
     expect(membershipSnapshot()).toEqual(before);
 

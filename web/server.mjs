@@ -29,7 +29,7 @@ try {
   const busy = error && error.code === "EADDRINUSE";
   console.error(
     busy
-      ? `agent-chat viewer: port ${viewerPort()} is in use. If an Agent Chat MCP server is running, it is already serving the viewer there; otherwise set AGENT_CHAT_VIEWER_PORT.`
+      ? `agent-chat viewer: port ${viewerPort()} is in use. It may serve a different database or application. Set AGENT_CHAT_VIEWER_PORT=0 for a free port and use the URL printed at startup.`
       : `agent-chat viewer: ${(error && error.message) || error}`,
   );
   process.exit(1);
