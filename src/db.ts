@@ -1445,6 +1445,16 @@ export class ChatStore {
       if (name === "idx_claims_room_key" ? /WHERE shared_scope IS NULL$/i.test(sql) :
           !/\bWHERE\b/i.test(sql)) this.db.exec(`DROP INDEX "${name}"`);
     }
+    // Only replace our original trigger. Reopening an upgraded file leaves its schema alone.
+    const trigger = this.db.prepare(
+      "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='keep_deleted_catch_up'",
+    ).pluck().get() as string | undefined;
+    if (trigger?.replace(/\s+/g, " ") ===
+        "CREATE TRIGGER keep_deleted_catch_up BEFORE DELETE ON memberships BEGIN " +
+        "INSERT INTO deleted_catch_up(agent_id, operation_id) SELECT agent_id, operation_id FROM catch_up_replays " +
+        "WHERE agent_id=OLD.agent_id AND room_id=OLD.room_id; END") {
+      this.db.exec("DROP TRIGGER keep_deleted_catch_up");
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS database_identity (
         singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -1680,9 +1690,12 @@ export class ChatStore {
       );
       CREATE TRIGGER IF NOT EXISTS keep_deleted_catch_up BEFORE DELETE ON memberships
       BEGIN
+        -- A reader rolled back to 0.20 can leave the previous deleted operation
+        -- behind. Its latest outstanding read must still survive room deletion.
         INSERT INTO deleted_catch_up(agent_id, operation_id)
         SELECT agent_id, operation_id FROM catch_up_replays
-        WHERE agent_id=OLD.agent_id AND room_id=OLD.room_id;
+        WHERE agent_id=OLD.agent_id AND room_id=OLD.room_id
+        ON CONFLICT(agent_id) DO UPDATE SET operation_id=excluded.operation_id;
       END;
 
       -- One unacknowledged prune result per persona. Unlike catch_up replay,
@@ -5352,16 +5365,6 @@ export class ChatStore {
       this.requireLive(agentId);
       // Advancing reads require presence; read_history remains non-advancing.
       const from = this.requirePresent(roomId, agentId).last_read_seq;
-      const deleted = this.db.prepare("SELECT operation_id FROM deleted_catch_up WHERE agent_id=?")
-        .get(agentId) as { operation_id: string } | undefined;
-      if (deleted) {
-        if (!delivery || delivery.operationId === deleted.operation_id ||
-            delivery.acknowledgeOperationId !== deleted.operation_id) {
-          throw new Error(`catch_up operation ${JSON.stringify(deleted.operation_id)} is still unacknowledged. ` +
-            "Its room was deleted. Use a new operation_id with that ack_operation_id to read another room.");
-        }
-        this.db.prepare("DELETE FROM deleted_catch_up WHERE agent_id=?").run(agentId);
-      }
       const pending = this.db
         .prepare(
           `SELECT room_id, operation_id, request_key, result_json
@@ -5405,6 +5408,18 @@ export class ChatStore {
             "DELETE FROM catch_up_replays WHERE agent_id = ? AND operation_id = ?",
           )
           .run(agentId, pending.operation_id);
+      }
+      const deleted = this.db.prepare("SELECT operation_id FROM deleted_catch_up WHERE agent_id=?")
+        .get(agentId) as { operation_id: string } | undefined;
+      if (deleted) {
+        // A rollback to 0.20 can leave both records. The live replay came
+        // after the deletion. Only its acknowledgement can be due.
+        const latest = pending?.operation_id ?? deleted.operation_id;
+        if (delivery?.operationId === deleted.operation_id || delivery?.acknowledgeOperationId !== latest) {
+          throw new Error(`The room for catch_up operation ${JSON.stringify(deleted.operation_id)} was deleted. ` +
+            `Use a new operation_id with ack_operation_id ${JSON.stringify(latest)} to read another room.`);
+        }
+        this.db.prepare("DELETE FROM deleted_catch_up WHERE agent_id=?").run(agentId);
       }
       const priorityOnly = unreadSummary?.priorityOnly === true;
       // Captured under the same transaction snapshot as the filtered scan. Own

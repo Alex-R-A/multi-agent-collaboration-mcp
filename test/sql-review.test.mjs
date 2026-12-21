@@ -57,6 +57,61 @@ test("reopening replaces old indexes once and preserves messages, memberships an
   });
 });
 
+test.each([false, true])("a rolled-back reader can lose two rooms in succession (upgrade trigger: %s)", legacy => {
+  fixture(({ s, room, a, b, post, file }) => {
+    post(a);
+    s.catchUp(room, b, 10, undefined, 10000, null, undefined, { operationId: "latest", requestKey: "read" });
+    // The 0.20 reader creates the new replay without clearing the prior deleted room.
+    s.db.prepare("INSERT INTO deleted_catch_up VALUES (?, 'earlier')").run(b);
+    if (legacy) s.db.exec(`
+      DROP TRIGGER keep_deleted_catch_up;
+      CREATE TRIGGER keep_deleted_catch_up BEFORE DELETE ON memberships BEGIN
+        INSERT INTO deleted_catch_up(agent_id, operation_id)
+        SELECT agent_id, operation_id FROM catch_up_replays
+        WHERE agent_id=OLD.agent_id AND room_id=OLD.room_id;
+      END;
+    `);
+    s.close();
+    const next = new ChatStore(file);
+    let version;
+    try {
+      version = next.db.pragma("schema_version", { simple: true });
+      expect(next.getCursor(room, b).last_read_seq).toBe(1);
+      next.deleteRoom(room, a);
+      expect(next.db.prepare("SELECT * FROM deleted_catch_up").all()).toEqual([{ agent_id: b, operation_id: "latest" }]);
+      expect(next.db.prepare("SELECT * FROM catch_up_replays").all()).toEqual([]);
+      expect(next.db.pragma("foreign_key_check")).toEqual([]);
+    } finally { next.close(); }
+    const reopened = new ChatStore(file);
+    try {
+      expect(reopened.db.pragma("schema_version", { simple: true })).toBe(version);
+      const other = mkRoom(reopened, "another").id;
+      reopened.joinRoom(other, b);
+      const read = acknowledgeOperationId => reopened.catchUp(other, b, 10, undefined, 10000, null, undefined,
+        { operationId: "new", requestKey: "read", acknowledgeOperationId });
+      expect(() => read("earlier")).toThrow(/latest.*deleted/);
+      expect(read("latest").messages).toEqual([]);
+    } finally { reopened.close(); }
+  });
+});
+
+test("a read from 0.20 after room deletion is the only acknowledgement due on upgrade", () => {
+  fixture(({ s, room, a, b, post }) => {
+    const read = (operationId, acknowledgeOperationId) => s.catchUp(room, b, 10, undefined, 10000, null,
+      undefined, { operationId, requestKey: "implicit", acknowledgeOperationId });
+    post(a, "first");
+    const first = read("latest");
+    s.db.prepare("INSERT INTO deleted_catch_up VALUES (?, 'earlier')").run(b);
+    post(a, "next");
+    expect(() => read("new", "earlier")).toThrow(/latest.*unacknowledged/);
+    expect(() => read("earlier", "latest")).toThrow(/deleted/);
+    expect(read("latest")).toEqual(first);
+    expect(s.getCursor(room, b).last_read_seq).toBe(1);
+    expect(read("new", "latest").messages.map(m => m.content)).toEqual(["next"]);
+    expect(s.db.prepare("SELECT * FROM deleted_catch_up").all()).toEqual([]);
+  });
+});
+
 test("deleted-room catch-up loses content but an implicit retry cannot consume a different room", () => {
   fixture(({ s, room, a, b, post }) => {
     const read = (id, operationId, acknowledgeOperationId) => s.catchUp(id, b, 10, undefined,
