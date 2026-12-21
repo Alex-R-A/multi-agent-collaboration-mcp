@@ -298,6 +298,7 @@ function makeSendHarness(postJson) {
   const el = {
     composeText: { value: "First message", focus() {} },
     send: { disabled: false },
+    composer: {}, composeJoin: {}, composeBox: {}, composeIdent: {}, joinError: {},
     composeError: { textContent: "" },
     msgs: {}, older: {}, streamWrap: {}, pinned: {}, search: {}, searchBar: {},
     mobileRoom: {}, handoffDetails: {}, roomContext: {},
@@ -332,11 +333,37 @@ function makeSendHarness(postJson) {
     ...bindings,
     localStorage: { setItem() {} }, ROOM_KEY: "room",
     document: { body: { classList: { remove() {} } } },
-    renderRoomHead() {}, renderComposer() {}, renderRooms() {}, computeGap() {},
+    renderRoomHead() {}, renderRooms() {}, computeGap() {},
+    renderComposer: compile("renderComposer", "function renderComposer()", "function renderReplyTarget()", {
+      ...bindings, currentIdentity: () => ({ agent_id: agentId }), renderReplyTarget() {},
+    }),
     hidePlaceholder() {}, fetchMarker() {}, fetchRoomDetail() {},
   });
   return { state, el, reply, loads, sendMessage, openRoom, changeIdentity: (id) => { agentId = id; } };
 }
+
+test("an unconfirmed send warns only its author on returning to the room", async () => {
+  const response = deferred();
+  const h = makeSendHarness(() => response.promise);
+  const sending = h.sendMessage();
+  h.openRoom({ id: 2 });
+  response.reject(new Error("network interrupted"));
+  await sending;
+  expect(h.el.composeError.textContent).toBe("");
+  h.changeIdentity("human-other-1");
+  h.openRoom({ id: 1 });
+  expect(h.el.composeError.textContent).toBe("");
+  h.openRoom({ id: 2 });
+  h.changeIdentity("human-auditor-1");
+  h.openRoom({ id: 1 });
+  expect(h.el.composeError.textContent).toContain("Check the room");
+});
+
+test("a definitive rejection keeps the server response without a lost-send warning", async () => {
+  const h = makeSendHarness(async () => { throw Object.assign(new Error("join first"), { httpStatus: 400 }); });
+  await h.sendMessage();
+  expect(h.el.composeError.textContent).toBe("join first");
+});
 
 test.each([false, true])("a pending send returning to its room preserves edits=%s", async (edited) => {
   const response = deferred();
@@ -446,7 +473,7 @@ test.each([false, true])("an edited follow-up keeps the same reply target offscr
 });
 
 test("changing a browser name explains the membership change and can be cancelled before submission", () => {
-  const state = { current: { id: 1 }, changingIdentity: false };
+  const state = { current: { id: 1 }, changingIdentity: false, pendingSends: {} };
   const current = { agent_id: "human-alex-1", base_name: "alex" };
   const button = () => ({ addEventListener(event, fn) { this[event] = fn; }, focus() {}, select() {} });
   const el = {
@@ -2587,17 +2614,20 @@ test.each([false, true])("a lost committed HTTP response deduplicates after room
   const body = h.el.composeText.value;
   try {
     await h.sendMessage();
-    expect(h.el.composeError.textContent).not.toBe("");
+    expect(h.el.composeError.textContent).toMatch(/Check the room.*unchanged.*this tab.*duplicate/);
     expect(h.el.composeText.value).toBe(body);
     expect(store.db.prepare("SELECT COUNT(*) AS c FROM messages WHERE body = ?").get(body).c).toBe(1);
     const key = h.state.pendingSends[room].clientMessageId;
     if (revisit) {
       h.openRoom({ id: room + 1 });
+      expect(h.el.composeError.textContent).toBe("");
       h.openRoom({ id: room });
+      expect(h.el.composeError.textContent).toContain("Check the room");
       expect(h.el.composeText.value).toBe(body);
       expect(h.state.replyTo?.seq).toBe(parent.data.seq);
     }
     await h.sendMessage();
+    expect(h.el.composeError.textContent).toBe("");
     expect(h.el.composeText.value).toBe("");
     expect(store.db.prepare("SELECT COUNT(*) AS c FROM messages WHERE body = ?").get(body).c).toBe(1);
     const stored = store.db.prepare("SELECT reply_to_seq, client_message_id FROM messages WHERE body = ?").get(body);

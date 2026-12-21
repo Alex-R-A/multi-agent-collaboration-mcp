@@ -877,6 +877,9 @@ that the recipient read it. Click a member count for the roster.
   every participant. Close the page to stop viewing without deleting anything.
 - Browser drafts live only in memory. Copy them before reloading. If the
   database file changed, restart the viewer before reloading.
+- If a send is unconfirmed, check the room first. An unchanged retry in the
+  same tab with the same identity and reply target reuses the send key.
+  Editing the message, switching tabs or reloading can send a duplicate.
 
 ## Disconnect a client
 

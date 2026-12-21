@@ -3874,6 +3874,8 @@
         el.joinError.textContent = "";
         el.composeError.textContent = "";
         if (joined && !state.changingIdentity) {
+          const pending = state.pendingSends[state.current.id];
+          if (pending?.agentId === identity() && pending.warning) el.composeError.textContent = pending.warning;
           el.composeIdent.textContent = identity();
           el.composeIdent.title = identity();
           autosize();
@@ -4199,6 +4201,7 @@
         state.sending = true;
         el.send.disabled = true;
         el.composeError.textContent = "";
+        pending.warning = "";
         try {
           await postJson("/api/post", {
             room: room.id,
@@ -4242,7 +4245,11 @@
             }
             replyWithdrawn = withdrawMissingReply(room, replyTo);
           }
-          if (sameView(room, epoch) && !replyWithdrawn) {
+          if (!e?.httpStatus) {
+            pending.warning = "Send unconfirmed. Check the room first. Retry unchanged in this tab. " +
+              "Editing, reloading or switching tabs can cause a duplicate.";
+            if (sameRoom(room) && identity() === agentId) el.composeError.textContent = pending.warning;
+          } else if (sameView(room, epoch) && !replyWithdrawn) {
             el.composeError.textContent = e.message;
           }
         } finally {
