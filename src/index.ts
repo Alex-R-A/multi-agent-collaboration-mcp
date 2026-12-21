@@ -4142,7 +4142,7 @@ server.registerTool(
     description:
       "Export an inclusive seq range from a joined room without moving read markers. " +
       "Append each jsonl string verbatim, passing next unchanged until absent. A page can split a line. " +
-      "Bodies are stored text, including JSON, with UTC timestamps, replies and superseding posts. " +
+      "Includes stored text (even for JSON), UTC timestamps, reply targets, corrections, assignment actions and explicit check-ins. " +
       "Compare pruned_through_seq to the requested start on every page to detect gaps.",
     inputSchema: z.object({
       room: roomRef,

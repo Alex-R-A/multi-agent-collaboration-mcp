@@ -437,11 +437,27 @@ test("export preserves split JSONL, fixes the range, reports pruning and leaves 
     const rows = lines.trimEnd().split("\n").map(line => JSON.parse(line));
     expect(rows).toHaveLength(2);
     expect(rows[0].body === body).toBe(true);
-    expect(rows[1]).toMatchObject({ seq: 3, reply_to: 2, author: "peer", to: [agent],
+    expect(rows[0]).not.toHaveProperty("assignment");
+    expect(rows[1]).toMatchObject({ seq: 3, reply_to: 2, reply_to_agent: "peer", author: "peer", to: [agent],
       supersedes_seq: 1, format: "json", body: '{"n": 1.00}', created_at: expect.stringMatching(/Z$/) });
     expect(store.getCursor(room, agent).last_read_seq).toBe(0);
     await a("prune_messages", { expected_room: room, operation_id: "remove", keep_last: 1, force: true });
     expect((await a("export_room", { room })).pruned_through_seq).toBe(3);
+  });
+});
+
+test("export keeps assignment actions, explicit deadlines and the author of a pruned reply target", async () => {
+  await fixture(async ({ a, store, agent, room }) => {
+    const due = Math.floor(Date.now() / 1000) + 600;
+    const job = await a("post_message", {
+      assignment: "assign", content: "Check", to: ["peer"], check_in_unix: due,
+    });
+    store.postMessage(room, "peer", "Result", "text", null, job.seq, null, { assignment: "report" });
+    const rows = async () => (await a("export_room", { room })).jsonl.trimEnd().split("\n").map(line => JSON.parse(line));
+    const report = { reply_to: job.seq, reply_to_agent: agent, assignment: "report", check_in_unix: null };
+    expect(await rows()).toMatchObject([{ assignment: "assign", check_in_unix: due }, report]);
+    store.pruneMessages(room, agent, 1, true);
+    expect(await rows()).toMatchObject([report]);
   });
 });
 

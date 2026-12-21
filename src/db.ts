@@ -4386,6 +4386,8 @@ export class ChatStore {
         if (!row) throw new Error(`Missing export sequence ${seq}`);
         const prefix = offset ? "" : JSON.stringify({
           room_id: roomId, seq, author: row.agent_id, reply_to: row.reply_to_seq,
+          ...(row.reply_from != null ? { reply_to_agent: row.reply_from } : {}),
+          ...(row.assignment ? { assignment: row.assignment, check_in_unix: row.check_in_unix ?? null } : {}),
           created_at: new Date(row.created_unix * 1000).toISOString(),
           format: row.format, priority: !!row.priority,
           to: row.mentions ? JSON.parse(row.mentions) : [],

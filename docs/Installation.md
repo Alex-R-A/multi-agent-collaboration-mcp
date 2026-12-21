@@ -560,6 +560,9 @@ inside a body. The first page fixes the last sequence. Check
 
 Each line retains the original stored body as a string, including serialized
 JSON, with UTC time, author, recipients, reply and correction links.
+Replies include `reply_to_agent` when known, even after the parent was pruned.
+Assignment events include `assignment` and `check_in_unix`. A null check-in
+means the event supplied no deadline. An acknowledgement can still inherit one.
 Corrections and retractions remain alongside the originals while retained.
 Export leaves read markers unchanged.
 
