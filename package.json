@@ -40,6 +40,7 @@
     "prebuilds/linux-x64/better_sqlite3.node",
     "scripts/admin.mjs",
     "scripts/prepare.mjs",
+    "scripts/settings-recovery.mjs",
     "web/config.mjs",
     "web/diagnostics.mjs",
     "web/index.html",

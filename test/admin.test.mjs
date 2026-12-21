@@ -56,6 +56,52 @@ test("targeted setup leaves the default viewer enabled and preserves other regis
   expect(existsSync(database)).toBe(false);
 });
 
+test("Claude operations use the explicit profile and leave the default registration alone", () => {
+  const profile = join(home, "work profile");
+  const settings = join(profile, ".claude.json");
+  const env = { CLAUDE_CONFIG_DIR: profile };
+  const saved = '{"mcpServers":{"agent-chat":{"command":"keep"}}}';
+  writeFileSync(config, saved);
+  expect(run(["setup", "claude"], { CLAUDE_CONFIG_DIR: "relative" }, 2)).toContain("absolute path");
+  run(["setup", "claude"], env);
+  expect(JSON.parse(readFileSync(settings, "utf8")).mcpServers["agent-chat"].args).toEqual([original]);
+  new ChatStore(database).close();
+  expect(JSON.parse(run(["doctor", "claude"], env)).server).toBe(original);
+  run(["backup", "claude"], env);
+  const server = candidate();
+  run(["upgrade", "claude", "--server", server], env);
+  expect(JSON.parse(run(["doctor", "claude"], env)).server).toBe(server);
+  run(["rollback", "claude", "--server", original], env);
+  expect(JSON.parse(run(["doctor", "claude"], env)).server).toBe(original);
+  expect(readFileSync(config, "utf8")).toBe(saved);
+});
+
+test("blank DB values follow the client's home without masking conflicting paths", () => {
+  run(["setup", "claude"], { AGENT_CHAT_DB: "  " });
+  const settings = JSON.parse(readFileSync(config, "utf8"));
+  const env = settings.mcpServers["agent-chat"].env;
+  expect(env).not.toHaveProperty("AGENT_CHAT_DB");
+  const clientHome = join(home, "profile");
+  env[process.platform === "win32" ? "USERPROFILE" : "HOME"] = clientHome;
+  const clientDb = join(clientHome, ".agent-chat-mcp/chat.db");
+  new ChatStore(clientDb).close();
+  for (const value of ["", "  "]) {
+    env.AGENT_CHAT_DB = value;
+    writeFileSync(config, JSON.stringify(settings));
+    expect(JSON.parse(run(["doctor", "claude"], { AGENT_CHAT_DB: "" }))).toMatchObject({
+      database: clientDb, database_source: "default", viewer_enabled: true,
+    });
+    expect(run(["backup", "claude"])).toContain("Verified Agent Chat backup");
+    expect(run(["setup", "claude"], { AGENT_CHAT_DB: database }, 2)).toContain("Unset");
+  }
+  for (const value of [false, 0, "relative.db", " " + database]) {
+    env.AGENT_CHAT_DB = value;
+    writeFileSync(config, JSON.stringify(settings));
+    expect(run(["doctor", "claude"], {}, 2)).toContain("AGENT_CHAT_DB");
+  }
+  expect(existsSync(database)).toBe(false);
+});
+
 test("doctor and backup distinguish recovery files from a first launch", () => {
   const db = join(home, "missing.db");
   run(["setup", "claude"], { AGENT_CHAT_DB: db });
@@ -213,6 +259,32 @@ test("checks the actual startup settings but keeps backup available when the vie
 });
 
 const hasCodex = process.env.PATH?.split(delimiter).some(dir => existsSync(join(dir, process.platform === "win32" ? "codex.exe" : "codex")));
+test.each([
+  ["claude", "CLAUDE_CONFIG_DIR", ".claude.json"],
+  ["opencode", "XDG_CONFIG_HOME", ".config/opencode/opencode.jsonc"],
+  ["antigravity", "AGENT_CHAT_AGY_CONFIG", ".gemini/config/mcp_config.json"],
+  ...(hasCodex ? [["codex", "CODEX_HOME", ".codex/config.toml"]] : []),
+])("%s uses its default for an empty setting but rejects relative paths", (client, key, file) => {
+  const args = ["setup", client];
+  expect(run(args, { [key]: "relative" }, 2)).toContain("absolute path");
+  expect(existsSync(join(home, file))).toBe(false);
+  run(args, { [key]: "" });
+  expect(readFileSync(join(home, file), "utf8")).toContain("agent-chat");
+});
+
+test.skipIf(!hasCodex)("Codex setup works with a canonical temp directory and still rejects malformed TOML", () => {
+  const dir = join(home, ".codex");
+  mkdirSync(dir);
+  const path = join(dir, "config.toml");
+  const env = { TMPDIR: home, TMP: home, TEMP: home };
+  writeFileSync(path, "[broken");
+  expect(run(["setup", "codex"], env, 2)).toContain("could not verify");
+  expect(readFileSync(path, "utf8")).toBe("[broken");
+  writeFileSync(path, "# keep\n");
+  run(["setup", "codex"], env);
+  expect(readFileSync(path, "utf8")).toMatch(/^# keep\n\n\[mcp_servers\.agent-chat\]/);
+});
+
 test.skipIf(!hasCodex)("Codex upgrades a literal path without changing another server using that path", () => {
   const dir = join(home, ".codex");
   const path = join(dir, "config.toml");
@@ -225,6 +297,43 @@ test.skipIf(!hasCodex)("Codex upgrades a literal path without changing another s
   new ChatStore(database).close();
   run(["upgrade", "codex", "--server", original]);
   expect(readFileSync(path, "utf8")).toBe(header + JSON.stringify(original) + "]\n" + other);
+});
+
+test("repeat setup keeps a directory alias while explicit upgrade can pin the release", () => {
+  const link = join(home, "current");
+  symlinkSync(root, link, "junction");
+  const alias = join(link, "dist/index.js");
+  const before = JSON.stringify({ mcpServers: { "agent-chat": { command: process.execPath, args: [alias] } } });
+  writeFileSync(config, before);
+  expect(run(["setup", "claude"])).toContain("Already configured");
+  expect(readFileSync(config, "utf8")).toBe(before);
+  new ChatStore(database).close();
+  run(["upgrade", "claude", "--server", original]);
+  expect(JSON.parse(readFileSync(config, "utf8")).mcpServers["agent-chat"].args).toEqual([original]);
+});
+
+test("JSON upgrades preserve unrelated escaped paths and refuse ambiguous matches", () => {
+  const next = candidate();
+  const literal = JSON.stringify(original).replaceAll("/", "\\/").replace("index", "\\u0069ndex");
+  const entry = `{"command":${JSON.stringify(process.execPath)},"args":[${literal}]}`;
+  const before = `{"mcpServers":{"other":${entry},"agent-chat":${entry}}}`;
+  new ChatStore(database).close();
+  const upgrade = ["upgrade", "claude", "--server", next];
+  const ambiguous = before.replace('"agent-chat":{', `"agent-chat":{"note":${JSON.stringify(original)},`);
+  writeFileSync(config, ambiguous);
+  expect(run(upgrade, {}, 2)).toContain("Cannot isolate");
+  expect(readFileSync(config, "utf8")).toBe(ambiguous);
+  writeFileSync(config, before);
+  run(upgrade);
+  const changed = entry.replace(literal, () => JSON.stringify(next));
+  expect(readFileSync(config, "utf8")).toBe(`{"mcpServers":{"other":${entry},"agent-chat":${changed}}}`);
+  // A raw substring search would replace the suffix of NOTE instead.
+  const env = { NOTE: 'was "' + next };
+  writeFileSync(config, JSON.stringify({ mcpServers: { "agent-chat": { command: process.execPath, env, args: [next] } } }));
+  run(["rollback", "claude", "--server", original]);
+  expect(JSON.parse(readFileSync(config, "utf8")).mcpServers["agent-chat"]).toEqual({
+    command: process.execPath, env, args: [original],
+  });
 });
 
 test("global setup and upgrade leave matching project registrations untouched", () => {
@@ -432,22 +541,26 @@ test("setup does not overwrite custom launchers or a different application datab
   expect(existsSync(join(home, ".gemini/settings.json"))).toBe(false);
 });
 
-test.each([false, true])("setup identifies an interrupted update without replacing either file (linked: %s)", linked => {
-  const before = '{"important":true}';
-  writeFileSync(config, before);
+function interruptPublication(file, linked) {
   const hook = join(home, "interrupt.mjs");
   writeFileSync(hook, `
     import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const link = fs.linkSync;
     fs.linkSync = (from, to) => {
-      if (to !== ${JSON.stringify(config)}) return link(from, to);
+      if (to !== ${JSON.stringify(file)}) return link(from, to);
       if (${linked}) link(from, to);
       process.exit(78);
     };
     syncBuiltinESMExports();
   `);
-  run(["setup", "claude"], { NODE_OPTIONS: "--import=" + pathToFileURL(hook).href }, 78);
+  return { NODE_OPTIONS: "--import=" + pathToFileURL(hook).href };
+}
+
+test.each([false, true])("setup identifies an interrupted update without replacing either file (linked: %s)", linked => {
+  const before = '{"important":true}';
+  writeFileSync(config, before);
+  run(["setup", "claude"], interruptPublication(config, linked), 78);
   const folder = join(home, readdirSync(home).find(name => name.startsWith(".agent-chat-settings-")));
   const next = readFileSync(join(folder, "next"), "utf8");
   const failure = run(["setup", "claude"], {}, 2);
@@ -457,6 +570,40 @@ test.each([false, true])("setup identifies an interrupted update without replaci
   expect(readFileSync(join(folder, "next"), "utf8")).toBe(next);
   expect(existsSync(config)).toBe(linked);
   if (linked) expect(readFileSync(config, "utf8")).toBe(next);
+});
+
+test.each([["admin", false], ["refresh", false], ["refresh", true]])("both writers detect an interrupted Antigravity %s (linked: %s)", (writer, linked) => {
+  const file = join(home, "mcp_config.json");
+  const before = '{"mcpServers":{"other":{"command":"keep"}}}';
+  writeFileSync(file, before);
+  const env = { AGENT_CHAT_AGY_CONFIG: file };
+  const refresh = extra => spawnSync(process.execPath, [
+    join(root, "scripts/update-antigravity-config.mjs"), file, "agent-chat", process.execPath, original,
+  ], { encoding: "utf8", env: { ...env, ...extra } });
+  const setup = ["setup", "antigravity"];
+  const stop = interruptPublication(file, linked);
+  if (writer === "admin") run(setup, { ...env, ...stop }, 78);
+  else {
+    expect(refresh(stop).status).toBe(78);
+    // The refresh process exited. Exercise the retry after clearing its dead lock.
+    rmSync(file + ".agent-chat-refresh.lock");
+  }
+  const folder = join(home, readdirSync(home).find(name => name.startsWith(".agent-chat-settings-")));
+  const staged = writer === "admin" ? join(folder, "next") : join(home, readdirSync(home).find(n => n.endsWith(".tmp")));
+  const proposed = readFileSync(staged, "utf8");
+  expect(existsSync(file)).toBe(linked);
+  expect(run(setup, env, 2)).toContain(staged);
+  const retry = refresh();
+  expect(retry.status).toBe(1);
+  expect(retry.stderr).toContain(staged);
+  expect(existsSync(file)).toBe(linked);
+  if (linked) expect(readFileSync(file, "utf8")).toBe(proposed);
+  expect(readFileSync(join(folder, "previous"), "utf8")).toBe(before);
+  expect(readFileSync(staged, "utf8")).toBe(proposed);
+  // A completed backup or another file's temporary copy must not block setup.
+  rmSync(staged);
+  writeFileSync(join(home, ".other.json.agent-chat-123-example.tmp"), "{}");
+  expect(run(setup, env)).toContain(linked ? "Already configured" : "Configured antigravity");
 });
 
 test("a settings save during publication survives and the old settings are recoverable", () => {

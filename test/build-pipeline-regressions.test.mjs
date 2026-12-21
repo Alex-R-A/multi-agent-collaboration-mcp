@@ -115,7 +115,9 @@ test("npm lists individual runtime files and omits development scripts", () => {
     // A source checkout can run tests before building the Linux binaries.
     if (!file.startsWith("prebuilds/")) expect(lstatSync(join(ROOT, file)).isFile()).toBe(true);
   }
-  expect(files.filter(file => file.startsWith("scripts/")).sort()).toEqual(["scripts/admin.mjs", "scripts/prepare.mjs"]);
+  expect(files.filter(file => file.startsWith("scripts/")).sort()).toEqual([
+    "scripts/admin.mjs", "scripts/prepare.mjs", "scripts/settings-recovery.mjs",
+  ]);
   const native = ["x64", "arm64"].flatMap(arch => [
     "prebuilds/linux-" + arch + "/better_sqlite3.node",
     "prebuilds/linux-" + arch + "/better-sqlite3.version",

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
@@ -14,6 +14,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { checkLaunchArgs, configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
 import { openDatabase, requireNodeApi } from "../web/sqlite-native.mjs";
 import { checkDbFiles } from "../web/viewer.mjs";
+import { checkSettingsRecovery } from "./settings-recovery.mjs";
 
 const usage = `Usage:
   agent-chat-admin [--help | --version]
@@ -36,11 +37,11 @@ function check(valid, message) {
 }
 
 const paths = {
-  codex: join(process.env.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
-  claude: join(home, ".claude.json"),
-  antigravity: process.env.AGENT_CHAT_AGY_CONFIG ?? join(home, ".gemini/config/mcp_config.json"),
+  codex: join(process.env.CODEX_HOME || join(home, ".codex"), "config.toml"),
+  claude: join(process.env.CLAUDE_CONFIG_DIR || home, ".claude.json"),
+  antigravity: process.env.AGENT_CHAT_AGY_CONFIG || join(home, ".gemini/config/mcp_config.json"),
   gemini: join(home, ".gemini/settings.json"),
-  opencode: join(process.env.XDG_CONFIG_HOME ?? join(home, ".config"), "opencode/opencode.json"),
+  opencode: join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode/opencode.json"),
 };
 
 function settingsPath(client) {
@@ -61,8 +62,15 @@ function codexEntry(source) {
     const result = spawnSync("codex", ["mcp", "get", name, "--json"], {
       cwd: dir, env: { ...process.env, CODEX_HOME: dir }, encoding: "utf8", timeout: 15000,
     });
-    if (result.status === 1 && !result.stdout.trim() &&
-        result.stderr.trim() === "Error: No MCP server named 'agent-chat' found.") return undefined;
+    if (result.status === 1 && !result.stdout.trim()) {
+      // Codex can skip creating helper binaries in our disposable home.
+      // No other diagnostic should turn a failed lookup into a new registration.
+      const lines = result.stderr.trim().split(/\r?\n/);
+      const missing = lines.pop() === "Error: No MCP server named 'agent-chat' found.";
+      if (missing && (!lines.length || (lines.length === 1 &&
+        lines[0].startsWith("WARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOME resolves to ") &&
+        lines[0].includes(" under the system temporary directory ")))) return undefined;
+    }
     check(result.status === 0, "Codex could not verify config.toml. Check the Codex CLI and settings.");
     const parsed = JSON.parse(result.stdout);
     check(parsed.name === name && parsed.transport?.type === "stdio", "Expected a direct Codex stdio server.");
@@ -74,23 +82,7 @@ function registration(client) {
   const path = settingsPath(client);
   check(isAbsolute(path), "Settings must use an absolute path.");
   const before = stat(path);
-  // A stopped publish can leave the original parked in previous, or
-  // the new file still hard-linked to next. Completed backups have no next.
-  const parent = dirname(path);
-  if ((!before || before.nlink > 1) && stat(parent)) {
-    for (const dir of readdirSync(parent, { withFileTypes: true })) {
-      if (!dir.name.startsWith(".agent-chat-settings-") || !dir.isDirectory()) continue;
-      const folder = join(parent, dir.name);
-      const next = stat(join(folder, "next"));
-      if (!next?.isFile()) continue;
-      const previous = stat(join(folder, "previous"));
-      if (before ? next.dev !== before.dev || next.ino !== before.ino : !previous?.isFile()) continue;
-      throw new Error("Unfinished settings update near " + path +
-        ". Wait for any active setup to finish. If interrupted, inspect " + folder +
-        (previous ? " and compare previous with next" : " and compare next with the installed file") +
-        " before retrying. Settings unchanged.");
-    }
-  }
+  checkSettingsRecovery(path, before);
   check(!before || (before.isFile() && before.nlink === 1), "Expected a single regular settings file: " + path);
   const bytes = before ? readFileSync(path) : Buffer.alloc(0);
   const source = bytes.toString("utf8");
@@ -134,12 +126,16 @@ function registration(client) {
       typeof server === "string" && isAbsolute(server) && (env == null || object(env)),
       "Expected Node and an absolute server path. Custom launchers are unsupported.");
   }
-  check(!env?.AGENT_CHAT_DB || !process.env.AGENT_CHAT_DB || env.AGENT_CHAT_DB === process.env.AGENT_CHAT_DB,
+  const saved = env?.AGENT_CHAT_DB;
+  check(saved === undefined || typeof saved === "string", "AGENT_CHAT_DB must be a string in " + path);
+  const savedDb = saved?.trim() ? saved : undefined;
+  const shellDb = process.env.AGENT_CHAT_DB?.trim() ? process.env.AGENT_CHAT_DB : undefined;
+  check(!savedDb || !shellDb || savedDb === shellDb,
     "AGENT_CHAT_DB differs from the saved database. Verify the path and unset the override.");
-  const db = env?.AGENT_CHAT_DB ?? process.env.AGENT_CHAT_DB;
-  check(!server || db === undefined || env?.AGENT_CHAT_DB === db,
+  const db = savedDb ?? shellDb;
+  check(!server || db === undefined || savedDb === db,
     "This registration has no saved database override. Unset AGENT_CHAT_DB to inspect the default, or verify the client environment separately.");
-  check(db === undefined || (typeof db === "string" && isAbsolute(db) && db.trim() === db),
+  check(db === undefined || (isAbsolute(db) && db.trim() === db),
     "AGENT_CHAT_DB must be an absolute file path.");
   const environment = { ...process.env, ...env, AGENT_CHAT_DB: db };
   // The server's homedir() sees the client's environment. The admin process
@@ -200,10 +196,24 @@ function proposed(item, target) {
       }
     }
     const section = source.slice(start, end);
-    let token = JSON.stringify(server);
-    if (client === "codex" && !section.includes(token) && !server.includes("'")) token = "'" + server + "'";
-    check(section.split(token).length === 2, "Cannot isolate the old server path. Settings left unchanged.");
-    source = source.slice(0, start) + section.replace(token, () => JSON.stringify(target)) + source.slice(end);
+    const ambiguous = "Cannot isolate the old server path. Settings left unchanged.";
+    let token, offset;
+    if (client === "codex") {
+      token = JSON.stringify(server);
+      if (!section.includes(token) && !server.includes("'")) token = "'" + server + "'";
+      check(section.split(token).length === 2, ambiguous);
+      offset = section.indexOf(token);
+    } else {
+      // Equivalent JSON strings can use different slash and Unicode escapes.
+      for (const { 0: literal, index } of section.matchAll(/"(?:\\.|[^"\\])*"/g)) {
+        if (JSON.parse(literal) !== server) continue;
+        check(token === undefined, ambiguous);
+        token = literal;
+        offset = index;
+      }
+      check(token !== undefined, ambiguous);
+    }
+    source = source.slice(0, start + offset) + JSON.stringify(target) + source.slice(start + offset + token.length);
     if (local) entry.command[1] = target;
     else entry.args[0] = target;
   } else if (client === "codex") {
@@ -513,7 +523,10 @@ async function main() {
   const target = values.server ?? fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const build = release(target);
   check(!realpathSync(target).split(/[\\/]/).includes("_npx"), "Use a lasting installation outside the npx cache.");
-  if (server === target) {
+  // Repeat setup preserves directory aliases. An explicit upgrade can pin
+  // the registration to a different spelling of the same release.
+  if (server === target || (action === "setup" && server && stat(server)?.isFile() &&
+      realpathSync.native(server) === realpathSync.native(target))) {
     if (action === "setup" && !stat(database)) {
       checkNewDatabase(database);
       return console.log("Already configured. No database at " + database + ". First launch creates it. If you expected existing chat data, check the path before restarting.");

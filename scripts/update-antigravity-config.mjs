@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { basename, dirname, join, resolve } from "node:path";
+import { checkSettingsRecovery } from "./settings-recovery.mjs";
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_RENDERED_BYTES = 4 * 1024 * 1024;
@@ -142,6 +143,7 @@ function readSnapshot(path, includeSource) {
       hash: createHash("sha256").update(bytes).digest("hex"),
       dev: after.dev,
       ino: after.ino,
+      nlink: after.nlink,
       mode: after.mode & 0o777,
     };
   } finally {
@@ -351,6 +353,7 @@ function parseLosslessly(source, configPath) {
 
 function updateConfig(configPath, name, command, serverPath) {
   const snapshot = readSnapshot(configPath, true);
+  checkSettingsRecovery(configPath, snapshot.exists ? snapshot : undefined);
   const config = parseLosslessly(snapshot.source, configPath);
   if (!Object.hasOwn(config, "mcpServers")) {
     config.mcpServers = {};
