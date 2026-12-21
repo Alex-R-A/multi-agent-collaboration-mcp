@@ -27,6 +27,7 @@ const wake = () => nudgePeer(store, binding(sender), room, peer, seq);
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "agent-chat-terminal-"));
   vi.stubEnv("HOME", dir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
   store = new ChatStore(join(dir, "chat.db"));
   room = mkRoom(store, "test").id;
   sender = mkMember(store, room, "manager");
@@ -62,17 +63,17 @@ test("requires the bound original sender, a directed message and a pending reply
 });
 
 const onMac = test.runIf(process.platform === "darwin");
-function fixture() {
+function fixture(profile = join(dir, ".claude")) {
   const enable = store.path + ".allow-terminal-nudges";
   writeFileSync(enable, "", { mode: 0o600 });
   const pid = process.pid, parent = process.ppid, token = randomUUID();
   const base = join(dir, ".agent-chat-pollers");
   mkdirSync(base, { recursive: true });
-  mkdirSync(join(dir, ".claude", "sessions"), { recursive: true });
+  mkdirSync(join(profile, "sessions"), { recursive: true });
   const lease = join(base, "owner-" + pid + ".lease");
   writeFileSync(lease, JSON.stringify({ pid, token }), { mode: 0o600 });
   const start = "Thu Jan 1 01:01:01 2026";
-  const session = (fields = {}) => writeFileSync(join(dir, ".claude", "sessions", parent + ".json"),
+  const session = (fields = {}) => writeFileSync(join(profile, "sessions", parent + ".json"),
     JSON.stringify({ pid: parent, kind: "interactive", entrypoint: "cli", sessionId: "first", startedAt: 1,
       status: "idle", statusUpdatedAt: Date.now() - 31000, procStart: start, ...fields }));
   session();
@@ -121,6 +122,32 @@ function fixture() {
   });
   return { state, close, lease, session, enable, base, owner: { pid, token } };
 }
+
+onMac("Claude checks the recipient profile even when the poller and sender use another profile", async () => {
+  const custom = join(dir, "other profile");
+  vi.stubEnv("CLAUDE_CONFIG_DIR", custom);
+  const { state, session, owner, base, close } = fixture(custom);
+  expect(close).toBeTypeOf("function");
+  vi.stubEnv("CLAUDE_CONFIG_DIR", join(dir, "sender"));
+  await rememberPoller(store.path, binding(peer), owner);
+  expect(readdirSync(base).some(file => file.endsWith(".terminal.poller"))).toBe(true);
+  age();
+  session({ status: "busy" });
+  expect(await wake()).toBe("not_idle_or_changed");
+  expect(state.selected).toBe(false);
+  session();
+  expect(await wake()).toBe("submitted");
+  expect(state.sent).toHaveLength(2);
+  expect(state.sent[0]).not.toContain(custom);
+  close();
+});
+
+onMac.each(["relative", "missing"])("Claude skips a %s profile even with a matching default session", kind => {
+  vi.stubEnv("CLAUDE_CONFIG_DIR", kind === "relative" ? "profile" : join(dir, "missing"));
+  const { close, base } = fixture();
+  expect(close).toBeUndefined();
+  expect(readdirSync(base).some(file => file.endsWith(".terminal"))).toBe(false);
+});
 
 onMac("a shell-launched poller pins the Claude tty across re-arms without resetting attempts", async () => {
   const { state, owner, base, close } = fixture();

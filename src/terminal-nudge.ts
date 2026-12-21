@@ -5,7 +5,7 @@ import {
   renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { ChatStore, ExpectedBinding } from "./db.js";
@@ -38,8 +38,9 @@ function metadata(path: string, host = false) {
   }
 }
 
-function session(pid: number) {
-  const { data } = metadata(join(homedir(), ".claude", "sessions", pid + ".json"), true);
+function session(pid: number, profile = join(homedir(), ".claude")) {
+  if (typeof profile !== "string" || !isAbsolute(profile)) throw Error("invalid Claude profile");
+  const { data } = metadata(join(profile, "sessions", pid + ".json"), true);
   if (data.pid !== pid || data.kind !== "interactive" || data.entrypoint !== "cli" ||
       typeof data.sessionId !== "string" || !data.sessionId || !data.procStart ||
       !Number.isSafeInteger(data.startedAt)) throw Error("unrecognized session");
@@ -51,8 +52,10 @@ function route(db: string, peer: string, connection: string) {
     hash("sha256", JSON.stringify([db, peer, connection])) + ".terminal");
 }
 
-function fingerprint(token: string, pid: number, host: ReturnType<typeof session>) {
-  return hash("sha256", JSON.stringify([token, pid, host.procStart, host.startedAt, host.sessionId]));
+function fingerprint(token: string, pid: number, host: ReturnType<typeof session>, profile?: string) {
+  const fields = [token, pid, host.procStart, host.startedAt, host.sessionId];
+  if (profile) fields.push(profile);
+  return hash("sha256", JSON.stringify(fields));
 }
 
 function threadTag(token: string, thread: string) {
@@ -69,9 +72,11 @@ export function registerTerminal(db: string, binding: ExpectedBinding, token: st
     registration = { codex: true, queue: true, tag: threadTag(token, thread) };
   } else {
     const parent = process.ppid;
+    // Only the recipient selects the profile. Pollers and senders can have different settings.
+    const profile = process.env.CLAUDE_CONFIG_DIR || undefined;
     let host;
-    try { host = session(parent); } catch { return; }
-    registration = { parent, tag: fingerprint(token, parent, host) };
+    try { host = session(parent, profile); } catch { return; }
+    registration = { parent, profile, tag: fingerprint(token, parent, host, profile) };
   }
   writeFileSync(path, JSON.stringify({ pid: process.pid, ...registration }), { flag: "wx", mode: 0o600 });
   return () => {
@@ -177,7 +182,7 @@ export async function rememberPoller(db: string, binding: ExpectedBinding, owner
   if (!terminalEnabled(db)) return;
   const path = route(db, binding.agentId, binding.connectionId);
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
-  const { pid, parent, tag, codex } = metadata(path).data;
+  const { pid, parent, tag, codex, profile } = metadata(path).data;
   if (pid !== owner.pid || typeof tag !== "string") return;
   let tty;
   if (codex === true) {
@@ -187,8 +192,8 @@ export async function rememberPoller(db: string, binding: ExpectedBinding, owner
     if (!Number.isSafeInteger(parent) || parent <= 1) return;
     const fg = await foreground(pid, parent, process.ppid);
     if (!fg) return;
-    const host = session(parent);
-    if (tag !== fingerprint(owner.token, parent, host) ||
+    const host = session(parent, profile);
+    if (tag !== fingerprint(owner.token, parent, host, profile) ||
         fg.started !== host.procStart.trim().replace(/\s+/g, " ")) return;
     tty = fg.tty;
   }
@@ -302,7 +307,7 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
   try {
     if (!lstatSync(path, { throwIfNoEntry: false })) return "unavailable";
     const { data } = metadata(path);
-    const { pid, parent, tag } = data;
+    const { pid, parent, tag, profile } = data;
     if (!Number.isSafeInteger(pid) || pid <= 1 || typeof tag !== "string") return "unavailable";
     const proof = path + ".poller";
     if ((data.codex === true) !== codex) return "unavailable";
@@ -326,9 +331,9 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     const check = async () => {
       const fg = await foreground(pid, parent);
       if (!fg || !terminalEnabled(db)) return;
-      const host = session(parent);
+      const host = session(parent, profile);
       const token = liveToken(path, pid);
-      if (!token || tag !== fingerprint(token, parent, host) ||
+      if (!token || tag !== fingerprint(token, parent, host, profile) ||
           (lstatSync(proof, { throwIfNoEntry: false }) && metadata(proof).data !== observation(token, tag, fg.tty)) ||
           fg.started !== host.procStart.trim().replace(/\s+/g, " ") || host.status !== "idle" ||
           !(Date.now() - host.statusUpdatedAt >= 30000)) return;
