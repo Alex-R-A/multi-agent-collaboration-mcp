@@ -433,6 +433,12 @@ and reassess. To send unchanged, pass just `draft_id` and the refreshed
 The reply reports `revised_after_stale_read`. The room, recipients and other
 posting options stay fixed. A new crossing rejects the retry.
 
+When a correction returns a replacement draft, use the latest handle.
+The previous one expires. If the post used `client_message_id`, repeating
+the exact successful draft request can recover the acknowledgement while
+the message and its receipt remain. The server keeps the last 16 such
+receipts for up to one hour without retaining the body.
+
 Drafts stay in memory for up to one hour and expire on use, leaving the
 room, changing identity or stopping the process. The oldest drafts can be
 evicted when the process reaches 16 drafts or 20 MB of body data.

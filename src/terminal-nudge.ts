@@ -234,6 +234,7 @@ async function queueResult(path: string, id: number) {
       const { data } = metadata(path);
       if (data.last !== id) break;
       if (data.status === "queued") return "queued";
+      if (data.status === "expired_before_send") return "expired_before_send";
       if (data.status === "declined") return "not_idle_or_changed";
       if (data.status !== "pending" && data.status !== "sending") break;
     }
@@ -241,7 +242,8 @@ async function queueResult(path: string, id: number) {
   return "unconfirmed";
 }
 
-export function claimCodexNudge(store: ChatStore, binding: ExpectedBinding, token: string, thread: string) {
+export function claimCodexNudge(store: ChatStore, binding: ExpectedBinding, token: string, thread: string,
+  alreadyCovered?: (room: number, from: string, seq: number) => boolean) {
   const path = route(store.path, binding.agentId, binding.connectionId);
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
   const { data } = metadata(path);
@@ -253,7 +255,11 @@ export function claimCodexNudge(store: ChatStore, binding: ExpectedBinding, toke
   const pending = connectionId && Number.isSafeInteger(room) && room > 0 && Number.isSafeInteger(seq) && seq > 0
     ? store.peerNudgeTarget(room, { agentId: from, connectionId }, binding.agentId, seq) : undefined;
   const elapsed = Date.now() - data.at;
-  if (!pending || pending.id !== data.last || pending.connection_id !== binding.connectionId ||
+  if (elapsed >= REQUEST_MS) {
+    publish(path, { ...reserved, status: "expired_before_send" });
+    return;
+  }
+  if (!pending || alreadyCovered?.(room, from, seq) || pending.id !== data.last || pending.connection_id !== binding.connectionId ||
       !(pending.age >= 120) || !(elapsed >= 0 && elapsed < REQUEST_MS) || !terminalEnabled(store.path) ||
       liveToken(path, process.pid) !== token || !lstatSync(path + ".poller", { throwIfNoEntry: false }) ||
       metadata(path + ".poller").data !== observation(token, data.tag) ||
@@ -282,7 +288,12 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
   if (!(target.age >= 120)) return "too_soon";
   const path = route(db, peer, target.connection_id);
   // Two simultaneous managers must never focus different tabs during input.
-  const lock = join(dirname(path), "terminal-focus");
+  let codex = false;
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return "unavailable";
+    codex = metadata(path).data.codex === true;
+  } catch { return "verification_failed"; }
+  const lock = codex ? path + ".reserve" : join(dirname(path), "terminal-focus");
   try { mkdirSync(lock, { mode: 0o700 }); } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return "focus_busy";
     throw e;
@@ -294,17 +305,20 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     const { pid, parent, tag } = data;
     if (!Number.isSafeInteger(pid) || pid <= 1 || typeof tag !== "string") return "unavailable";
     const proof = path + ".poller";
-    if (data.last >= target.id) return "already_attempted";
-    if (Date.now() - data.at < 300000) return "cooldown";
+    if ((data.codex === true) !== codex) return "unavailable";
+    const expired = codex && data.status === "expired_before_send";
+    if ((expired ? data.previous : data.last) >= target.id) return "already_attempted";
+    if (!expired && Date.now() - data.at < 300000) return "cooldown";
     if (data.codex === true) {
       const token = liveToken(path, pid);
       if (!token || !lstatSync(proof, { throwIfNoEntry: false }) ||
           metadata(proof).data !== observation(token, tag)) return "unavailable";
       if (data.queue !== true) return "thread_only";
       if (listening(store, peer, room)) return "not_idle_or_changed";
-      publish(path, { ...data, last: target.id, at: Date.now(), status: "pending",
+      publish(path, { ...data, previous: expired ? data.previous : data.last,
+        last: target.id, at: Date.now(), status: "pending",
         request: { room, seq, from: sender.agentId } });
-      // Return the promise directly to release the focus lock before waiting.
+      // Release the per-recipient reservation lock before waiting.
       return queueResult(path, target.id);
     }
     if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";

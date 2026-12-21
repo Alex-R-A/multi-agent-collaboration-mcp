@@ -2859,7 +2859,7 @@ export class ChatStore {
    *  needs this for ids with NO membership row in the room: without it a
    *  retired nickname reads as `unknown`, which tells a poster the name was
    *  wrong when it was real and is simply finished. */
-  retiredIds(ids: string[]): Set<string> {
+  retiredIds(ids: readonly string[]): Set<string> {
     if (ids.length === 0) return new Set();
     if (ids.length > MAX_RECIPIENT_IDS) {
       throw new Error(`retired_ids accepts at most ${MAX_RECIPIENT_IDS} ids`);
@@ -4888,9 +4888,10 @@ export class ChatStore {
        JOIN memberships sm ON sm.room_id=g.room_id AND sm.agent_id=s.id AND sm.left_at IS NULL
        JOIN agents a ON a.id=? AND a.retired_at IS NULL AND a.connection_id IS NOT NULL
        JOIN memberships m ON m.room_id=g.room_id AND m.agent_id=a.id AND m.left_at IS NULL
-       WHERE g.room_id=? AND g.seq=? AND g.agent_id=? AND g.seq>m.last_read_seq
+       WHERE g.room_id=? AND g.seq=? AND g.agent_id=? AND (g.seq+0)>m.last_read_seq
          AND ${directedAt("g")}
-         AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.room_id=g.room_id
+         AND NOT EXISTS (SELECT 1 FROM messages r INDEXED BY idx_messages_directed_candidates
+           WHERE r.room_id=g.room_id AND (r.mentions IS NOT NULL OR r.reply_to_agent IS NOT NULL)
            AND r.seq>g.seq AND r.agent_id=a.id AND ${directedAt("r")})`,
     ).get(sender.connectionId, peer, room, seq, sender.agentId, peer, peer, sender.agentId, sender.agentId) as
       { id: number; connection_id: string; age: number } | undefined;
@@ -4933,10 +4934,11 @@ export class ChatStore {
            AND a.connection_id=? AND a.is_human=0`,
       ).get(roomId, agentId, connectionId) as { last_read_seq: number; latest: number } | undefined;
       if (!seat) return undefined;
+      const parentGone = replyTo !== undefined && !this.db.prepare(
+        "SELECT 1 FROM messages WHERE room_id=? AND seq=? AND agent_id=?",
+      ).get(roomId, replyTo, agentId);
       if (after === undefined) {
-        if (replyTo !== undefined && !this.db.prepare(
-          "SELECT 1 FROM messages WHERE room_id=? AND seq=? AND agent_id=?",
-        ).get(roomId, replyTo, agentId)) {
+        if (parentGone) {
           throw new Error("reply_to_seq must name your own retained post in this room.");
         }
         if (senders.length) {
@@ -4968,7 +4970,9 @@ export class ChatStore {
           ...(senders.length ? [JSON.stringify(senders)] : [])) as typeof matches;
         matches.push(...rows);
       }
-      return { ...seat, matches };
+      // Soft leave is reversible. Only terminal retirement rules out a future contribution.
+      const retired = after !== undefined && senders.length ? this.retiredIds(senders) : new Set<string>();
+      return { ...seat, matches, parentGone, retired };
     }).deferred();
   }
 

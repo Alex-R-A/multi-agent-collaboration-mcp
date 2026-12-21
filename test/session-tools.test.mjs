@@ -55,6 +55,14 @@ async function fixture(run, port) {
   }
 }
 
+test("failed identifications release their session slots without splitting concurrent calls", async () => {
+  await fixture(async ({ call, b }) => {
+    for (let i = 0; i < 256; i++) await call("bad" + i)("identify_persona", {}, /Invalid/);
+    const [, valid] = await Promise.all([b("identify_persona", {}, /Invalid/), b("identify_persona", tuple)]);
+    expect((await b("whoami")).agent_id).toBe(valid.agent_id);
+  });
+});
+
 test("shared stdio isolates equal models, model switches, waits, markers and shutdown", async () => {
   await fixture(async ({ a, b, call, agent, room, other, post, store, client }) => {
     const second = (await b("identify_persona", tuple)).agent_id;
@@ -195,6 +203,11 @@ test("require_present rejects the whole post and permits explicit corrections in
     expect(sent).toMatchObject({ posted: true, room_id: room, seq: 1, to: ["peer"], priority: true,
       recipients: [{ id: "peer", status: "idle" }], client_message_id: "task" });
     expect(store.getMessage(room, 1).content).toBe(args.content);
+    expect(await a("post_message", { draft_id, to: ["peer"] })).toMatchObject({
+      deduplicated: true, seq: 1, room_id: room, client_message_id: "task",
+    });
+    await a("post_message", { draft_id, to: ["peer"], content: "changed" }, /different arguments/);
+    expect(store.getMessage(room, 2)).toBeUndefined();
     await a("get_draft", { draft_id }, /unavailable/);
     store.leaveRoom(room, "peer");
     expect(await a("post_message", { ...args, room, to: ["peer"] })).toMatchObject({ deduplicated: true, seq: 1 });
@@ -261,8 +274,11 @@ test("guarded drafts recheck reply authors and preserve read guards across both 
     const replacement = mkMember(store, room, "target");
     const retry = { draft_id: missing.draft_id, to: [replacement] };
     await a("post_message", retry, /requires if_last_read_seq/);
-    expect((await a("post_message", { ...retry, ...guarded })).posted).toBe(false);
-    const sent = await a("post_message", { ...retry, ...guarded, reply_to_seq: null });
+    const next = await a("post_message", { ...retry, ...guarded });
+    expect(next.posted).toBe(false);
+    await a("post_message", { ...retry, ...guarded, reply_to_seq: null }, /unavailable/);
+    const sent = await a("post_message", { draft_id: next.draft_id, ...guarded, reply_to_seq: null });
+    await a("post_message", { draft_id: stale.draft_id, ...guarded }, /unavailable/);
     expect(sent).toMatchObject({ posted: true, to: [replacement], reply_to_seq: null, seq: 2 });
     expect(store.getMessage(room, 2).content).toEqual({ task: 1 });
   });

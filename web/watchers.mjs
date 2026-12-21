@@ -15,6 +15,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const LOCK_SCAN_MAX = 500;
+const overflow = new WeakMap();
 const LOCK_MAX_BYTES = 1024;
 // An owned watcher touches its lock at least every ~13 s (5 s owner checks,
 // plus at most a 6 s stale-owner grace and a 2 s busy wait). Older than this,
@@ -41,21 +42,35 @@ export function runningWatchers(dbPath) {
     const dbHash = createHash("sha256").update(real).digest("hex");
     const dir = join(dirname(real), ".agent-chat-pollers");
     const files = readdirSync(dir);
-    const names = files.filter(n => n.endsWith(".lock")).slice(0, LOCK_SCAN_MAX);
+    const locks = files.filter(n => n.endsWith(".lock"));
+    const names = locks.slice(0, LOCK_SCAN_MAX);
     // Separate cap so stale notification snapshots cannot hide a watcher.
     names.push(...files.filter(n => /^owner-\d+\.lease\.nudges$/.test(n)).slice(0, LOCK_SCAN_MAX));
-    for (const name of names) {
+    if (locks.length > LOCK_SCAN_MAX) {
+      // A generated poller has just four possible covering scopes. Check
+      // those names on demand even when stale files fill the scan budget.
+      const rest = new Set(locks.slice(LOCK_SCAN_MAX));
+      overflow.set(out, (agent, room) => {
+        for (const id of [room, null]) for (const mentions of [false, true]) {
+          const scope = JSON.stringify([real, agent, id, "owned", mentions]);
+          const key = createHash("sha256").update(scope).digest("hex") + ".lock";
+          if (rest.delete(key)) read(key);
+        }
+      });
+    }
+    for (const name of names) read(name);
+    function read(name) {
       try {
         const file = join(dir, name);
         const st = lstatSync(file);
         const nudges = name.endsWith(".nudges");
-        if (!st.isFile() || st.size > (nudges ? 65536 : LOCK_MAX_BYTES)) continue;
+        if (!st.isFile() || st.size > (nudges ? 65536 : LOCK_MAX_BYTES)) return;
         const age = Date.now() - st.mtimeMs;
-        if (age < -5000 || age > (nudges ? 15000 : LOCK_FRESH_MS)) continue;
+        if (age < -5000 || age > (nudges ? 15000 : LOCK_FRESH_MS)) return;
         const v = JSON.parse(readFileSync(file, "utf8"));
-        if (!v || v.db !== dbHash || !pidIsAlive(v.pid)) continue;
+        if (!v || v.db !== dbHash || !pidIsAlive(v.pid)) return;
         if (nudges) {
-          if (name !== `owner-${v.pid}.lease.nudges` || !Array.isArray(v.armed)) continue;
+          if (name !== `owner-${v.pid}.lease.nudges` || !Array.isArray(v.armed)) return;
           for (const [agent, room_id, mode] of v.armed) {
             if (typeof agent !== "string" || !Number.isSafeInteger(room_id) ||
                 !["once", "filtered_once", "recurring"].includes(mode)) continue;
@@ -63,9 +78,9 @@ export function runningWatchers(dbPath) {
             list.push({ room_id, nudge: mode });
             out.set(agent, list);
           }
-          continue;
+          return;
         }
-        if (v.owned !== true || typeof v.agent !== "string") continue;
+        if (v.owned !== true || typeof v.agent !== "string") return;
         const entry = {
           room_id: typeof v.room_id === "number" ? v.room_id : null,
           mentions_only: v.mentions_only === true,
@@ -88,6 +103,7 @@ export function armedNudgeFor(watchers, agentId, roomId) {
 /** The broadest running watcher of `agentId` covering `roomId`, or null: a
  *  full watcher before a mentions-only one, all rooms before one room. */
 export function backgroundWatcherFor(watchers, agentId, roomId) {
+  overflow.get(watchers)?.(agentId, roomId);
   const covering = (watchers.get(agentId) ?? []).filter(
     (w) => !w.nudge && (w.room_id === null || w.room_id === roomId),
   );

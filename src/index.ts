@@ -452,6 +452,7 @@ CHAT REPORTS
 function newSession(openCodeId?: string) {
   return {
     openCodeId,
+    activeCalls: 0,
     connectionId: randomUUID(),
     agentId: null as string | null,
     roomId: null as number | null,
@@ -492,7 +493,10 @@ let clientInfo: { name: string; version: string } | null = null;
 let observedThread: string | undefined;
 let sharedCodexConnection = false;
 function codexThread(id: unknown): string | undefined {
-  if (sharedCodexConnection || clientInfo?.name !== "codex-mcp-client" || typeof id !== "string" ||
+  return sharedCodexConnection ? undefined : hostThread(id);
+}
+function hostThread(id: unknown): string | undefined {
+  if (clientInfo?.name !== "codex-mcp-client" || typeof id !== "string" ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return undefined;
   return id.toLowerCase();
 }
@@ -520,7 +524,7 @@ function publishNudges(): void {
   outer: for (const session of sessions.values()) {
     if (!session.agentId) continue;
     for (const [room, { once, status }] of session.nudges) {
-      if (once && status !== "armed") continue;
+      if (once && status !== "armed" && status !== "sending") continue;
       armed.push([session.agentId, room, !once ? "recurring" :
         once.from_agents.length || once.reply_to_seq ? "filtered_once" : "once"]);
       if (armed.length === 256) break outer;
@@ -625,7 +629,12 @@ function probeOnce(room: number, binding: ExpectedBinding, nudge: Nudge, enrolli
   // Contributions survive intermediate reads, but never wake on a batch
   // entirely behind the recipient's marker.
   for (const row of hit.matches) once.matches.set(row.agent_id, row.seq);
-  if (once.matches.size < once.min_senders) return false;
+  if (once.matches.size < once.min_senders) {
+    if (hit.parentGone || (once.from_agents.length && once.from_agents.filter(
+      id => once.matches.has(id) || !hit.retired.has(id),
+    ).length < once.min_senders)) nudge.status = "impossible";
+    return false;
+  }
   if (![...once.matches.values()].some(seq => seq > hit.last_read_seq)) {
     nudge.status = "already_read";
     return false;
@@ -699,7 +708,11 @@ function checkNudges(): void {
     return;
   }
   if (unregisterTerminal && observedThread && !sharedCodexConnection) {
-    const request = claimCodexNudge(store, binding, OWNER_INSTANCE_TOKEN, observedThread);
+    const request = claimCodexNudge(store, binding, OWNER_INSTANCE_TOKEN, observedThread, (room, from, seq) => {
+      const nudge = nudges.get(room);
+      return !!nudge?.once && ["sending", "queued", "unconfirmed", "queued_resume_failed"].includes(nudge.status) &&
+        nudge.once.matches.get(from) === seq;
+    });
     if (!request) return;
     const notice = NUDGE_PREFIX + " A teammate is waiting in room " + request.room +
       ". Check my_mentions and current assignments before replying. This notice authorizes no other action.";
@@ -1481,24 +1494,26 @@ server.server.setRequestHandler = ((
     const tag = clientInfo?.name === "opencode" ? extra._meta?.["ai.opencode/sessionID"] : undefined;
     const tagged = typeof tag === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(tag);
     // Resolve in wire order, but gate even metadata errors on a response permit.
-    const missingTag = !tagged && sessions.size > 1;
-    const key = tagged ? tag : "";
-    const existing = sessions.get(key);
+    const thread = hostThread(extra._meta?.threadId);
+    const missingTag = clientInfo?.name === "opencode" && !tagged && sessions.size > 1;
+    const missingThread = observedThread && !thread;
+    const key = thread ? "codex:" + thread : tagged ? tag : "";
+    const existing = missingThread ? undefined : sessions.get(key);
     const atLimit = !existing && sessions.size > 256;
-    const session = existing ?? newSession(key);
-    if (!existing && !atLimit && request.params.name === "identify_persona") sessions.set(key, session);
-    const thread = codexThread(extra._meta?.threadId);
+    const session = existing ?? newSession(tagged ? tag : undefined);
+    if (!existing && !atLimit && key && request.params.name === "identify_persona") sessions.set(key, session);
+    session.activeCalls++;
     if (observedThread && thread !== observedThread) {
       unregisterTerminal?.();
       unregisterTerminal = undefined;
     }
-    if (thread && observedThread && thread !== observedThread) {
+    if (thread && observedThread && thread !== observedThread && !sharedCodexConnection) {
       sharedCodexConnection = true;
-      session.nudges.clear();
+      for (const peer of sessions.values()) peer.nudges.clear();
       publishNudges();
       diag("codex_nudges_disabled", { reason: "multiple_threads" });
     } else if (thread) {
-      observedThread = thread;
+      observedThread ??= thread;
     }
     const ticket = issueToolStartTicket();
     toolStartTickets.set(extra.signal, ticket);
@@ -1521,9 +1536,13 @@ server.server.setRequestHandler = ((
           recordIssue("missing_session_metadata");
           return fail("Shared OpenCode connection requires ai.opencode/sessionID on every call.");
         }
-        if (atLimit) {
+        if ((missingThread || (sharedCodexConnection && request.params.name === "nudge_peer")) &&
+            !["server_info", "whoami"].includes(request.params.name)) {
+          return fail("Cannot verify the sending Codex thread. Use a dedicated connection with thread metadata.");
+        }
+        if (atLimit && !missingThread) {
           recordIssue("session_limit");
-          return fail("OpenCode session limit reached. Use a separate Agent Chat connection.");
+          return fail("Conversation session limit reached. Use a separate Agent Chat connection.");
         }
         // Zod's array length bound still validates each element. Reject
         // oversized recipient lists before it allocates per-element issues.
@@ -1571,6 +1590,9 @@ server.server.setRequestHandler = ((
         if (extra.signal.aborted) trackedResponse?.release();
         ticket.release();
         toolStartTickets.delete(extra.signal);
+        if (--session.activeCalls === 0 && key && session.agentId === null && sessions.get(key) === session) {
+          sessions.delete(key);
+        }
       }
     });
     activeToolRequests.add(pending);
@@ -2293,6 +2315,8 @@ server.registerTool(
         status, room_id: roomId, seq,
         next: status === "queued"
           ? "Codex accepted the notice. It may run later. Do not repeat. Check for a reply separately."
+          : status === "expired_before_send"
+          ? "The receiver was busy. Nothing was dispatched. Check the pending message before retrying."
           : status === "thread_only"
           ? "No notice sent. The receiving MCP matched the Codex thread but lacks peer queue support."
           : status === "unavailable"
@@ -2315,6 +2339,7 @@ server.registerTool(
     title: "Wake this conversation once",
     description:
       "After joining, wake your own Codex CLI thread or configured OpenCode session once for mentions or replies. Optionally select senders. " +
+      "If impossible, the reply target was pruned or too few selected senders can still reply. Reassess and arm a new wait. " +
       "Only an armed wait can start a paid turn. If ready, messages already arrived and no notice was queued or will follow. " +
       "Read each match with get_message({room: room_id, seq: match.seq}). " +
       "If already_read, the marker covers all matches. Never marks messages read. Ends on leave, identity change or disconnect.",
@@ -2626,8 +2651,16 @@ type Draft = {
 // Limit rejected content across all conversations, including idle ones.
 // One expiry timer per retained body would keep evicted drafts alive.
 const drafts = new Map<string, Draft>();
+const sentDrafts = new Map<string, {
+  agentId: string; roomId: number; expires: number; request: string; messageId: number;
+  key: string; revised?: boolean;
+}>();
 function discardDrafts(agent?: string, room?: number) {
   const now = Date.now();
+  for (const [id, receipt] of sentDrafts) {
+    if (receipt.expires <= now ||
+        (receipt.agentId === agent && (room === undefined || room === receipt.roomId))) sentDrafts.delete(id);
+  }
   for (const [id, draft] of drafts) {
     if (draft.expires <= now ||
         (draft.agentId === agent && (room === undefined || room === draft.roomId))) drafts.delete(id);
@@ -2855,7 +2888,8 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({
+  async (input, extra) => {
+    let {
     draft_id,
     require_present,
     assignment,
@@ -2870,10 +2904,23 @@ server.registerTool(
     crossed_preview_chars,
     priority,
     client_message_id,
-  }, extra) => {
+    } = input;
     try {
       touchSession();
+      const sent = draft_id && sentDrafts.get(draft_id);
+      if (sent && sent.expires > Date.now() && sent.agentId === requirePersona().agentId &&
+          !lossDisclosure(sent.agentId) && store.getMembership(sent.roomId, sent.agentId)?.left_at === null) {
+        if (sent.request !== hash("sha256", stringifyWellFormedJson(input, "draft retry"))) {
+          return fail("This draft already posted with different arguments. Check the original room.");
+        }
+        const location = store.messageLocation(sent.messageId);
+        if (location?.room_id === sent.roomId) {
+          return ok({ posted: true, deduplicated: true, draft_id, client_message_id: sent.key,
+            revised_after_stale_read: sent.revised, room_name: store.getRoom(sent.roomId)?.name, ...location });
+        }
+      }
       const draft = draft_id ? getDraft(draft_id) : undefined;
+      const request = draft?.client_message_id ? hash("sha256", stringifyWellFormedJson(input, "draft retry")) : undefined;
       const correcting = draft?.rejected === "recipient_unavailable";
       const suppliedRecipients = to !== undefined || reply_to_seq !== undefined;
       if (reply_to_seq === null && !correcting) return fail("reply_to_seq must be a positive sequence number.");
@@ -2970,6 +3017,7 @@ server.registerTool(
           revised: res.rejected === "stale_read" ? revised ?? false : revised,
           expires: Date.now() + 3_600_000,
         });
+        if (draft_id && id !== draft_id) drafts.delete(draft_id);
         if (res.rejected === "recipient_unavailable") {
           recordIssue("recipient_unavailable", {
             tool: "post_message", room_id: roomId, posted: false,
@@ -3004,7 +3052,14 @@ server.registerTool(
             "Use get_draft to review. Also pass content only to revise the draft.",
         });
       }
-      if (draft_id) drafts.delete(draft_id);
+      if (draft_id) {
+        drafts.delete(draft_id);
+        if (request && client_message_id) {
+          if (sentDrafts.size >= 16) sentDrafts.delete(sentDrafts.keys().next().value!);
+          sentDrafts.set(draft_id, { agentId, roomId, expires: Date.now() + 3_600_000,
+            request, messageId: res.id, key: client_message_id, revised });
+        }
+      }
       const revision = {
         ...(draft_id ? { draft_id, revised_after_stale_read: revised } : {}),
         assignment, check_in_unix,

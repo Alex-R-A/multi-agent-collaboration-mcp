@@ -183,10 +183,38 @@ withQueue("another Codex conversation on the same connection disables future dis
   await fixture(async ({ room, once, raw, post, commands }) => {
     const arm = { action: "arm", operation_id: "same", room_id: room };
     expect((await once(arm)).status).toBe("armed");
-    await raw("whoami", {}, { threadId: randomUUID() });
+    const second = { threadId: randomUUID() };
+    const who = async meta => JSON.parse((await raw("whoami", {}, meta)).content[0].text);
+    const first = await who();
+    expect(await who(second)).toMatchObject({ bound: false, joined: false });
+    expect((await raw("post_message", { content: "wrong room" }, second)).isError).toBe(true);
+    expect((await raw("catch_up", { operation_id: "other" }, second)).isError).toBe(true);
+    expect((await raw("identify_persona", { brand: "test", model: "other", version: "2" }, second)).isError).not.toBe(true);
+    expect((await who(second)).agent_id).not.toBe(first.agent_id);
+    expect(await who()).toMatchObject({ agent_id: first.agent_id, joined: true });
+    expect(await who({})).toMatchObject({ bound: false });
     post("alice");
     expect((await raw("nudge_me_once", arm)).isError).toBe(true);
     await tick();
+    expect(commands()).toEqual([]);
+  });
+});
+
+withQueue("a pruned question or terminally lost quorum releases the room without waking", async () => {
+  await fixture(async ({ room, store, agent, post, once, commands }) => {
+    const parent = post(agent, ["alice"]);
+    const arm = { action: "arm", operation_id: "parent", reply_to_seq: parent };
+    expect((await once(arm)).status).toBe("armed");
+    post("carol", null);
+    store.pruneMessages(room, agent, 1, true);
+    await expect.poll(async () => (await once()).status, { timeout: 5000 }).toBe("impossible");
+    const two = { action: "arm", operation_id: "two", from_agents: ["alice", "bob"], min_senders: 2 };
+    expect((await once(two)).status).toBe("armed");
+    store.leaveRoom(room, "bob");
+    await tick();
+    expect((await once()).status).toBe("armed");
+    store.retireConnection({ agentId: "bob", connectionId: store.getPersona("bob").connection_id });
+    await expect.poll(async () => (await once()).status, { timeout: 5000 }).toBe("impossible");
     expect(commands()).toEqual([]);
   });
 });

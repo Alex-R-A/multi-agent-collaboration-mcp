@@ -269,7 +269,7 @@ onMac("a previous build's Codex registration stays thread_only", async () => {
   expect(readFileSync(path, "utf8")).toBe(legacy);
 });
 
-onMac.each(["read", "reply", "listener", "disabled", "expired", "lost proof"])(
+onMac.each(["read", "reply", "listener", "disabled", "expired", "lost proof", "covered"])(
   "Codex recipient rechecks the request before dispatch (%s)", async change => {
     const { base, owner, enable, close } = fixture();
     close();
@@ -284,6 +284,7 @@ onMac.each(["read", "reply", "listener", "disabled", "expired", "lost proof"])(
     listen();
     expect(await wake()).toBe("not_idle_or_changed");
     rmSync(lock);
+    mkdirSync(join(base, "terminal-focus"));
     const result = wake();
     if (change === "read") store.db.prepare("UPDATE memberships SET last_read_seq=? WHERE agent_id=?").run(seq, peer);
     if (change === "reply") post(peer, [sender], seq);
@@ -295,8 +296,17 @@ onMac.each(["read", "reply", "listener", "disabled", "expired", "lost proof"])(
       const data = JSON.parse(readFileSync(path, "utf8"));
       writeFileSync(path, JSON.stringify({ ...data, at: Date.now() - 60000 }));
     }
-    expect(claimCodexNudge(store, binding(peer), owner.token, thread)).toBeUndefined();
-    expect(await result).toBe("not_idle_or_changed");
+    expect(claimCodexNudge(store, binding(peer), owner.token, thread,
+      (at, from, number) => change === "covered" && at === room && from === sender && number === seq)).toBeUndefined();
+    expect(await result).toBe(change === "expired" ? "expired_before_send" : "not_idle_or_changed");
+    if (change === "expired") {
+      const retry = wake();
+      const request = claimCodexNudge(store, binding(peer), owner.token, thread);
+      expect(request?.room).toBe(room);
+      request.finish(true);
+      expect(await retry).toBe("queued");
+      expect(await wake()).toBe("already_attempted");
+    }
     expect(exec).not.toHaveBeenCalled();
   });
 

@@ -231,6 +231,11 @@ test("a long-running owned watcher keeps its lock fresh past the 30 s window", a
     const { runningWatchers, backgroundWatcherFor } = await import("../web/watchers.mjs");
     await sleep(38_000);
     expect(child.exitCode).toBe(null);
+    for (let i = 0; i < 500; i++) {
+      const stale = join(lockDir, i.toString(16).padStart(64, "0") + ".lock");
+      writeFileSync(stale, "{}");
+      utimesSync(stale, 1, 1);
+    }
     const w = backgroundWatcherFor(runningWatchers(db), me, room);
     expect(w).toMatchObject({ mentions_only: false, all_rooms: true });
     expect(w.running_for_seconds).toBeGreaterThanOrEqual(35);
