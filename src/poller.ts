@@ -42,7 +42,13 @@ type Args = {
   okIfRunning: boolean;
 };
 
-type Hit = { room_id: number; room_name: string; messages?: unknown[]; more_directed?: boolean };
+type Hit = {
+  room_id: number;
+  room_name: string;
+  messages?: unknown[];
+  more_directed?: boolean;
+  assignments?: NonNullable<ReturnType<typeof assignmentWake>>["assignments"];
+};
 
 const READ_ACK = "For each new mark_read or catch_up, use a fresh operation_id. " +
   "If that same tool last returned ack_required:true, pass its operation_id as ack_operation_id, even across rooms.";
@@ -247,7 +253,7 @@ const LOCK_METADATA_READ_ATTEMPTS = 5;
 const LOCK_METADATA_RETRY_DELAY_MS = 25;
 const MAX_PRIVATE_METADATA_BYTES = 1024;
 const OWNER_LEASE_MAX_AGE_MS = 15_000;
-const OWNER_LEASE_FUTURE_TOLERANCE_MS = 5_000;
+const FUTURE_TOLERANCE_MS = 5_000;
 
 type PrivateMetadata = {
   value: unknown;
@@ -347,7 +353,7 @@ function ownerState(owner: Owner): "alive" | "stale" | "dead" {
     const value = metadata.value as { pid?: unknown; token?: unknown };
     if (value.pid !== owner.pid || value.token !== owner.token) return "dead";
     const ageMs = Date.now() - metadata.mtimeMs;
-    if (ageMs < -OWNER_LEASE_FUTURE_TOLERANCE_MS) return "dead";
+    if (ageMs < -FUTURE_TOLERANCE_MS) return "dead";
     return ageMs <= OWNER_LEASE_MAX_AGE_MS ? "alive" : "stale";
   } catch {
     return "dead";
@@ -426,7 +432,7 @@ function acquireLock(path: string, token: string, about: LockDescription, okIfRu
         ) {
           owner = metadata.pid;
           const age = Date.now() - mtimeMs;
-          if (okIfRunning && age >= 0 && age <= 30_000 &&
+          if (okIfRunning && age >= -FUTURE_TOLERANCE_MS && age <= 30_000 &&
               Object.entries(about).every(([key, expected]) => metadata[key] === expected) &&
               typeof metadata.started_unix === "number" && Number.isSafeInteger(metadata.started_unix) &&
               metadata.started_unix > 0 && metadata.started_unix <= mtimeMs / 1000 + 1 &&
@@ -1142,7 +1148,10 @@ try {
             // whole room, which a directed-only reader must avoid.
             next: (args.assignmentSeqs
               ? "Inspect assignments. Fetch cut previews with get_message using room_id as room and latest_seq as seq. " +
-                "Catch up before decisions. Resolve exceptions and omit finished assignments from the next wait."
+                "Catch up before decisions. Resolve exceptions and omit finished assignments from the next wait." +
+                (hit.assignments?.some(row => row.action === "request_status" && row.attention === "missed_check_in")
+                  ? " For an overdue request_status, set a new future check_in_unix with another request_status or omit that seq and watch directed replies separately."
+                  : "")
               : args.includeMessages
               ? (hit.messages
                   ? "Read messages in order. content is stored text, including serialized JSON. "

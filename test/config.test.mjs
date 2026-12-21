@@ -182,6 +182,22 @@ test("MCP: watcher defaults, wait cap, and viewer come from config.json", async 
   }
 }, 30_000);
 
+test("MCP explains an invalid database directory before any logging problem", () => {
+  const c = withConfig({});
+  try {
+    const db = join(c.dir, "config.json", "chat.db");
+    const result = spawnSync(process.execPath, [SERVER], {
+      env: cleanEnv({ AGENT_CHAT_DB: db }), input: "", encoding: "utf8", timeout: 5000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr.split("\n")[0]).toContain("cannot read");
+    expect(result.stderr).not.toContain("throw new Error");
+    expect(existsSync(db)).toBe(false);
+  } finally {
+    rmSync(c.dir, { recursive: true, force: true });
+  }
+});
+
 test("MCP: a bad config.json stops startup with the key named, before the database is created", async () => {
   const c = withConfig({ watcher_interval_seconds: 1 });
   try {

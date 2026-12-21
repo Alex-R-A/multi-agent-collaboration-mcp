@@ -502,6 +502,42 @@ test("assignment waits ignore chatter and partial reports but surface decisions 
   });
 });
 
+test("only an expired status request can be renewed while waiting for two reports", async () => {
+  await fixture(async ({ a, b, room, store, env }) => {
+    const worker = (await b("identify_persona", tuple)).agent_id;
+    await b("join_room", { room });
+    const assign = async id => (await a("post_message", { assignment: "assign", content: "Check", to: [id] })).seq;
+    const first = await assign(worker), second = await assign("peer");
+    const due = Math.floor(Date.now() / 1000) + 600;
+    const request = { assignment: "request_status", reply_to_seq: first, to: [worker], content: "Update?" };
+    const renew = { ...request, check_in_unix: due + 60, client_message_id: "renew" };
+    await a("post_message", { ...request, check_in_unix: due });
+    await a("post_message", renew, /Invalid assignment.*missed_check_in.*future check_in_unix/);
+    store.db.prepare("UPDATE assignment_events SET check_in_unix = unixepoch() WHERE action = 'request_status'").run();
+    store.postMessage(room, "peer", "Ready", "text", null, second, null, { assignment: "report" });
+    const wait = async () => {
+      const { poller_launch: cmd } = await a("get_watcher_command", {
+        room, timeout: 1, assignment_seqs: [first, second], all_reports: true,
+      });
+      const r = spawnSync(cmd.command, cmd.args, { env, encoding: "utf8", timeout: 4000 });
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout);
+    };
+    expect(await wait()).toMatchObject({ event: "attention", next: expect.stringContaining("request_status"),
+      assignments: [{ worker, attention: "missed_check_in" }] });
+    await a("post_message", request, /Invalid assignment/);
+    await a("post_message", { ...request, check_in_unix: 1 }, /future/);
+    const renewed = await a("post_message", renew);
+    expect(await a("post_message", renew)).toMatchObject({ deduplicated: true, seq: renewed.seq });
+    await a("post_message", { ...request, check_in_unix: due + 120 }, /Invalid assignment/);
+    expect(await wait()).toMatchObject({ timed_out: true });
+    await b("post_message", { assignment: "status", reply_to_seq: first, content: "Testing" });
+    expect(await wait()).toMatchObject({ assignments: [{ worker, attention: "status_received" }] });
+    await b("post_message", { assignment: "report", reply_to_seq: first, content: "Done" });
+    expect(await wait()).toMatchObject({ event: "all_reports", assignments: [{ worker }, { worker: "peer" }] });
+  });
+});
+
 test("assignment check-ins, membership changes and replacement identities remain distinct", async () => {
   await fixture(async ({ a, b, room, agent, env, store, call, other }) => {
     const worker = (await b("identify_persona", tuple)).agent_id;
@@ -532,7 +568,7 @@ test("assignment check-ins, membership changes and replacement identities remain
     expect((await c("list_assignments")).assignments).toEqual([]);
     expect((await c("list_assignments", { room })).assignments[0]).toMatchObject({ worker, manager: agent });
     expect((await c("needs_my_attention", { room })).assignments).toEqual([]);
-    await c("post_message", progress, /No assignment/);
+    await c("post_message", progress, /No assignment.*list_assignments with room.*new assignment/);
     await a("join_room", { room: other });
     store.joinRoom(other, "peer");
     await a("post_message", { assignment: "assign", content: "Second", to: ["peer"] });
@@ -698,6 +734,12 @@ test("existing watcher only counts as success by explicit opt-in", async () => {
       expect(run({ ...original, args: [...original.args, "--ok-if-running=1"] }).status).toBe(2);
       const dir = join(env.HOME, ".agent-chat-pollers");
       const file = join(dir, readdirSync(dir).find(f => f.endsWith(".lock")));
+      const slightSkew = new Date(Date.now() + 2_500);
+      utimesSync(file, slightSkew, slightSkew);
+      expect(JSON.parse(run(ok.poller_launch).stdout)).toMatchObject({ already_watching: true, pid: child.pid });
+      const tooFarAhead = new Date(Date.now() + 10_000);
+      utimesSync(file, tooFarAhead, tooFarAhead);
+      expect(run(ok.poller_launch).status).toBe(2);
       const old = new Date(Date.now() - 60_000);
       utimesSync(file, old, old);
       expect(run(ok.poller_launch).status).toBe(2);

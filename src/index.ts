@@ -228,8 +228,10 @@ const CONFIG = (() => {
   try {
     return loadConfig(process.env);
   } catch (error) {
+    // Lead with the configuration problem even if the same path prevents logging.
+    process.stderr.write(`multi-agent-collaboration-mcp: ${asMessage(error)}\n`);
     writeIssue(resolveDbPath(), "mcp", "config_failed", { code: issueCode(error) });
-    throw error;
+    process.exit(1);
   }
 })();
 const WAIT_CAP_SECONDS = CONFIG.maxWaitSeconds;
@@ -2755,6 +2757,7 @@ server.registerTool(
         "assign: one present worker in to. For all other actions reply_to_seq must be the original assignment seq. " +
         "Worker: acknowledge, progress, blocked (needs decision), status (answer request_status), report (ready for review). " +
         "Manager: include worker in to for request_status, decision (resume blocked work or request revisions), accept (close report), cancel. " +
+        "Repeat a pending request_status only after its check-in expires and with a new future check_in_unix. " +
         "Use content for the actual instructions, question, status or evidence. Omit for ordinary chat.",
       ),
       check_in_unix: z.number().int().positive().optional().describe(

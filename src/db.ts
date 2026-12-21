@@ -3547,7 +3547,8 @@ export class ChatStore {
     } else {
       if (!reply) throw new Error("Use reply_to_seq with the original assignment seq.");
       const [job] = assignmentRows(this.db, agent, { room, seqs: [reply], includeClosed: true });
-      if (!job) throw new Error("No assignment for you at this reply_to_seq. Use list_assignments.");
+      if (!job) throw new Error("No assignment for you at this reply_to_seq. Use list_assignments with room " +
+        "to check the original seq and participants. If your nickname changed, ask the manager for a new assignment.");
       root = job.assignment_id;
       if (job.action === "accept" || job.action === "cancel") throw new Error("Assignment is closed.");
       const manager = agent === job.manager;
@@ -3560,13 +3561,17 @@ export class ChatStore {
       const allowed = manager
         ? action === "cancel" || (action === "accept" && job.action === "report")
           || (action === "decision" && pendingDecision)
-          || (action === "request_status" && !pendingDecision && !requested)
+          || (action === "request_status" && !pendingDecision &&
+            (!requested || (job.attention === "missed_check_in" && checkIn !== undefined)))
         : !pendingDecision && (
           action === "report" || action === "blocked" || (action === "status" && requested)
           || (action === "progress" && !requested) || (action === "acknowledge" && job.action === "assign")
         );
       if (!allowed) {
-        throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. Use list_assignments.`);
+        const hint = manager && requested && action === "request_status"
+          ? "Renew only after missed_check_in with a new future check_in_unix."
+          : "Use list_assignments.";
+        throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. ${hint}`);
       }
     }
     this.db.prepare(`INSERT INTO assignment_events(message_id, assignment_id, action, check_in_unix)

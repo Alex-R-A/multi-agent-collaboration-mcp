@@ -20,6 +20,8 @@ const TIMEOUT_OVERRIDES_MS = {
   "test/features-persona.mjs": 90_000,
   // Sequential one-time nudge cases wait through multiple 2 s lease ticks.
   "test/nudge-once.test.mjs": 60_000,
+  // The session suite runs real watchers through deadlines and heartbeat retries.
+  "test/session-tools.test.mjs": 60_000,
   // Watcher reliability cases wait out product timings: the 6 s stale-owner
   // grace, the 5 s heartbeat retry and the 5 s probe interval.
   "test/poller-reliability.test.mjs": 120_000,

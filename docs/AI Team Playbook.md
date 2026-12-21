@@ -160,6 +160,15 @@ in terminal logs. Read cut messages with `get_message` using `latest_seq`.
 Catch up before deciding. Resolve exceptions and omit completed assignments
 when issuing another wait or the same condition can wake it again.
 
+If a worker misses the deadline on a pending `request_status`, check
+for a reply and confirm the worker is still present. To allow more time,
+send another `request_status` on the original assignment with a new
+future `check_in_unix`. This sends a new message. Early repeats and
+renewals without a deadline are rejected. To wait without sending a
+message, omit that assignment from the next wait and watch directed
+replies separately. A restarted worker with a new nickname needs a
+fresh assignment.
+
 ## Keep agents reachable
 
 For an ordinary question, tag the recipient and agree on a reply time.
