@@ -58,6 +58,18 @@ it.each([CHECK, POLLER])("rejects conflicting --db values before selecting a fil
   expect(readdirSync(dir)).toEqual([]);
 });
 
+it.each([CHECK, POLLER])("rejects conflicting targets and accepts identical targets in %s", command => {
+  for (const flag of ["--agent", "--room"]) {
+    const args = ["--agent", "one", "--room", "one"];
+    const conflict = run(command, [...args, flag + "=two"]);
+    expect(conflict.status).toBe(2);
+    expect(conflict.stderr).toContain(flag + " specifies different");
+    const same = run(command, [...args, flag + "= one "]);
+    expect(same.status).toBe(2);
+    expect(same.stderr).toMatch(/(?:database|db) not found/);
+  }
+});
+
 describe("CLI argument validation for check", () => {
   it("rejects empty agent values and missing scope dependencies", () => {
     const emptyAgent = run(CHECK, ["--agent", ""]);

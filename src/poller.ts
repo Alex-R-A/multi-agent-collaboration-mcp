@@ -143,9 +143,15 @@ function parseArgs(argv: string[]): Args {
       return value.trim();
     };
 
-    if (flag === "--agent") agent = take();
-    else if (flag === "--room") room = take();
-    else if (flag === "--owner-pid") {
+    if (flag === "--agent") {
+      const value = take();
+      if (agent && agent !== value) argumentError("--agent specifies different agents");
+      agent = value;
+    } else if (flag === "--room") {
+      const value = take();
+      if (room && room !== value) argumentError("--room specifies different rooms");
+      room = value;
+    } else if (flag === "--owner-pid") {
       ownerPid = parseInteger(take(), flag, 1, 2_147_483_647);
     }
     else if (flag === "--owner-token") {

@@ -88,9 +88,13 @@ function parseArgs(argv: string[]): Args {
       if (inline !== undefined) fail("--mentions-only takes no value");
       out.mentionsOnly = true;
     } else if (a === "--room") {
-      out.room = take(a);
+      const value = take(a);
+      if (out.room && out.room !== value) fail("--room specifies different rooms");
+      out.room = value;
     } else if (a === "--agent") {
-      out.agent = take(a);
+      const value = take(a);
+      if (out.agent && out.agent !== value) fail("--agent specifies different agents");
+      out.agent = value;
     } else if (a === "--since") {
       const v = take(a);
       // Digits only: Number() would also admit "0x10" and "1e3".
