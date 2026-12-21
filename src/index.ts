@@ -55,6 +55,7 @@ import {
 import {
   DEFAULT_MAX_WAIT_SECONDS,
   HARD_MAX_WAIT_SECONDS,
+  checkLaunchArgs,
   loadConfig,
   resolveDbPath,
 } from "../web/config.mjs";
@@ -207,6 +208,10 @@ function pollerLaunch(
  * explicit deployment choice, bounded by a small hard ceiling. */
 const DEFAULT_WAIT_CAP_SECONDS = DEFAULT_MAX_WAIT_SECONDS;
 const HARD_WAIT_CAP_SECONDS = HARD_MAX_WAIT_SECONDS;
+checkLaunchArgs(`Usage: multi-agent-collaboration-mcp [--help | --version]
+Start the Agent Chat stdio server from your MCP client with no arguments.
+Use agent-chat-admin setup CLIENT to register a local installation.
+Set AGENT_CHAT_DB to select a database. Use agent-chat-web for the browser.`);
 // Machine-wide settings: environment variable, then config.json beside the
 // database, then built-in defaults (web/config.mjs). Read once, here, before
 // the database opens, so a bad value fails without touching production state.

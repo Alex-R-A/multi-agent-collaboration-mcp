@@ -18,6 +18,8 @@ const TIMEOUT_OVERRIDES_MS = {
   // Sequential CLI invocations include real backup and stdio release probes.
   "test/admin.test.mjs": 60_000,
   "test/features-persona.mjs": 90_000,
+  // Sequential one-time nudge cases wait through multiple 2 s lease ticks.
+  "test/nudge-once.test.mjs": 60_000,
   // Watcher reliability cases wait out product timings: the 6 s stale-owner
   // grace, the 5 s heartbeat retry and the 5 s probe interval.
   "test/poller-reliability.test.mjs": 120_000,

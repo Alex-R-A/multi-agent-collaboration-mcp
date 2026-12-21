@@ -11,13 +11,28 @@
 //
 // Plain ESM (no build step) so the viewer can import it without the
 // TypeScript build; the MCP server imports the same file.
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 export const DEFAULT_VIEWER_PORT = 47821;
 export const DEFAULT_MAX_WAIT_SECONDS = 25;
 export const HARD_MAX_WAIT_SECONDS = 120;
+
+// Called only by the five CLI entry points. The servers take no runtime
+// arguments. Admin, check and poller have their own argument parsers.
+export function checkLaunchArgs(serverUsage) {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--version") {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    writeFileSync(1, pkg.version + "\n");
+    process.exit(0);
+  }
+  if (!serverUsage || !args.length) return;
+  const help = args.length === 1 && ["-h", "--help"].includes(args[0]);
+  writeFileSync(help ? 1 : 2, (help ? "" : "Unsupported arguments. ") + serverUsage + "\n");
+  process.exit(help ? 0 : 2);
+}
 
 // Same resolution as the MCP store (kept in sync deliberately: the viewer
 // cannot import the TypeScript build). Absolute always.

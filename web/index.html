@@ -1139,6 +1139,11 @@
         border-color: var(--line);
         font-size: 13px;
       }
+      #join-hint {
+        flex-basis: 100%;
+        font-size: 12px;
+        color: var(--text-dim);
+      }
       .btn-accent {
         display: inline-flex;
         align-items: center;
@@ -1471,14 +1476,16 @@
             <div id="compose-join" class="compose-row" hidden>
               <input
                 id="join-name"
-                placeholder="Your name"
+                placeholder="Name, e.g. sam-lee"
                 aria-label="Your name"
+                aria-describedby="join-hint"
                 maxlength="177"
                 autocomplete="off"
                 spellcheck="false"
               />
               <button id="join-btn" class="btn-accent">Join room</button>
               <button id="join-change-btn" class="linkish" hidden>Change name</button>
+              <span id="join-hint" hidden></span>
               <span id="join-error" role="alert"></span>
             </div>
             <div id="compose-box" hidden>
@@ -1574,7 +1581,7 @@
         "pinned", "pinned-preview", "pinned-body",
         "handoff", "handoff-details", "handoff-preview", "handoff-info", "handoff-open",
         "banner", "stream-wrap", "stream", "older", "markall", "msgs", "jump", "placeholder",
-        "composer", "compose-join", "join-name", "join-btn", "join-change-btn", "join-error",
+        "composer", "compose-join", "join-name", "join-btn", "join-change-btn", "join-hint", "join-error",
         "compose-box", "reply-target", "reply-label", "cancel-reply", "compose-text", "send", "compose-ident",
         "ident-btn", "leave-btn", "compose-error",
         "search", "search-bar", "search-info", "search-back", "results",
@@ -2454,15 +2461,12 @@
             // cadence. The generation prevents an older response from
             // restoring stale pinned or handoff data after a newer refresh.
             void fetchRoomDetail(state.current, state.roomEpoch);
-          } else if (
-            state.rooms.length &&
-            el.placeholder.hidden === false &&
-            !stickyPlaceholder
-          ) {
-            // Recovered from "Loading..."/error with no room selected.
+          } else if (!data.error && !el.placeholder.hidden && !stickyPlaceholder) {
             showPlaceholder(
-              "Choose a room",
-              "Open Rooms to follow a conversation. A dot marks activity you haven't seen.",
+              state.rooms.length ? "Choose a room" : "No rooms yet",
+              state.rooms.length
+                ? "Open Rooms to follow a conversation. A dot marks activity you haven't seen."
+                : "Ask an agent to create a room. Reload to see it immediately or wait for the next refresh.",
             );
           }
           renderRooms();
@@ -3869,8 +3873,13 @@
           autosize();
         } else {
           el.joinName.hidden = !allocationMode;
-          el.joinChangeBtn.hidden = allocationMode || !current;
+          el.joinChangeBtn.hidden = !current;
+          el.joinChangeBtn.textContent = state.changingIdentity ? "Cancel" : "Change name";
+          el.joinHint.hidden = !allocationMode;
           if (allocationMode) {
+            el.joinHint.textContent = current
+              ? "A different name creates a new identity here and leaves your other rooms. Old posts keep the previous name."
+              : "Use letters A-Z, numbers, dots, dashes or underscores. No spaces.";
             if (!el.joinName.value && current) {
               el.joinName.value = current.base_name;
             }
@@ -3927,6 +3936,7 @@
         const changingFrom = state.changingFrom;
         const previousUiIdentity = identity();
         el.joinBtn.disabled = true;
+        el.joinChangeBtn.disabled = true;
         const epoch = state.roomEpoch;
         try {
           const { j, saved, newIdentity } = await withMembershipLock(async () => {
@@ -4013,7 +4023,7 @@
               }
             } else {
               if (!requestedBase) {
-                throw new Error("enter a base name first");
+                throw new Error("Enter a name, for example sam-lee.");
               }
               const previousAgentId = current?.agent_id || null;
               const pending = {
@@ -4087,9 +4097,12 @@
             computeGap();
             fetchMarker();
           }
-          if (sameView(room, epoch)) el.joinError.textContent = e.message;
+          if (sameView(room, epoch)) {
+            el.joinError.textContent = e.message.replace(/^base_name /, "Your name ");
+          }
         } finally {
           el.joinBtn.disabled = false;
+          el.joinChangeBtn.disabled = false;
         }
       }
 
@@ -4694,12 +4707,21 @@
 
       el.joinBtn.addEventListener("click", joinCurrent);
       el.joinName.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") {
           e.preventDefault();
           joinCurrent();
         }
+        if (e.key === "Escape" && state.changingIdentity) cancelNameChange();
       });
       el.leaveBtn.addEventListener("click", leaveCurrent);
+      function cancelNameChange() {
+        if (el.joinBtn.disabled) return;
+        state.changingIdentity = false;
+        state.changingFrom = null;
+        renderComposer();
+        (joinedHere() ? el.identBtn : el.joinChangeBtn).focus();
+      }
       function startChangingIdentity() {
         const current = currentIdentity();
         if (!current) return;
@@ -4711,7 +4733,10 @@
         el.joinName.select();
       }
       el.identBtn.addEventListener("click", startChangingIdentity);
-      el.joinChangeBtn.addEventListener("click", startChangingIdentity);
+      el.joinChangeBtn.addEventListener("click", () => {
+        if (state.changingIdentity) cancelNameChange();
+        else startChangingIdentity();
+      });
       el.cancelReply.addEventListener("click", () => {
         clearReply();
         el.composeText.focus();
@@ -4732,13 +4757,6 @@
           sendMessage();
         }
         if (e.key === "Escape") clearReply();
-      });
-      el.joinName.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && currentIdentity()) {
-          state.changingIdentity = false;
-          state.changingFrom = null;
-          renderComposer();
-        }
       });
       el.search.addEventListener("input", () => {
         if (!el.search.value.trim() && (state.searchMode || state.searchController)) exitSearch();
@@ -4888,7 +4906,8 @@
       }
 
       function checkViewerVersion(context) {
-        document.getElementById("viewer-update").hidden = context.viewer_api === 2;
+        const waiting = context.database_id === null && context.viewer_api === undefined;
+        document.getElementById("viewer-update").hidden = waiting || context.viewer_api === 2;
       }
 
       async function initializeViewer() {
@@ -4914,14 +4933,7 @@
           await loadRooms();
           const room = await resolveSavedRoom();
           viewerInitialized = true;
-          if (room) {
-            openRoom(room);
-          } else if (state.rooms.length) {
-            showPlaceholder(
-              "Choose a room",
-              "Open Rooms to follow a conversation. A dot marks activity you haven't seen.",
-            );
-          }
+          if (room) openRoom(room);
           return true;
         })();
         try {

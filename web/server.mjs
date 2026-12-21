@@ -5,6 +5,12 @@
 import { existsSync } from "node:fs";
 import { startViewer, viewerDbPath, viewerPort } from "./viewer.mjs";
 import { requireNodeApi } from "./sqlite-native.mjs";
+import { checkLaunchArgs } from "./config.mjs";
+
+checkLaunchArgs(`Usage: agent-chat-web [--help | --version]
+Serve the local chat viewer on 127.0.0.1. Press Ctrl+C to stop.
+Set AGENT_CHAT_DB to select a database and AGENT_CHAT_VIEWER_PORT to select a port.
+Port 0 selects an available port. The default is 47821.`);
 
 try {
   requireNodeApi();

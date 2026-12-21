@@ -15,6 +15,7 @@
 // or terminally retired, because there is no meaningful answer for those. The
 // watcher that speaks FOR a process is poller.ts.
 import { openDatabase } from "../web/sqlite-native.mjs";
+import { checkLaunchArgs } from "../web/config.mjs";
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -40,14 +41,16 @@ function fail(msg: string): never {
 
 const USAGE = `agent-chat-check: one-shot, read-only unread probe.
 Usage:
-  check.js --agent <agent_id> [--mentions-only]                       # all rooms
-  check.js --room <id|name> --agent <agent_id> [--since <seq>]
+  agent-chat-check --agent <agent_id> [--room <id|name>] [--mentions-only]
+  agent-chat-check --room <id|name> --since <seq> [--agent <agent_id>]
 Flags:
+  --db <path>         database file (overrides AGENT_CHAT_DB)
   --agent <id>        persona to check; baselines are its read markers
   --room <id|name>    scope to one room (default: every room the agent is in)
   --since <seq>       explicit baseline instead of the read marker (needs --room)
   --mentions-only     count only messages that mention --agent or reply to it
   --help, -h          print this and exit 0
+  --version           print the package version and exit
 Exit codes: 0 = updates exist (JSON status on stdout; rooms_with_updates names
 up to 20 firing rooms on the all-rooms path and
 rooms_with_updates_truncated:true means more fired), 1 = nothing new, 2 = error.
@@ -100,8 +103,11 @@ function parseArgs(argv: string[]): Args {
         fail("--since is too large to represent exactly");
       }
     } else if (a === "--db") {
-      out.db = take(a);
+      const value = take(a);
+      if (out.db && resolveDbPath(value) !== resolveDbPath(out.db)) fail("--db specifies different databases");
+      out.db = value;
     } else if (a === "--help" || a === "-h") {
+      if (inline !== undefined) fail("--help takes no value");
       writeFileSync(1, USAGE);
       process.exit(0);
     } else {
@@ -122,6 +128,7 @@ function resolveDbPath(override?: string): string {
   return join(homedir(), ".agent-chat-mcp", "chat.db");
 }
 
+checkLaunchArgs();
 const args = parseArgs(process.argv.slice(2));
 if (!args.room && !args.agent) {
   fail("--agent is required (watches all your rooms) unless --room is given");

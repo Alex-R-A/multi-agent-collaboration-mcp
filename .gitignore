@@ -44,6 +44,7 @@ coverage/
 report.*.*.*.*.*.json
 
 # Local settings and caches. Keep examples and shared client configs visible.
+/.mcp.json
 .env
 .env.*
 !.env.example

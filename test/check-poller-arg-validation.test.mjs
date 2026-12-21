@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -18,15 +18,45 @@ afterAll(() => {
   if (sandbox) rmSync(sandbox, { recursive: true, force: true });
 });
 
-function run(command, args) {
-  const result = spawnSync("node", [command, ...args], {
+function run(command, args, dir = sandbox) {
+  const result = spawnSync(process.execPath, [command, ...args], {
     encoding: "utf8",
-    env: { ...process.env, AGENT_CHAT_DB: join(sandbox, "chat.db") },
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, AGENT_CHAT_DB: join(dir, "chat.db"), AGENT_CHAT_VIEWER_PORT: "0" },
     timeout: 5_000,
   });
   expect(result.error).toBeUndefined();
   return result;
 }
+
+const pkg = JSON.parse(readFileSync(join(ROOT, "..", "package.json"), "utf8"));
+it.each(Object.entries(pkg.bin))("%s handles help and version without starting a service", (name, script) => {
+  const dir = mkdtempSync(join(sandbox, "info-"));
+  const command = join(ROOT, "..", script);
+  const help = run(command, ["--help"], dir);
+  expect(help.status, help.stderr).toBe(0);
+  expect(help.stdout).toContain(name);
+  expect(help.stderr).toBe("");
+  if (command === CHECK || command === POLLER) expect(help.stdout).toContain("--db");
+  const version = run(command, ["--version"], dir);
+  expect(version.status, version.stderr).toBe(0);
+  expect(version.stdout.trim()).toBe(pkg.version);
+  expect(version.stderr).toBe("");
+  if (name === pkg.name || name === "agent-chat-web") {
+    const invalid = run(command, ["--db", join(dir, "other.db")], dir);
+    expect(invalid.status).toBe(2);
+    expect(invalid.stderr).toContain("AGENT_CHAT_DB");
+    expect(invalid.stdout).toBe("");
+  }
+  expect(readdirSync(dir)).toEqual([]);
+});
+
+it.each([CHECK, POLLER])("rejects conflicting --db values before selecting a file in %s", command => {
+  const dir = mkdtempSync(join(sandbox, "ambiguous-"));
+  const result = run(command, ["--agent", "one", "--db", join(dir, "a.db"), "--db=" + join(dir, "b.db")], dir);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain("--db specifies different databases");
+  expect(readdirSync(dir)).toEqual([]);
+});
 
 describe("CLI argument validation for check", () => {
   it("rejects empty agent values and missing scope dependencies", () => {

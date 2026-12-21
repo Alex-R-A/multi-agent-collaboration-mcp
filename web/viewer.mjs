@@ -623,11 +623,11 @@ function badBaseName(v) {
     return `base_name must be 1-${MAX_HUMAN_BASE_CHARS} characters`;
   }
   if (!HUMAN_BASE_RE.test(v)) {
-    return "base_name must start with a letter, digit, or underscore and contain only letters, digits, underscore, dot, or dash";
+    return "base_name must start with A-Z, a-z, a digit or an underscore. Dots and dashes are allowed after that. Remove any spaces. Try sam-lee.";
   }
   // Case-insensitive: 'Human-' must not squat the reserved namespace either.
   if (v.slice(0, 6).toLowerCase() === "human-") {
-    return 'base_name must not begin with "human-" (reserved prefix)';
+    return 'base_name must not begin with "human-". Agent Chat adds it for you.';
   }
   return "";
 }

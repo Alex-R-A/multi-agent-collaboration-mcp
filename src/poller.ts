@@ -3,6 +3,7 @@
 // waits check a bounded selection of commitments in the membership snapshot.
 import type Database from "better-sqlite3";
 import { openDatabase } from "../web/sqlite-native.mjs";
+import { checkLaunchArgs } from "../web/config.mjs";
 import {
   closeSync,
   constants,
@@ -48,12 +49,14 @@ const READ_ACK = "For each new mark_read or catch_up, use a fresh operation_id. 
 
 const USAGE = `agent-chat-poller: wait for unread work with one SQLite probe every five seconds.
 Usage:
-  poller.js --agent <id> [--room <id|name>]
+  agent-chat-poller --agent <id> [--room <id|name>] [--db <path>]
             [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only [--include-messages]] [--interval <seconds>] [--timeout <seconds>]
             [--assignment-seqs <seq,seq,...> [--all-reports]]
             [--until <unix-seconds>] [--ok-on-timeout] [--ok-if-running]
 
+Use --help or -h for help and --version for the package version.
+An explicit --db overrides AGENT_CHAT_DB.
 The interval must be 5..3600 seconds (default 5). The timeout must be
 1..86400 seconds (default 1200). --until caps every launch at the same
 absolute deadline. An expired command probes once without waiting.
@@ -150,7 +153,9 @@ function parseArgs(argv: string[]): Args {
       }
     }
     else if (flag === "--db") {
-      db = take();
+      const value = take();
+      if (db && dbPath(value) !== dbPath(db)) argumentError("--db specifies different databases");
+      db = value;
     }
     else if (flag === "--interval") {
       intervalSeconds = parseInteger(take(), flag, 5, 3600);
@@ -182,7 +187,8 @@ function parseArgs(argv: string[]): Args {
         "--since is intentionally unsupported: a frozen baseline re-fires forever once crossed; every probe reads the current read marker instead",
       );
     } else if (flag === "--help" || flag === "-h") {
-      process.stdout.write(USAGE);
+      if (inline !== undefined) argumentError("--help takes no value");
+      writeFileSync(1, USAGE);
       process.exit(0);
     } else {
       argumentError(`unknown argument: ${flag}`);
@@ -498,6 +504,7 @@ function argumentLogDb(argv: string[]): string {
   const value = flags[0] === "--db" ? argv[index + 1] : flags[0].slice(5);
   return value?.trim() && !value.startsWith("--") ? dbPath(value) : "";
 }
+checkLaunchArgs();
 let logDb = argumentLogDb(process.argv.slice(2));
 let phase = "arguments";
 let ownsLock = false;

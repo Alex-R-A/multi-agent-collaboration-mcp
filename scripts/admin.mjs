@@ -11,11 +11,12 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
+import { checkLaunchArgs, configPath, loadConfig, resolveDbPath } from "../web/config.mjs";
 import { openDatabase, requireNodeApi } from "../web/sqlite-native.mjs";
 import { checkDbFiles } from "../web/viewer.mjs";
 
 const usage = `Usage:
+  agent-chat-admin [--help | --version]
   agent-chat-admin setup CLIENT
       Register this installation if absent. Restart the client and check server_info.
   agent-chat-admin doctor CLIENT [--running-commit COMMIT]
@@ -170,9 +171,20 @@ function proposed(item, target) {
   const { client, keys, config, entry, local, node, server, database } = item;
   let source = item.source;
   if (server) {
-    const token = JSON.stringify(server);
-    const [start, end] = client === "codex" ? [0, source.length] : objectRange(source, [...keys, name]);
+    let [start, end] = client === "codex" ? [0, source.length] : objectRange(source, [...keys, name]);
+    if (client === "codex") {
+      // Scope the edit when the registration has a dedicated TOML table.
+      // Codex must still read back exactly the proposed transport below.
+      const table = /^[ \t]*\[mcp_servers\.(?:agent-chat|"agent-chat"|'agent-chat')\][ \t]*(?:#.*)?$/m.exec(source);
+      if (table) {
+        start = table.index + table[0].length;
+        const next = source.slice(start).search(/^[ \t]*\[/m);
+        if (next !== -1) end = start + next;
+      }
+    }
     const section = source.slice(start, end);
+    let token = JSON.stringify(server);
+    if (client === "codex" && !section.includes(token) && !server.includes("'")) token = "'" + server + "'";
     check(section.split(token).length === 2, "Cannot isolate the old server path. Settings left unchanged.");
     source = source.slice(0, start) + section.replace(token, () => JSON.stringify(target)) + source.slice(end);
     if (local) entry.command[1] = target;
@@ -264,7 +276,12 @@ function identity(db) {
 
 async function snapshot(path, save, expected) {
   const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  check(before?.isFile() && before.nlink === 1n, "Missing or aliased Agent Chat database: " + path);
+  if (!before) {
+    checkNewDatabase(path);
+    throw new Error("Missing Agent Chat database at " + path +
+      ". For a new installation, connect the configured client once. If you expected history, verify the path and backups before starting.");
+  }
+  check(before.isFile() && before.nlink === 1n, "Expected a regular Agent Chat database without links at " + path);
   check(!expected || (expected.dev === before.dev && expected.ino === before.ino),
     "Database replaced during verification. Settings left unchanged.");
   checkDbFiles({ path, dev: before.dev, ino: before.ino });
@@ -388,20 +405,21 @@ function installationPath(path) {
 
 // The first launch can create a database. Recovery files alone are not a fresh installation.
 function checkNewDatabase(path) {
-  check(!stat(path), "Database appeared during setup. Retry to verify it before registering.");
+  check(!stat(path), "Database appeared during verification. Retry to check it.");
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     check(!stat(path + suffix), "Missing database but found " + path + suffix +
-      ". Keep the files together and verify the database path before setup.");
+      ". Keep the files together and verify the database path before starting.");
   }
 }
 
 async function main() {
-  requireNodeApi();
+  checkLaunchArgs();
   const { tokens, values, positionals: [action, client, ...extra] } = parseArgs({
     tokens: true, allowPositionals: true,
     options: { server: { type: "string" }, "running-commit": { type: "string" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(usage);
+  requireNodeApi();
   check(tokens.filter(token => token.kind === "option").length === Object.keys(values).length, "Specify each option only once.\n" + usage);
   check(["setup", "doctor", "backup", "upgrade", "rollback"].includes(action) && !extra.length &&
     (values.server === undefined || ["upgrade", "rollback"].includes(action)) &&
@@ -432,7 +450,8 @@ async function main() {
   }
   const settings = loadConfig(item.environment);
   const runtime = spawnSync(node, ["-p", "process.versions.napi"], { timeout: 5000, encoding: "utf8" });
-  check(runtime.status === 0 && Number(runtime.stdout) >= 10, "Configured Node is missing or lacks Node-API 10: " + node);
+  check(runtime.status === 0 && Number(runtime.stdout) >= 10, "Configured Node is missing or lacks Node-API 10: " + node +
+    ". Close the client and check the agent-chat command in " + item.path + ". This admin command uses " + process.execPath + ".");
   if (action === "doctor") {
     const build = release(server);
     const { state } = await snapshot(database, false);

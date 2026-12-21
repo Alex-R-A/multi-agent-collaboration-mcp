@@ -3,7 +3,7 @@ import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { ChatStore } from "../dist/db.js";
@@ -51,8 +51,28 @@ test("targeted setup leaves the default viewer enabled and preserves other regis
   expect(existsSync(join(home, ".codex"))).toBe(false);
   expect(existsSync(database)).toBe(false);
   expect(run(["backup", "claude"], {}, 2)).toContain("Missing");
+  expect(run(["doctor", "claude"], {}, 2)).toContain("connect the configured client once");
   expect(run(["doctor", "claude"], { AGENT_CHAT_DB: join(home, "other.db") }, 2)).toContain("Unset");
   expect(existsSync(database)).toBe(false);
+});
+
+test("doctor and backup distinguish recovery files from a first launch", () => {
+  const db = join(home, "missing.db");
+  run(["setup", "claude"], { AGENT_CHAT_DB: db });
+  writeFileSync(db + "-wal", "keep");
+  for (const action of ["doctor", "backup"]) {
+    const message = run([action, "claude"], {}, 2);
+    expect(message).toContain(db + "-wal");
+    expect(message).not.toContain("connect the configured client");
+  }
+  expect(existsSync(db)).toBe(false);
+  expect(readFileSync(db + "-wal", "utf8")).toBe("keep");
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  saved.mcpServers["agent-chat"].command = join(home, "missing", "node");
+  writeFileSync(config, JSON.stringify(saved));
+  const failure = run(["doctor", "claude"], {}, 2);
+  expect(failure).toContain(config);
+  expect(failure).toContain(process.execPath);
 });
 
 test("setup refuses orphaned recovery files, settings paths and ambiguous release arguments", () => {
@@ -161,6 +181,21 @@ test("checks the actual startup settings but keeps backup available when the vie
   }
   expect(run(["backup", "claude"])).toContain("Verified Agent Chat backup");
   expect(readFileSync(config, "utf8")).toBe(before);
+});
+
+const hasCodex = process.env.PATH?.split(delimiter).some(dir => existsSync(join(dir, process.platform === "win32" ? "codex.exe" : "codex")));
+test.skipIf(!hasCodex)("Codex upgrades a literal path without changing another server using that path", () => {
+  const dir = join(home, ".codex");
+  const path = join(dir, "config.toml");
+  mkdirSync(dir);
+  const next = candidate();
+  const oldPath = next.includes("'") ? JSON.stringify(next) : "'" + next + "'";
+  const other = '[mcp_servers.other]\ncommand = "node"\nargs = [' + oldPath + ']\n';
+  const header = '[mcp_servers.agent-chat]\ncommand = "node"\nargs = [';
+  writeFileSync(path, header + oldPath + "]\n" + other);
+  new ChatStore(database).close();
+  run(["upgrade", "codex", "--server", original]);
+  expect(readFileSync(path, "utf8")).toBe(header + JSON.stringify(original) + "]\n" + other);
 });
 
 test("global setup and upgrade leave matching project registrations untouched", () => {

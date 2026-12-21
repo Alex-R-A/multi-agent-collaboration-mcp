@@ -4,6 +4,13 @@
 
 ### Upgrade and integration changes
 
+- Use [the command and tool reference](Installation.md#commands-and-tools)
+  for startup options. All five commands handle `--help` and `--version`
+  without starting a service. Remove any extra arguments from the MCP
+  and viewer launch commands. Use `AGENT_CHAT_DB` to select their database.
+- Codex upgrades recognize literal TOML paths and shared server paths
+  in separate tables. Missing database diagnostics distinguish first use
+  from leftover recovery files.
 - New OpenCode configurations use `mcp.servers`. Upgrades keep disabled
   entries disabled. Global Claude settings can coexist with project entries
   that use the same executable.
@@ -39,6 +46,9 @@
 
 ### Reliability and packaging
 
+- The viewer explains when the first database or room is missing.
+  Changing your browser name now explains which memberships will end
+  and offers a Cancel button before submission.
 - Startup preserves recovery files next to a missing or empty database.
   A broken settings link or reserved database name stops startup.
 - Source builds stop before replacing unexpected files in `dist/`.

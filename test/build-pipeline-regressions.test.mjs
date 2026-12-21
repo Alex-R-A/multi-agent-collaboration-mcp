@@ -141,6 +141,12 @@ test.skipIf(process.platform === "win32")("prebuild checks follow the entry link
     copyFileSync(join(ROOT, "scripts/build-prebuilds.mjs"), script);
     symlinkSync(script, link);
     const env = { PATH: root, TMPDIR: tmp };
+    for (const [args, code] of [[["--help"], 0], [["--typo"], 2], [["--check", "extra"], 2]]) {
+      const result = runNode(script, { args, env });
+      expect(result.status).toBe(code);
+      expect(code ? result.stderr : result.stdout).toContain("Usage:");
+      expect(existsSync(join(root, "prebuilds"))).toBe(false);
+    }
     for (const path of [script, link]) {
       const result = runNode(path, { args: ["--check"], env });
       expect(result.status).toBe(1);

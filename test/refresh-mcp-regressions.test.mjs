@@ -84,7 +84,7 @@ function agyBin(dir) {
 }
 
 function refresh(config, bin, options = {}) {
-  return spawnSync("/bin/bash", [REFRESH], {
+  return spawnSync("/bin/bash", [REFRESH, ...(options.args ?? [])], {
     env: {
       ...process.env,
       PATH: `${bin}:/usr/bin:/bin`,
@@ -102,6 +102,20 @@ function refresh(config, bin, options = {}) {
 function shellQuote(value) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
+
+test("refresh help and unsupported options never contact clients or change settings", () => {
+  const dir = fixture("refresh-help-");
+  const config = join(dir, "config.json");
+  const bin = agyBin(dir);
+  writeFileSync(config, "{}");
+  executable(join(bin, "codex"), '#!/bin/sh\necho contacted > "$AGENT_CHAT_AGY_CONFIG"\n');
+  for (const [args, code] of [[["--help"], 0], [["-h"], 0], [["--force"], 2], [["--help", "extra"], 2]]) {
+    const result = refresh(config, bin, { args });
+    expect(result.status).toBe(code);
+    expect(code ? result.stderr : result.stdout).toContain("Usage:");
+    expect(readFileSync(config, "utf8")).toBe("{}");
+  }
+});
 
 test("Antigravity refresh preserves numeric tokens and a literal __proto__ name", () => {
   const dir = fixture("refresh-numbers-");

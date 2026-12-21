@@ -2,6 +2,18 @@
 # Add missing registrations without rebuilding or replacing an existing server.
 set -uo pipefail
 
+if (( $# )); then
+  usage="Usage: npm run mcp:refresh
+Add missing Codex, Claude Code and Antigravity registrations for the existing build.
+Use agent-chat-admin setup CLIENT to configure just one client."
+  if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
+    echo "$usage"
+    exit 0
+  fi
+  echo "$usage" >&2
+  exit 2
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_PATH="$ROOT_DIR/dist/index.js"
 MCP_NAME="${AGENT_CHAT_MCP_NAME:-agent-chat}"

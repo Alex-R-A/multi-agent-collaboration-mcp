@@ -18,7 +18,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "prebuilds");
 const nodeImage = "node:22-bullseye";
 const ubi = "registry.access.redhat.com/ubi8/ubi@sha256:97884199d05727fd9d36ce51885a80a2f96a4184b45045be9f44d244b90af1d9";
-const installed = JSON.parse(readFileSync(join(root, "node_modules/better-sqlite3/package.json"), "utf8")).version;
+function sqliteVersion() {
+  return JSON.parse(readFileSync(join(root, "node_modules/better-sqlite3/package.json"), "utf8")).version;
+}
 const targets = [["linux-arm64", "linux/arm64"], ["linux-x64", "linux/amd64"]];
 const files = targets.flatMap(([dir]) => [`${dir}/better_sqlite3.node`, `${dir}/better-sqlite3.version`]);
 
@@ -30,6 +32,7 @@ export function checkPrebuilds() {
   const problems = [];
   for (const f of files) if (!existsSync(join(out, f))) problems.push(`missing prebuilds/${f}`);
   if (problems.length === 0) {
+    const installed = sqliteVersion();
     const sums = existsSync(join(out, "SHA256SUMS")) ? readFileSync(join(out, "SHA256SUMS"), "utf8") : "";
     if (sums !== `${checksums().join("\n")}\n`) problems.push("prebuilds/ does not match prebuilds/SHA256SUMS");
     for (const [dir] of targets) {
@@ -48,7 +51,16 @@ function run(command, args) {
 }
 
 function main() {
-  if (process.argv[2] === "--check") {
+  const args = process.argv.slice(2);
+  if (args.length && (args.length !== 1 || args[0] !== "--check")) {
+    const help = args.length === 1 && ["--help", "-h"].includes(args[0]);
+    const usage = "Usage: node scripts/build-prebuilds.mjs [--check]\n" +
+      "Without arguments, build both Linux modules using Docker. Use --check to verify existing files.\n";
+    (help ? process.stdout : process.stderr).write(usage);
+    process.exitCode = help ? 0 : 2;
+    return;
+  }
+  if (args[0] === "--check") {
     const problems = checkPrebuilds();
     if (problems.length > 0) {
       process.stderr.write(`build-prebuilds: ${problems.join("; ")}. Run node scripts/build-prebuilds.mjs before packing.\n`);
@@ -56,6 +68,7 @@ function main() {
     }
     return;
   }
+  const installed = sqliteVersion();
   for (const [dir, platform] of targets) {
     mkdirSync(join(out, dir), { recursive: true });
     // UBI 8 has no Node 22: take the official build from the Node image of the same architecture.

@@ -445,13 +445,40 @@ test.each([false, true])("an edited follow-up keeps the same reply target offscr
   expect(payloads[1]).toMatchObject({ body: "  edited follow-up\n", reply_to_seq: 7 });
 });
 
+test("changing a browser name explains the membership change and can be cancelled before submission", () => {
+  const state = { current: { id: 1 }, changingIdentity: false };
+  const current = { agent_id: "human-alex-1", base_name: "alex" };
+  const button = () => ({ addEventListener(event, fn) { this[event] = fn; }, focus() {}, select() {} });
+  const el = {
+    composer: {}, composeJoin: {}, composeBox: {}, composeIdent: {}, joinHint: {}, joinError: {}, composeError: {},
+    identBtn: button(), joinChangeBtn: button(), leaveBtn: button(), joinName: button(), joinBtn: button(),
+  };
+  const bindings = {
+    state, el, joinedHere: () => true, identity: () => current.agent_id, currentIdentity: () => current,
+    autosize() {}, renderReplyTarget() {}, leaveCurrent() {}, joinCurrent() { throw new Error("unexpected join"); },
+  };
+  bindings.renderComposer = compile("renderComposer", "function renderComposer()", "function renderReplyTarget()", bindings);
+  Function(...Object.keys(bindings), section('el.joinBtn.addEventListener("click"', 'el.cancelReply.addEventListener("click"'))(...Object.values(bindings));
+  el.identBtn.click();
+  expect(el.joinHint.hidden).toBe(false);
+  expect(el.joinHint.textContent).toContain("leaves your other rooms");
+  expect(el.joinChangeBtn).toMatchObject({ hidden: false, textContent: "Cancel" });
+  el.joinName.keydown({ key: "Enter", isComposing: true });
+  el.joinChangeBtn.click();
+  expect(state.changingIdentity).toBe(false);
+  expect(el.composeIdent.textContent).toBe(current.agent_id);
+  el.identBtn.click();
+  el.joinName.keydown({ key: "Escape" });
+  expect(state.changingIdentity).toBe(false);
+});
+
 test("Enter confirms input-method composition without submitting the draft", () => {
   let keydown;
   let sends = 0;
   let cancels = 0;
   const el = { composeText: { addEventListener: (_event, handler) => { keydown = handler; } } };
   Function("el", "sendMessage", "clearReply", section(
-    'el.composeText.addEventListener("keydown"', 'el.joinName.addEventListener("keydown", (e) => {\n        if (e.key === "Escape"',
+    'el.composeText.addEventListener("keydown"', 'el.search.addEventListener("input"',
   ))(el, () => sends++, () => cancels++);
   for (const options of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) {
     keydown({ key: "Enter", ...options, preventDefault() { throw new Error("native key action was suppressed"); } });
@@ -1219,6 +1246,27 @@ test("room filter exact lookups cancel and ignore stale responses", async () => 
   expect(source).toContain('el.filter.addEventListener("input", filterRooms);');
 });
 
+test("the main pane explains an empty database and recovers when the first room appears", async () => {
+  const messages = [];
+  let data = { rooms: [] };
+  const loadRooms = compile("loadRooms", "async function loadRooms()", "function attentionPastFact(", {
+    state: { current: null },
+    el: { placeholder: { hidden: false } },
+    stickyPlaceholder: false,
+    fetchJson: async () => data,
+    noteOk() {}, noteFail() {}, renderRooms() {},
+    showPlaceholder: (...args) => messages.push(args),
+  });
+  await loadRooms();
+  expect(messages.at(-1)).toEqual(["No rooms yet", expect.stringContaining("create a room")]);
+  data = { rooms: [{ id: 1, name: "first" }] };
+  await loadRooms();
+  expect(messages.at(-1)[0]).toBe("Choose a room");
+  data = { rooms: [], error: "missing chat file" };
+  await loadRooms();
+  expect(messages.at(-1)).toEqual(["No database yet.", "missing chat file"]);
+});
+
 test("periodic room detail refresh removes stale pins and rejects older responses", async () => {
   const summary = {
     id: 7,
@@ -1775,6 +1823,20 @@ test("a restored copy refuses old tabs and writes without a database key", async
   }
 });
 
+test("a browser name with spaces gets an example the viewer accepts", async () => {
+  const result = await post("/api/join", { room, base_name: "Sam Lee", operation_id: randomUUID() });
+  expect(result.status).toBe(400);
+  expect(result.data.error).toContain("base_name");
+  const el = { joinBtn: {}, joinChangeBtn: {}, joinName: { value: "Sam Lee" }, joinError: {} };
+  const join = compile("joinCurrent", "async function joinCurrent()", "async function leaveCurrent()", {
+    state: { current: { id: room } }, el, identity: () => null, sameView: () => true,
+    async withMembershipLock() { throw new Error(result.data.error); },
+  });
+  await join();
+  expect(el.joinError.textContent).toMatch(/^Your name .*sam-lee/);
+  expect(el.joinError.textContent).not.toContain("base_name");
+});
+
 test("other-tab membership refresh replaces controls bound to the old epoch", () => {
   const state = { current: { id: 1 }, roomEpoch: 8 };
   let listener;
@@ -1797,6 +1859,8 @@ test("viewer context is stable across restart and distinct for a fresh database"
   const check = compile("checkViewerVersion", "function checkViewerVersion(", "async function initializeViewer()", {
     document: { getElementById: (id) => id === "viewer-update" ? banner : null },
   });
+  check({ database_id: null, error: "No database" });
+  expect(banner.hidden).toBe(true);
   check({ database_id: current.database_id });
   expect(banner.hidden).toBe(false);
   check(current);
