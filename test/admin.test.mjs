@@ -199,7 +199,7 @@ test("switch and rollback preserve custom settings and messages added after the 
   } finally { store.close(); }
 });
 
-test("release probe accepts known index changes but rejects a moved cursor", () => {
+test.each([false, true])("release probe preserves read markers and accepts known upgrades (assignment table present: %s)", hasAssignments => {
   run(["setup", "claude"]);
   const before = readFileSync(config, "utf8");
   const store = new ChatStore(database);
@@ -207,6 +207,8 @@ test("release probe accepts known index changes but rejects a moved cursor", () 
     const room = mkRoom(store, "upgrade").id;
     const sender = mkMember(store, room, "sender");
     store.postMessage(room, sender, "unread", "text", [], null, null);
+    // The npm 0.20.0 release predates the assignment table and both indexes.
+    if (!hasAssignments) store.db.exec("DROP TABLE assignment_events");
     store.db.exec(`DROP TRIGGER keep_deleted_catch_up;
       DROP TABLE deleted_catch_up;
       DROP INDEX idx_claims_expiry;
@@ -224,6 +226,7 @@ test("release probe accepts known index changes but rejects a moved cursor", () 
   const originalDb = openDatabase(database, { readonly: true, fileMustExist: true });
   try {
     expect(originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='deleted_catch_up'").get()).toBeUndefined();
+    expect(!!originalDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='assignment_events'").get()).toBe(hasAssignments);
   } finally { originalDb.close(); }
 });
 

@@ -288,6 +288,11 @@ async function probe(node, target, build, backup) {
         const changed = new Set(["idx_messages_reply", "idx_messages_supersedes", "idx_messages_room_ids", "idx_claims_room_key",
           "idx_memberships_join_order", "idx_claims_holder", "idx_claims_expiry", "deleted_catch_up",
           "sqlite_autoindex_deleted_catch_up_1", "keep_deleted_catch_up"]);
+        // Published 0.20.0 predates assignments. Permit additions only,
+        // never a rewrite of an existing assignment table or index.
+        for (const name of ["assignment_events", "idx_assignment_latest", "idx_assignment_roots"]) {
+          if (!previous.some(row => row.name === name)) changed.add(name);
+        }
         const unchanged = rows => rows.filter(row => !changed.has(row.name));
         try {
           check(isDeepStrictEqual(unchanged(schema), unchanged(previous)) &&

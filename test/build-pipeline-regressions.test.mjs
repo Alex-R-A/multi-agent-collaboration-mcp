@@ -86,6 +86,8 @@ test("runtime web changes affect build identity while restamps and docs do not",
     const stamp = () => {
       const result = runNode(join(root, "scripts/stamp-build.mjs"));
       expect(result.status, result.stderr).toBe(0);
+      // npm pack --json reserves stdout for its machine-readable result.
+      expect(result.stdout).toBe("");
       return readBuildInfo(root).artifact_hash;
     };
     const module = join(root, "web/config.mjs");
@@ -102,6 +104,26 @@ test("runtime web changes affect build identity while restamps and docs do not",
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("npm lists individual runtime files and omits development scripts", () => {
+  const { files, bin } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  for (const file of files) {
+    expect(file).toMatch(/^[\w-]+\/[\w./ -]+$/);
+    // A source checkout can run tests before building the Linux binaries.
+    if (!file.startsWith("prebuilds/")) expect(lstatSync(join(ROOT, file)).isFile()).toBe(true);
+  }
+  expect(files.filter(file => file.startsWith("scripts/")).sort()).toEqual(["scripts/admin.mjs", "scripts/prepare.mjs"]);
+  const native = ["x64", "arm64"].flatMap(arch => [
+    "prebuilds/linux-" + arch + "/better_sqlite3.node",
+    "prebuilds/linux-" + arch + "/better-sqlite3.version",
+  ]);
+  expect(files.filter(file => file.startsWith("prebuilds/")).sort()).toEqual(["prebuilds/SHA256SUMS", ...native].sort());
+  expect(files).toEqual(expect.arrayContaining([
+    ...Object.values(bin), "dist/build-info.json", "web/index.html",
+    ...readdirSync(join(ROOT, "src")).filter(f => f.endsWith(".ts")).map(f => "dist/" + f.slice(0, -3) + ".js"),
+    ...readdirSync(join(ROOT, "web")).filter(f => f.endsWith(".mjs")).map(f => "web/" + f),
+  ]));
 });
 
 test.skipIf(process.platform === "win32")("prebuild checks follow the entry link and both Docker failures clean up", () => {

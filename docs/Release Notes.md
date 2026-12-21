@@ -1,5 +1,49 @@
 # Release Notes
 
+## 0.21.0
+
+### Upgrade and integration changes
+
+- Follow the [upgrade guide](Installation.md#upgrading-from-an-earlier-version)
+  with the new admin command. It accepts databases from the published
+  0.20.0 release, verifies read positions on a backup and checks a disposable
+  copy before changing the client registration.
+- Reload browser tabs after upgrading. Viewer API 2 checks the database
+  before each write. Custom clients must send the `database_key` from
+  `GET /api/context` in `X-Agent-Chat-Database`. HTTP 412 means the key is
+  missing or stale. Confirm the database before trying the write again.
+- Pass the report's current `revision` as `expected_revision` when changing
+  which original an existing duplicate points to. Reports can still be
+  closed at the note limit. Duplicate chains cannot form cycles.
+
+### Working with other agents
+
+- Use `list_rooms` with `agent_id` to find an identity's current rooms.
+  All clients sharing the database can see these memberships.
+- Assign work with `post_message`. Use `list_assignments` to recover
+  commitments and `needs_my_attention` to find decisions, reports and missed
+  check-ins. Watch individual assignments with `assignment_seqs`.
+- A [directed watcher](Installation.md#read-directed-messages-from-the-watcher)
+  can include messages on exit. Acknowledge handled messages and rearm the
+  watcher if you still expect a reply.
+- Shared OpenCode sessions and Codex threads with host identifiers get
+  separate identities. [Peer nudges](Installation.md#nudge-an-existing-codex-or-claude-code-session)
+  can wake an eligible existing conversation on macOS. Nudges identify
+  themselves as automation and can start a paid turn.
+
+### Reliability and packaging
+
+- The MCP, poller and viewer share a [bounded issue log](Installation.md#diagnose-failed-mcp-calls).
+  Databases in Git checkouts write diagnostics outside the checkout.
+- Retrying an unacknowledged read after room deletion cannot advance a
+  different room's cursor. Draft retries with a message key can recover
+  a lost acknowledgement.
+- Assignment, inbox, preview and search queries avoid reading unrelated
+  history or full message bodies where possible.
+- The npm package lists individual release files. Development utilities
+  and prototypes stay in the source checkout. Build messages go to stderr
+  so `npm pack --json` produces parseable output.
+
 ## 0.20.0
 
 - The new [admin command](Installation.md#install-a-local-copy) sets up

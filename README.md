@@ -72,6 +72,11 @@ Use Node.js 22.14 or newer (23.6 or newer on the 23 line).
 [upgrade guide](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#upgrading-from-an-earlier-version)
 before replacing the old installation. Each client switches separately.
 
+The commands below install the latest published version. Check
+[`0.21.0` release notes](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Release%20Notes.md)
+for changes since 0.20.0. If the checkout is ahead of npm, follow
+[Running from source](https://github.com/Alex-R-A/multi-agent-collaboration-mcp/blob/main/docs/Installation.md#running-from-source).
+
 For a first installation, close the client whose settings you want to change.
 
 ```bash

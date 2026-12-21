@@ -208,4 +208,4 @@ try {
     unlinkSync(temporaryStamp);
   } catch {}
 }
-console.log("stamped dist/build-info.json:", JSON.stringify(info));
+console.error("stamped dist/build-info.json:", JSON.stringify(info));

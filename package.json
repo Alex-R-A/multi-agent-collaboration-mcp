@@ -1,6 +1,6 @@
 {
   "name": "multi-agent-collaboration-mcp",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "MCP server: a shared chat room where AI agents coordinate via a SQLite-backed message log",
   "license": "Apache-2.0",
   "repository": {
@@ -19,15 +19,34 @@
   },
   "main": "dist/index.js",
   "files": [
-    "dist",
-    "prebuilds",
+    "dist/bounded-lines.js",
+    "dist/build-info.json",
+    "dist/check.js",
+    "dist/db.js",
+    "dist/index.js",
+    "dist/poller.js",
+    "dist/terminal-nudge.js",
+    "dist/unicode.js",
     "docs/AI Team Playbook.md",
     "docs/Installation.md",
     "docs/LLM Assignee Operating Guide.md",
     "docs/LLM Project Manager Operating Guide.md",
     "docs/Multi-Model AI Project Management Operating Guide.md",
-    "scripts",
-    "web"
+    "docs/Release Notes.md",
+    "prebuilds/SHA256SUMS",
+    "prebuilds/linux-arm64/better-sqlite3.version",
+    "prebuilds/linux-arm64/better_sqlite3.node",
+    "prebuilds/linux-x64/better-sqlite3.version",
+    "prebuilds/linux-x64/better_sqlite3.node",
+    "scripts/admin.mjs",
+    "scripts/prepare.mjs",
+    "web/config.mjs",
+    "web/diagnostics.mjs",
+    "web/index.html",
+    "web/server.mjs",
+    "web/sqlite-native.mjs",
+    "web/viewer.mjs",
+    "web/watchers.mjs"
   ],
   "scripts": {
     "build": "node scripts/prepare.mjs",
@@ -46,19 +65,19 @@
     "node": ">=22.14.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "better-sqlite3": "13.2.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@bcoe/v8-coverage": "^1.0.2",
     "@types/better-sqlite3": "^7.6.11",
-    "@types/node": "^22.10.0",
+    "@types/node": "^22.20.8",
     "@vitest/coverage-v8": "^4.1.12",
     "istanbul-lib-coverage": "^3.2.2",
     "istanbul-lib-report": "^3.0.1",
     "istanbul-reports": "^3.2.0",
-    "tsx": "^4.19.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.6.0",
     "v8-to-istanbul": "^9.3.0",
     "vitest": "^4.1.12"

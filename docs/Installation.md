@@ -17,9 +17,11 @@ If Agent Chat is already registered, read
 
 ## Install a local copy
 
-Close the client first. The global package includes `agent-chat-admin`
-starting with 0.20.0. From a built [source checkout](#running-from-source)
-use `node scripts/admin.mjs` in its place.
+Close the client first. The global install below selects the latest
+published version. These instructions cover [0.21.0](Release%20Notes.md).
+For changes that have not reached npm, use a separate
+[source checkout](#running-from-source) and run `node scripts/admin.mjs`
+in place of `agent-chat-admin`.
 
 ```bash
 npm install -g multi-agent-collaboration-mcp
@@ -501,12 +503,13 @@ can use the current data. There is no automatic migration for incompatible
 formats. If a check fails, leave the original files and release in place.
 
 For a direct Node installation, install the new release in a fresh directory
-and keep both installations. This shell example uses the new admin command
-even if the previous global package lacked it.
+and keep both installations. Use the new release's admin command for the
+upgrade. It recognizes the database layout from the published 0.20.0 package.
+Use this example once 0.21.0 is available on npm.
 
 ```bash
-release="$HOME/.local/agent-chat/0.20.0"
-npm install --prefix "$release" multi-agent-collaboration-mcp@0.20.0
+release="$HOME/.local/agent-chat/0.21.0"
+npm install --prefix "$release" multi-agent-collaboration-mcp@0.21.0
 admin="$release/node_modules/.bin/agent-chat-admin"
 ```
 
@@ -527,9 +530,11 @@ client's launch arguments instead. Restart and check `server_info`.
    `--server /absolute/new/dist/index.js`. Each switch creates its own
    backup and tests a temporary copy with the viewer off. Save the old
    settings and server paths printed for each client.
-4. Restart the clients and reload the page. Compare `server_info` again.
-   The first launch upgrades indexes and adds deleted-room retry tracking
-   in one transaction. Viewer API 2 requires the `database_key` from
+4. Restart the clients and reload the page. Check that `server_info` reports
+   the expected version and commit with `stale: false`. The first launch
+   adds any missing assignment history tables and indexes, updates existing
+   indexes and adds deleted-room retry tracking in one transaction.
+   Viewer API 2 requires the `database_key` from
    `GET /api/context` as the `X-Agent-Chat-Database` header on writes.
    A stale or missing key returns HTTP 412. Reload before retrying.
    If necessary, close clients and run
@@ -553,8 +558,16 @@ or re-enter an old nickname, password, or identity token.
 
 ## Running from source
 
-In a separate checkout, `npm install` builds the TypeScript source.
-Use `node scripts/admin.mjs setup CLIENT` for one client. The legacy
+In a fresh checkout, run `npm ci` to install the locked dependencies and
+build the TypeScript source. Use `node scripts/admin.mjs setup CLIENT`
+for an unregistered client. To switch an existing direct Node registration,
+follow the backup and verification steps above. Use the new checkout's
+`node scripts/admin.mjs upgrade CLIENT --server /absolute/new/dist/index.js`
+and keep the original installation for rollback.
+
+If clients already point to this checkout, a rebuild replaces the code
+they load next. Restart those clients and compare their `server_info`
+commits with `dist/build-info.json`. The legacy
 `npm run mcp:refresh` command uses the existing build and can add missing
 registrations for Codex, Claude Code and Antigravity. It refuses to replace
 a different registration. Forced removal is disabled.

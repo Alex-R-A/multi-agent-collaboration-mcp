@@ -254,23 +254,16 @@ if (
 ) {
   const { checkPrebuilds } = await import("./build-prebuilds.mjs");
   const problems = checkPrebuilds();
-  const { readdirSync, readFileSync, statSync } = await import("node:fs");
   const { homedir } = await import("node:os");
-  const { relative } = await import("node:path");
   const home = homedir();
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const roots = [...manifest.files, "package.json", "README.md"];
-  const walk = (path) =>
-    statSync(path).isDirectory()
-      ? readdirSync(path).flatMap((name) => walk(join(path, name)))
-      : [path];
-  for (const entry of roots) {
+  // npm can include ignored local files under a listed directory.
+  for (const entry of [...manifest.files, "package.json", "README.md", "LICENSE"]) {
     const path = join(root, entry);
-    if (!existsSync(path)) continue;
-    for (const file of walk(path)) {
-      if (readFileSync(file).includes(home)) {
-        problems.push(`${relative(root, file)} contains this machine's home path`);
-      }
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+      problems.push(`${entry} must name an existing regular file`);
+    } else if (readFileSync(path).includes(home)) {
+      problems.push(`${entry} contains this machine's home path`);
     }
   }
   if (problems.length > 0) {
