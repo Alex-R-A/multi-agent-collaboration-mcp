@@ -307,7 +307,7 @@ fs.writeFileSync("compiler-args.json", JSON.stringify(args));
   }
 });
 
-test("prepare cleans staging when compiler resolution fails", () => {
+test("prepare explains how to install a missing compiler and preserves other resolution errors", () => {
   const root = mkdtempSync(join(tmpdir(), "aichat-missing-compiler-"));
   try {
     copyBuildScripts(root);
@@ -320,6 +320,15 @@ test("prepare cleans staging when compiler resolution fails", () => {
       type: "module",
       dependencies: {},
     });
+    // Prevent the fixture from finding a real compiler above the temp directory.
+    writeJson(join(root, "node_modules", "typescript", "package.json"), {
+      name: "typescript", exports: { "./bin/tsc": "./absent.cjs" },
+    });
+    const missing = runNode(join(root, "scripts", "prepare.mjs"), { cwd: root });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("npm ci --include=dev");
+    expect(existsSync(join(root, ".aichat-build.lock"))).toBe(false);
+    expect(readdirSync(join(root, "dist"))).toEqual([]);
     writeJson(join(root, "node_modules", "typescript", "package.json"), {
       name: "typescript",
       version: "0.0.0-blocked",

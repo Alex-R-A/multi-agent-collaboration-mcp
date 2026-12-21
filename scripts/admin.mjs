@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
@@ -74,6 +74,23 @@ function registration(client) {
   const path = settingsPath(client);
   check(isAbsolute(path), "Settings must use an absolute path.");
   const before = stat(path);
+  // A stopped publish can leave the original parked in previous, or
+  // the new file still hard-linked to next. Completed backups have no next.
+  const parent = dirname(path);
+  if ((!before || before.nlink > 1) && stat(parent)) {
+    for (const dir of readdirSync(parent, { withFileTypes: true })) {
+      if (!dir.name.startsWith(".agent-chat-settings-") || !dir.isDirectory()) continue;
+      const folder = join(parent, dir.name);
+      const next = stat(join(folder, "next"));
+      if (!next?.isFile()) continue;
+      const previous = stat(join(folder, "previous"));
+      if (before ? next.dev !== before.dev || next.ino !== before.ino : !previous?.isFile()) continue;
+      throw new Error("Unfinished settings update near " + path +
+        ". Wait for any active setup to finish. If interrupted, inspect " + folder +
+        (previous ? " and compare previous with next" : " and compare next with the installed file") +
+        " before retrying. Settings unchanged.");
+    }
+  }
   check(!before || (before.isFile() && before.nlink === 1), "Expected a single regular settings file: " + path);
   const bytes = before ? readFileSync(path) : Buffer.alloc(0);
   const source = bytes.toString("utf8");
@@ -380,13 +397,26 @@ async function probe(node, target, build, backup) {
   }
 }
 
-function release(server) {
+function release(server, verifyFiles = true) {
   check(isAbsolute(server) && basename(server) === "index.js" && basename(dirname(server)) === "dist" &&
     stat(server)?.isFile(), "Expected an existing absolute /release/dist/index.js path.");
   const pkg = JSON.parse(readFileSync(join(dirname(server), "../package.json"), "utf8"));
   const build = JSON.parse(readFileSync(join(dirname(server), "build-info.json"), "utf8"));
   check(pkg.name === "multi-agent-collaboration-mcp" && build.commit && build.artifact_hash,
     "Expected a stamped Agent Chat release.");
+  if (verifyFiles) {
+    // Older manifests listed whole directories. Check the core files and
+    // binaries as well as all individually listed runtime assets.
+    check(object(pkg.bin) && Array.isArray(pkg.files), "Incomplete Agent Chat package manifest for " + server);
+    const files = new Set(["dist/db.js", "web/index.html", ...Object.values(pkg.bin), ...pkg.files]);
+    for (const file of files) {
+      if (!file.startsWith("dist/") && !file.startsWith("web/")) continue;
+      const path = join(dirname(server), "..", file);
+      const entry = stat(path);
+      check(entry?.isFile() && entry.size > 0, "Incomplete Agent Chat release at " + path +
+        ". Rebuild the checkout or switch to a complete installation. Keep your settings and database.");
+    }
+  }
   return build;
 }
 
@@ -438,10 +468,25 @@ async function main() {
       " and run agent-chat-admin rollback " + client + " --server /working/release/dist/index.js.");
   }
   const dbPath = installationPath(database);
-  for (const path of [...Object.values(paths), paths.opencode + "c", configPath(item.environment)]) {
-    const settingsFile = installationPath(path);
-    check(settingsFile !== dbPath && !dbPath.startsWith(settingsFile + sep) && !settingsFile.startsWith(dbPath + sep),
-      "Choose a separate database file. The selected path overlaps settings at " + path + ".");
+  // Missing names cannot be resolved with realpath. Reserve case variants
+  // on platforms where two such names commonly refer to the same file.
+  const pathKey = path => process.platform === "darwin" || process.platform === "win32"
+    ? path.normalize().toLowerCase() : path;
+  const overlaps = (a, b) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
+  const runtimePaths = [
+    dbPath, join(dirname(dbPath), ".agent-chat-pollers"),
+    ...["-wal", "-shm", "-journal", ".issues.jsonl", ".issues.jsonl.1", ".issues.jsonl.rotate",
+      ".allow-terminal-nudges"].map(suffix => dbPath + suffix),
+  ].map(pathKey);
+  const chatConfig = configPath(item.environment);
+  const configFile = pathKey(installationPath(chatConfig));
+  check(!runtimePaths.some(file => overlaps(configFile, file)),
+    "Choose a separate database file. Agent Chat settings at " + chatConfig + " conflict with storage for " + database + ".");
+  runtimePaths.push(configFile);
+  for (const path of [...Object.values(paths), paths.opencode + "c"]) {
+    const settingsFile = pathKey(installationPath(path));
+    check(!runtimePaths.some(file => overlaps(settingsFile, file)),
+      "Choose a separate database file. Client settings at " + path + " conflict with storage for " + database + ".");
   }
   if (action === "setup" && !stat(database)) checkNewDatabase(database);
   // The isolated probe deliberately disables the viewer and cannot see these settings.
@@ -477,7 +522,8 @@ async function main() {
     return console.log("Already configured. No settings changed.");
   }
   check(!server || action !== "setup", "Already registered elsewhere. Use upgrade for a compatible local release.");
-  if (server && action === "upgrade") release(server);
+  // A broken installation must still be replaceable by a verified one.
+  if (server && action === "upgrade") release(server, false);
   if (server && !values.server && stat(join(dirname(target), "../src"))) {
     throw new Error("From a source checkout, select a separate built release with upgrade CLIENT --server /release/dist/index.js.");
   }

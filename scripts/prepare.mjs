@@ -34,6 +34,14 @@ if (
 const sourceMaps = prepareArgs[0] === "--source-maps";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const requireFromRoot = createRequire(new URL("../package.json", import.meta.url));
+let compiler;
+try {
+  compiler = requireFromRoot.resolve("typescript/bin/tsc");
+} catch (error) {
+  if (error.code !== "MODULE_NOT_FOUND") throw error;
+  console.error("Building Agent Chat from source requires TypeScript. Run npm ci --include=dev in the checkout.");
+  process.exit(1);
+}
 const buildLockPath = join(root, ".aichat-build.lock");
 const buildToken = randomUUID();
 let ownsBuildLock = false;
@@ -122,7 +130,7 @@ process.once("exit", () => {
 // long-lived descendants (stamp-build's git probes have their own 10s caps).
 const steps = [
   {
-    script: requireFromRoot.resolve("typescript/bin/tsc"),
+    script: compiler,
     args: [
       "--outDir",
       stagingDist,

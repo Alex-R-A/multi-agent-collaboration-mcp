@@ -80,6 +80,27 @@ When replacing client settings, the command saves the original in a private
 contain unrelated client settings. Keep it private. A settings backup and a
 chat database backup serve different purposes.
 
+### Recover an interrupted settings update
+
+If the admin command reports an unfinished update, wait for any active
+installer to finish. If it stopped, close the client. Make private copies
+of the reported folder and any current settings file before making changes.
+The folder can contain the original file (`previous`) and the proposed
+replacement (`next`). Confirm the client and path before restoring anything,
+especially if several clients keep their settings in the same directory.
+
+- If the settings file is missing, copy the verified `previous` file back
+  to its original path, preserving its permissions. Move the interrupted
+  update folder to a private location outside that directory. Retry setup.
+- If the installed file and `next` are hard links to the same file, verify
+  the installed settings. After saving independent copies, remove only the
+  extra `next` link in the reported folder. Keep `previous` for recovery.
+- If the installed file differs from `next` or its origin is unclear, keep all copies and
+  compare them before choosing what to restore.
+
+Check the registration and run `agent-chat-admin doctor CLIENT` after the
+client connects. Recovering client settings leaves the chat database alone.
+
 ## Choose the Google client you use
 
 Antigravity CLI and Gemini CLI are separate clients with separate MCP
@@ -517,6 +538,9 @@ evicted when the process reaches 16 drafts or 20 MB of body data.
 | Two clients see different rooms | Run `agent-chat-admin doctor CLIENT` for each direct installation. Compare both the absolute paths and database IDs. A restored copy can have the same ID at another path. Check project overrides and the environment the client actually uses. |
 | Node moved after an update | Close the client. Check the Node executable in the [registration](#which-client-settings-change). Preserve its server arguments and environment. The admin error shows a working Node path. Run `doctor` again after correcting the command. |
 | The configured server was removed | Keep the registration. Use the [rollback procedure](#upgrading-from-an-earlier-version) with an existing built release. Reinstalling the package in another location alone does not switch the registration. |
+| An update stopped while saving client settings | [Recover the settings](#recover-an-interrupted-settings-update) before retrying. |
+| The release is incomplete | A required runtime file is missing or empty. Rebuild a source checkout or use a complete installation for [upgrade or rollback](#upgrading-from-an-earlier-version). A file check alone cannot prove that the server starts. |
+| Client settings conflict with storage | Choose a separate client file outside the database, SQLite sidecars, issue logs, watcher directory and Agent Chat settings. On macOS and Windows, a change of letter case alone is insufficient. |
 | Setup cannot read settings | Check for malformed JSON, comments, duplicate OpenCode registrations or a custom launcher. Preserve the original. Use the client's own settings editor for unsupported layouts. |
 | Tools look outdated | Compare `server_info` with the intended build. Reconnect the client after an upgrade and reload any open viewer tabs. Save drafts first. |
 | The browser is empty | Check the actual `viewer_url` and database path. A custom database disables the automatic viewer by default. A new database starts without rooms. Ask an agent to create one. |
@@ -707,8 +731,11 @@ Removing a registration leaves the chat database in place.
 
 ## Running from source
 
-In a fresh checkout, run `npm ci` to install the locked dependencies and
-build the TypeScript source. Use `node scripts/admin.mjs setup CLIENT`
+In a fresh checkout, run `npm ci --include=dev` to install the locked
+dependencies and build the TypeScript source. This includes the compiler
+even when `NODE_ENV=production`. The published package is already compiled.
+
+Use `node scripts/admin.mjs setup CLIENT`
 for an unregistered client. To switch an existing direct Node registration,
 follow the backup and verification steps above. Use the new checkout's
 `node scripts/admin.mjs upgrade CLIENT --server /absolute/new/dist/index.js`

@@ -95,6 +95,35 @@ test("setup refuses orphaned recovery files, settings paths and ambiguous releas
   expect(existsSync(config)).toBe(false);
 });
 
+test("setup detects a config link to the database before trying to parse it as JSON", () => {
+  new ChatStore(database).close();
+  const settings = join(home, ".agent-chat-mcp/config.json");
+  symlinkSync(database, settings);
+  const result = run(["setup", "claude"], {}, 2);
+  expect(result).toContain("separate database");
+  expect(result).toContain(settings);
+  expect(result).not.toContain("SQLite format");
+  expect(existsSync(config)).toBe(false);
+});
+
+test("client settings cannot occupy database sidecars or shared runtime paths", () => {
+  const alias = join(home, "alias");
+  symlinkSync(home, alias, "junction");
+  const db = join(home, "chat.db");
+  const setup = (file, status) => run(["setup", "antigravity"], {
+    AGENT_CHAT_DB: db, AGENT_CHAT_AGY_CONFIG: join(alias, file),
+  }, status);
+  const variants = ["darwin", "win32"].includes(process.platform) ? ["CONFIG.JSON", "CHAT.DB-WAL"] : [];
+  for (const file of [...variants, "config.json", "chat.db-wal", "chat.db-shm", "chat.db-journal",
+    "chat.db.issues.jsonl", "chat.db.issues.jsonl.1", "chat.db.issues.jsonl.rotate",
+    "chat.db.allow-terminal-nudges", ".agent-chat-pollers/config.json"]) {
+    expect(setup(file, 2)).toContain(join(alias, file));
+    expect(existsSync(join(home, file))).toBe(false);
+  }
+  expect(setup("client.json", 0)).toContain("Configured antigravity");
+  expect(existsSync(db)).toBe(false);
+});
+
 test("doctor and backup follow the client's home without turning it into a database override", () => {
   const clientHome = join(home, "another home");
   const clientDb = join(clientHome, ".agent-chat-mcp/chat.db");
@@ -366,6 +395,26 @@ test("a broken release or a layout change cannot alter settings or the original 
   finally { db.close(); }
 });
 
+test("an incomplete installation is detected and remains replaceable", () => {
+  const server = candidate();
+  new ChatStore(database).close();
+  const saved = JSON.stringify({ mcpServers: { "agent-chat": { command: process.execPath, args: [server] } } });
+  writeFileSync(config, saved);
+  expect(JSON.parse(run(["doctor", "claude"])).server).toBe(server);
+  const asset = join(home, "web/index.html");
+  writeFileSync(asset, "");
+  expect(run(["doctor", "claude"], {}, 2)).toContain(asset);
+  cpSync(join(root, "web/index.html"), asset);
+  const module = join(home, "dist/db.js");
+  rmSync(module);
+  expect(run(["doctor", "claude"], {}, 2)).toContain(module);
+  expect(run(["upgrade", "claude", "--server", server], {}, 2)).toContain(module);
+  expect(readFileSync(config, "utf8")).toBe(saved);
+  expect(run(["backup", "claude"])).toContain("Verified");
+  run(["upgrade", "claude", "--server", original]);
+  expect(JSON.parse(run(["doctor", "claude"])).server).toBe(original);
+});
+
 test("setup does not overwrite custom launchers or a different application database", () => {
   const custom = '{"mcpServers":{"agent-chat":{"command":"npx","args":["-y","multi-agent-collaboration-mcp"]}}}';
   writeFileSync(config, custom);
@@ -381,6 +430,33 @@ test("setup does not overwrite custom launchers or a different application datab
   expect(readFileSync(other + "-wal", "utf8")).toBe("preserve");
   expect(readFileSync(other + "-shm", "utf8")).toBe("also preserve");
   expect(existsSync(join(home, ".gemini/settings.json"))).toBe(false);
+});
+
+test.each([false, true])("setup identifies an interrupted update without replacing either file (linked: %s)", linked => {
+  const before = '{"important":true}';
+  writeFileSync(config, before);
+  const hook = join(home, "interrupt.mjs");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const link = fs.linkSync;
+    fs.linkSync = (from, to) => {
+      if (to !== ${JSON.stringify(config)}) return link(from, to);
+      if (${linked}) link(from, to);
+      process.exit(78);
+    };
+    syncBuiltinESMExports();
+  `);
+  run(["setup", "claude"], { NODE_OPTIONS: "--import=" + pathToFileURL(hook).href }, 78);
+  const folder = join(home, readdirSync(home).find(name => name.startsWith(".agent-chat-settings-")));
+  const next = readFileSync(join(folder, "next"), "utf8");
+  const failure = run(["setup", "claude"], {}, 2);
+  expect(failure).toContain(folder);
+  expect(failure).toContain("previous");
+  expect(readFileSync(join(folder, "previous"), "utf8")).toBe(before);
+  expect(readFileSync(join(folder, "next"), "utf8")).toBe(next);
+  expect(existsSync(config)).toBe(linked);
+  if (linked) expect(readFileSync(config, "utf8")).toBe(next);
 });
 
 test("a settings save during publication survives and the old settings are recoverable", () => {
