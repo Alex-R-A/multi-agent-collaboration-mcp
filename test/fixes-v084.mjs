@@ -319,6 +319,12 @@ await (async () => {
   });
   s.db.prepare = function (sql) {
     const text = String(sql);
+    if (text.includes("SELECT COUNT(*) AS c, MIN(g.seq) AS mn") &&
+        text.includes("FROM messages g WHERE room_id=? AND seq>? AND agent_id<>?")) {
+      // Short suffixes read a bounded sequence range. Count the same eligible
+      // peers in that aggregate as in the long-tail author-index path below.
+      return prepare.call(this, text.replace("COUNT(*)", "COUNT(observe_crossing_row(g.seq))"));
+    }
     if (
       text.includes("SELECT COUNT(*) AS c, MIN(g.seq) AS mn") &&
       text.includes("idx_messages_room_author_seq")
@@ -738,12 +744,12 @@ await (async () => {
     ) &&
       recursivePlan.some(
         (detail) =>
-          detail.includes("SEARCH c USING INDEX idx_messages_reply") &&
+          /SEARCH c USING (?:COVERING )?INDEX idx_messages_reply/.test(detail) &&
           detail.includes("reply_to_seq=?"),
       ) &&
       recursivePlan.some(
         (detail) =>
-          detail.includes("SEARCH s USING INDEX idx_messages_supersedes") &&
+          /SEARCH s USING (?:COVERING )?INDEX idx_messages_supersedes/.test(detail) &&
           detail.includes("supersedes_seq=?"),
       ) &&
       recursivePlan.some(

@@ -1403,14 +1403,17 @@ export class ChatStore {
     }
   }
 
-  /**
-   * Create the current schema. NOT a migration: there is exactly one schema,
-   * schema objects use CREATE ... IF NOT EXISTS, and the database identity is
-   * seeded only for a fresh current-format database. A database written by an
-   * older build is rejected by the ownership preflight rather than upgraded.
-   * Replacing the file is a deployment step.
-   */
+  // Run inside the constructor's immediate transaction. Keep the names used
+  // by INDEXED BY while replacing only the prior same-format definitions.
   private initializeSchema(): void {
+    const old = this.db.prepare(
+      "SELECT name, sql FROM sqlite_schema WHERE type='index' AND name IN " +
+      "('idx_messages_reply','idx_messages_supersedes','idx_claims_room_key')",
+    ).all() as { name: string; sql: string }[];
+    for (const { name, sql } of old) {
+      if (name === "idx_claims_room_key" ? /WHERE shared_scope IS NULL$/i.test(sql) :
+          !/\bWHERE\b/i.test(sql)) this.db.exec(`DROP INDEX "${name}"`);
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS database_identity (
         singleton   INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -1639,6 +1642,18 @@ export class ChatStore {
           REFERENCES memberships(room_id, agent_id) ON DELETE CASCADE
       );
 
+      -- Purge deleted chat text but do not replay its operation in another room.
+      CREATE TABLE IF NOT EXISTS deleted_catch_up (
+        agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        operation_id TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS keep_deleted_catch_up BEFORE DELETE ON memberships
+      BEGIN
+        INSERT INTO deleted_catch_up(agent_id, operation_id)
+        SELECT agent_id, operation_id FROM catch_up_replays
+        WHERE agent_id=OLD.agent_id AND room_id=OLD.room_id;
+      END;
+
       -- One unacknowledged prune result per persona. Unlike catch_up replay,
       -- this row deliberately survives room deletion: the small count-only
       -- result remains safe to replay, and deleting it could route an exact
@@ -1850,8 +1865,8 @@ export class ChatStore {
       -- No explicit (room_id, seq) index: UNIQUE(room_id, seq) already provides
       -- one (sqlite_autoindex, same query plans), and a duplicate only taxes
       -- every insert.
-      CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(room_id, reply_to_seq);
-      CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(room_id, supersedes_seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(room_id, reply_to_seq, seq) WHERE reply_to_seq IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(room_id, supersedes_seq, seq) WHERE supersedes_seq IS NOT NULL;
       -- Routine posts store NULL and therefore occupy no entry in this sparse
       -- index. Only callers opting into lost-response deduplication pay for it.
       CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_id
@@ -1878,6 +1893,7 @@ export class ChatStore {
       -- The memberships PK starts with room_id, while all-rooms poller probes
       -- start with one agent. Without this reverse index every quiet interval
       -- scanned the complete membership table before checking any room.
+      CREATE INDEX IF NOT EXISTS idx_memberships_join_order ON memberships(room_id);
       CREATE INDEX IF NOT EXISTS idx_memberships_agent_present
         ON memberships(agent_id, left_at, room_id);
 
@@ -1919,7 +1935,9 @@ export class ChatStore {
         )
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_room_key
-        ON claims(room_id, key) WHERE shared_scope IS NULL;
+        ON claims(room_id, key) WHERE room_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_claims_holder ON claims(agent_id);
+      CREATE INDEX IF NOT EXISTS idx_claims_expiry ON claims(expires_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_shared_scope_key
         ON claims(shared_scope, key) WHERE room_id IS NULL;
 
@@ -2357,6 +2375,7 @@ export class ChatStore {
       0,
       Number.MAX_SAFE_INTEGER,
     );
+    const orderKey = agentId === undefined ? "r.id" : "mb.room_id";
     const membership = agentId === undefined ? "" :
       `JOIN memberships mb ON mb.room_id = r.id AND mb.agent_id = ? AND mb.left_at IS NULL
        JOIN agents a ON a.id = mb.agent_id AND a.retired_at IS NULL`;
@@ -2382,7 +2401,7 @@ export class ChatStore {
                     (SELECT COUNT(*) FROM messages g WHERE g.room_id = r.id) AS messages,
                     (SELECT created_at FROM messages g
                       WHERE g.room_id = r.id ORDER BY g.seq DESC LIMIT 1) AS last_activity
-             FROM rooms r ${membership} WHERE r.id > ? ORDER BY r.id LIMIT ?`,
+             FROM rooms r ${membership} WHERE ${orderKey} > ? ORDER BY ${orderKey} LIMIT ?`,
           )
           .all(...params, cursor, lim + 1) as (RoomSummary & {
           description_cut: number;
@@ -2452,7 +2471,7 @@ export class ChatStore {
           `SELECT r.name AS name FROM memberships m
              JOIN rooms r ON r.id = m.room_id
             WHERE m.agent_id = ? AND m.left_at IS NULL
-            ORDER BY r.id LIMIT ?`,
+            ORDER BY m.room_id LIMIT ?`,
         )
         .all(agentId, limit) as { name: string }[]
     ).map((r) => r.name);
@@ -2811,6 +2830,7 @@ export class ChatStore {
     this.db
       .prepare("DELETE FROM catch_up_replays WHERE agent_id = ?")
       .run(agentId);
+    this.db.prepare("DELETE FROM deleted_catch_up WHERE agent_id = ?").run(agentId);
     this.db.prepare("DELETE FROM prune_replays WHERE agent_id = ?").run(agentId);
     this.db
       .prepare("DELETE FROM mark_read_replays WHERE agent_id = ?")
@@ -2891,7 +2911,7 @@ export class ChatStore {
     roomId: number,
     agentId: string,
     opts: { cursorStart?: "beginning" | "latest"; role?: string } = {},
-  ): { created: boolean; skipped_directed_seqs?: number[] } {
+  ): { created: boolean; skipped_directed_seqs?: number[]; skipped_directed_truncated?: true } {
     if (opts.role !== undefined) {
       assertStorable(opts.role, "role");
       assertMaxLen(opts.role, "role", 200);
@@ -2937,7 +2957,7 @@ export class ChatStore {
                 WHERE g.room_id = ? AND g.agent_id != ?
                   AND (g.mentions IS NOT NULL OR g.reply_to_agent IS NOT NULL)
                   AND ${directedAt("g")}
-                ORDER BY g.seq ASC LIMIT 20`,
+                ORDER BY g.seq ASC LIMIT 21`,
             )
             .all(roomId, agentId, agentId, agentId) as { seq: number }[]
         ).map((r) => r.seq);
@@ -2958,7 +2978,8 @@ export class ChatStore {
       return {
         created,
         ...(skippedDirected.length > 0
-          ? { skipped_directed_seqs: skippedDirected }
+          ? { skipped_directed_seqs: skippedDirected.slice(0, 20),
+              ...(skippedDirected.length > 20 ? { skipped_directed_truncated: true as const } : {}) }
           : {}),
       };
     });
@@ -3226,12 +3247,21 @@ export class ChatStore {
     roomId: number,
     afterSeq: number,
     agentId: string,
+    latest?: number,
   ): {
     c: number;
     mn: number | null;
     mx: number | null;
     d: number | null;
   } {
+    if (latest !== undefined && latest - afterSeq <= 32) {
+      return this.db.prepare(
+        `SELECT COUNT(*) AS c, MIN(g.seq) AS mn, MAX(g.seq) AS mx,
+          SUM(CASE WHEN ${directedAt("g")} THEN 1 ELSE 0 END) AS d
+         FROM messages g WHERE room_id=? AND seq>? AND agent_id<>?`,
+      ).get(agentId, agentId, roomId, afterSeq, agentId) as
+        { c: number; mn: number | null; mx: number | null; d: number | null };
+    }
     return this.db
       .prepare(
         `SELECT COUNT(*) AS c, MIN(g.seq) AS mn, MAX(g.seq) AS mx,
@@ -3446,7 +3476,8 @@ export class ChatStore {
   listAssignments(agent: string, opts: {
     room?: number; after?: number; attention?: boolean; includeClosed?: boolean; limit?: number;
   } = {}) {
-    const limit = opts.limit ?? 25;
+    const limit = requireIntegerInRange(opts.limit === undefined ? 25 : opts.limit, "list_assignments limit", 1, 100);
+    if (opts.after !== undefined) requireIntegerInRange(opts.after, "list_assignments after", 1, Number.MAX_SAFE_INTEGER);
     const page = assignmentRows(this.db, agent, { ...opts, limit: limit + 1 });
     const { rows } = fitRows(page.slice(0, limit), LIST_ROW_BUDGET);
     return {
@@ -3828,20 +3859,18 @@ export class ChatStore {
       // A surviving CAS already proved stale.c === 0 after a token no newer
       // than `from`, so it also proved there are no crossings after `from`.
       // Ordinary posts still need the cursor-relative aggregate.
+      const { next } = this.db.prepare(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM messages WHERE room_id = ?",
+      ).get(roomId) as { next: number };
       let crossing: {
         c: number;
         mn: number | null;
         mx: number | null;
         d: number | null;
       } = { c: 0, mn: null, mx: null, d: null };
-      if (ifToken === null) {
-        crossing = this.crossingAfter(roomId, from, agentId);
+      if (ifToken === null && next > from + 1) {
+        crossing = this.crossingAfter(roomId, from, agentId, next - 1);
       }
-      const { next } = this.db
-        .prepare(
-          "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM messages WHERE room_id = ?",
-        )
-        .get(roomId) as { next: number };
       const info = this.db
         .prepare(
           `INSERT INTO messages (room_id, seq, agent_id, format, priority, body, body_len, body_chunked, mentions, reply_to_seq, reply_to_agent, supersedes_seq, client_message_id)
@@ -3994,7 +4023,7 @@ export class ChatStore {
         ? r.body
         : cutToCodepoints(r.body, previewChars)
       : r.format === "json"
-        ? safeParse(r.body)
+        ? safeParse(r.body, true)
         : r.body;
     return {
       seq: r.seq,
@@ -4824,7 +4853,7 @@ export class ChatStore {
               ORDER BY path
               LIMIT @lim
            )
-           SELECT ${messageCols(maxBytes)}, d.depth AS depth
+           SELECT ${messageCols(Math.min(maxBytes, previewChars ?? maxBytes), previewChars !== 0)}, d.depth AS depth
              FROM descendants d
              CROSS JOIN messages g
              LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
@@ -5265,6 +5294,16 @@ export class ChatStore {
       this.requireLive(agentId);
       // Advancing reads require presence; read_history remains non-advancing.
       const from = this.requirePresent(roomId, agentId).last_read_seq;
+      const deleted = this.db.prepare("SELECT operation_id FROM deleted_catch_up WHERE agent_id=?")
+        .get(agentId) as { operation_id: string } | undefined;
+      if (deleted) {
+        if (!delivery || delivery.operationId === deleted.operation_id ||
+            delivery.acknowledgeOperationId !== deleted.operation_id) {
+          throw new Error(`catch_up operation ${JSON.stringify(deleted.operation_id)} is still unacknowledged. ` +
+            "Its room was deleted. Use a new operation_id with that ack_operation_id to read another room.");
+        }
+        this.db.prepare("DELETE FROM deleted_catch_up WHERE agent_id=?").run(agentId);
+      }
       const pending = this.db
         .prepare(
           `SELECT room_id, operation_id, request_key, result_json
@@ -5324,11 +5363,11 @@ export class ChatStore {
       const priorityPredicate = `(g.priority > 0 OR ${directedAt("g")})`;
       const maxSeqPredicate = maxSeq === undefined ? "" : " AND g.seq <= ?";
       const pageSql = priorityOnly
-        ? `SELECT ${messageCols(maxBytes)} FROM ${MESSAGE_FROM}
+        ? `SELECT ${messageCols(Math.min(maxBytes, previewChars ?? maxBytes), previewChars !== 0)} FROM ${MESSAGE_FROM}
            WHERE g.room_id = ? AND g.seq > ? AND g.agent_id != ?
              AND ${priorityPredicate}
            ORDER BY g.seq ASC LIMIT ?`
-        : `SELECT ${messageCols(maxBytes)} FROM ${MESSAGE_FROM}
+        : `SELECT ${messageCols(Math.min(maxBytes, previewChars ?? maxBytes), previewChars !== 0)} FROM ${MESSAGE_FROM}
            WHERE g.room_id = ? AND g.seq > ? AND g.agent_id != ?${maxSeqPredicate}
            ORDER BY g.seq ASC LIMIT ?`;
       const pageParams = priorityOnly
@@ -5564,7 +5603,7 @@ export class ChatStore {
         RawMessage & { gid: number; room_id: number; room_name: string }
       >(
         this.db.prepare(
-          `SELECT ${messageCols(maxBytes)}, g.id AS gid, g.room_id AS room_id, r.name AS room_name
+          `SELECT ${messageCols(Math.min(maxBytes, previewChars ?? maxBytes), previewChars !== 0)}, g.id AS gid, g.room_id AS room_id, r.name AS room_name
            FROM messages g INDEXED BY idx_messages_directed_global
            LEFT JOIN messages p ON p.room_id = g.room_id AND p.seq = g.reply_to_seq
            JOIN rooms r ON r.id = g.room_id
@@ -5722,44 +5761,46 @@ export class ChatStore {
       params.push(beforeSeq);
     }
     const where = conds.join(" AND ");
-    const { rows, exhausted } = this.fetchBounded<RawMessage>(
-      this.db.prepare(
-        `SELECT ${messageCols(maxBytes)} FROM ${MESSAGE_FROM}
-         WHERE ${where} ORDER BY g.seq DESC LIMIT ?`,
-      ),
-      [...params, limit],
-      maxBytes,
-    );
-    // Fetched newest-first; byte-bound in that order (keeping the page nearest
-    // the requested position), then present oldest-first for natural reading.
-    const { messages: bounded, byteLimited } = this.boundByBytes(
-      rows,
-      previewChars,
-      Math.max(STUB_ALLOWANCE, maxBytes - HISTORY_ENVELOPE),
-      (r, pc) => this.rowToMessage(r, pc, reader),
-    );
-    const messages = bounded.reverse();
-    const oldest = messages.length > 0 ? messages[0].seq : null;
+    return this.db.transaction(() => {
+      const { rows, exhausted } = this.fetchBounded<RawMessage>(
+        this.db.prepare(
+          `SELECT ${messageCols(Math.min(maxBytes, previewChars ?? maxBytes), previewChars !== 0)} FROM ${MESSAGE_FROM}
+           WHERE ${where} ORDER BY g.seq DESC LIMIT ?`,
+        ),
+        [...params, limit],
+        maxBytes,
+      );
+      // Fetched newest-first; byte-bound in that order (keeping the page nearest
+      // the requested position), then present oldest-first for natural reading.
+      const { messages: bounded, byteLimited } = this.boundByBytes(
+        rows,
+        previewChars,
+        Math.max(STUB_ALLOWANCE, maxBytes - HISTORY_ENVELOPE),
+        (r, pc) => this.rowToMessage(r, pc, reader),
+      );
+      const messages = bounded.reverse();
+      const oldest = messages.length > 0 ? messages[0].seq : null;
 
-    // has_more: are there older messages?
-    let has_more = false;
-    if (oldest !== null) {
-      has_more = !!this.db
-        .prepare(
-          "SELECT 1 FROM messages WHERE room_id = ? AND seq < ? LIMIT 1",
-        )
-        .get(roomId, oldest);
-    }
-    return {
-      messages,
-      oldest_seq: oldest,
-      has_more,
-      // !exhausted: fetchBounded stopped on the raw budget with older rows
-      // unfetched (a preview/JSON shrink could otherwise hide them). has_more is
-      // the authoritative "older exist" signal (page via before_seq); keep
-      // byte_limited honest too.
-      ...(byteLimited || !exhausted ? { byte_limited: true } : {}),
-    };
+      // has_more: are there older messages?
+      let has_more = false;
+      if (oldest !== null) {
+        has_more = !!this.db
+          .prepare(
+            "SELECT 1 FROM messages WHERE room_id = ? AND seq < ? LIMIT 1",
+          )
+          .get(roomId, oldest);
+      }
+      return {
+        messages,
+        oldest_seq: oldest,
+        has_more,
+        // !exhausted: fetchBounded stopped on the raw budget with older rows
+        // unfetched (a preview/JSON shrink could otherwise hide them). has_more is
+        // the authoritative "older exist" signal (page via before_seq); keep
+        // byte_limited honest too.
+        ...(byteLimited || !exhausted ? { byte_limited: true } : {}),
+      };
+    }).deferred();
   }
 
   /** Read a pending mark_read result before resolving the active room. */
@@ -6313,7 +6354,7 @@ export class ChatStore {
         if (delivery.acknowledgeOperationId !== pending.operation_id) {
           throw new Error(
             `prune_messages operation ${JSON.stringify(pending.operation_id)} is still ` +
-              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new prune_messages call; acknowledging discards the stored response, and the deletion already happened.",
+              "unacknowledged. To get its response again, retry with that operation_id and the same arguments. If you cannot (for example, you no longer know the arguments) or no longer need it, pass that operation_id as ack_operation_id on this new prune_messages call; acknowledging discards the stored response, and does not change the stored prune outcome.",
           );
         }
         this.db
@@ -6355,36 +6396,21 @@ export class ChatStore {
           // would freeze the room's history permanently behind a cursor no
           // reader will ever advance. Humans that left stay blockers -- they are
           // resumable, which is exactly the difference.
-          const { u } = this.db
-            .prepare(
-              `SELECT COUNT(*) AS u FROM messages g
-               WHERE g.room_id = ? AND g.seq < ?
-                 AND EXISTS (
-                   SELECT 1 FROM memberships mm
-                   JOIN agents aa ON aa.id = mm.agent_id
-                   WHERE mm.room_id = g.room_id
-                     AND aa.retired_at IS NULL
-                     AND mm.last_read_seq < g.seq AND mm.agent_id != g.agent_id
-                 )`,
-            )
-            .get(roomId, cutoff.seq) as { u: number };
+          // For each message only its own author is exempt. The two lowest
+          // live cursors therefore contain the first eligible blocker.
+          const [first, second] = this.db.prepare(
+            `SELECT m.agent_id, m.last_read_seq FROM memberships m JOIN agents a ON a.id=m.agent_id
+             WHERE m.room_id=? AND a.retired_at IS NULL AND m.last_read_seq<?
+             ORDER BY m.last_read_seq LIMIT 2`,
+          ).all(roomId, cutoff.seq) as { agent_id: string; last_read_seq: number }[];
+          const { u, m } = first ? this.db.prepare(
+            `SELECT COUNT(*) AS u, MIN(CASE WHEN agent_id=@author THEN @second ELSE @first END) AS m
+             FROM messages WHERE room_id=@room AND seq>@first AND seq<@cutoff
+             AND (agent_id<>@author OR seq>@second)`,
+          ).get({ room: roomId, first: first.last_read_seq, author: first.agent_id,
+            second: second?.last_read_seq ?? null, cutoff: cutoff.seq }) as { u: number; m: number | null }
+            : { u: 0, m: null };
           if (u > 0) {
-            // min over markers that actually BLOCK the prune (same predicate
-            // as the refusal count): a min over all markers pointed callers at
-            // harmless laggards, most commonly the doomed messages' own author,
-            // whom the refusal itself exempts.
-            const { m } = this.db
-              .prepare(
-                `SELECT MIN(mm.last_read_seq) AS m FROM memberships mm
-                   JOIN agents aa ON aa.id = mm.agent_id
-                  WHERE mm.room_id = ? AND aa.retired_at IS NULL AND EXISTS (
-                    SELECT 1 FROM messages g WHERE g.room_id = mm.room_id
-                      AND g.seq < ? AND g.seq > mm.last_read_seq
-                      AND g.agent_id != mm.agent_id)`,
-              )
-              .get(roomId, cutoff.seq) as {
-              m: number | null;
-            };
             return {
               deleted: 0,
               kept: total,
@@ -6500,6 +6526,7 @@ export class ChatStore {
         expires_in_seconds: number;
       } {
     assertStorable(key, "claim key");
+    if (!key) throw new Error("claim key must not be empty");
     assertMaxLen(key, "claim key", 500);
     assertStorable(note, "claim note");
     assertMaxLen(note, "claim note", 2000);
@@ -6522,14 +6549,15 @@ export class ChatStore {
           ? "room_id = ? AND shared_scope IS NULL"
           : "room_id IS NULL AND shared_scope = ?";
       const scopeValue: number | string = sharedScope ?? roomId;
+      const cutoff = this.db.prepare("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").pluck().get() as string;
       const row = this.db
         .prepare(
           `SELECT claim_id, agent_id, note,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
-                  ceil(unixepoch(expires_at, 'subsec') - unixepoch('subsec')) AS remaining
+                  ceil(unixepoch(expires_at, 'subsec') - unixepoch(?, 'subsec')) AS remaining
            FROM claims WHERE ${scopeWhere} AND key = ?`,
         )
-        .get(scopeValue, key) as
+        .get(cutoff, scopeValue, key) as
         | {
             claim_id: number;
             agent_id: string;
@@ -6549,28 +6577,21 @@ export class ChatStore {
           expires_in_seconds: row.remaining,
         };
       }
-      // Claim writes already hold the writer lock. The read-only listing
-      // filters expired rows without taking that lock or deleting anything.
-      this.db
-        .prepare(
-          `DELETE FROM claims
-            WHERE ${scopeWhere}
-              AND expires_at <= strftime('%Y-%m-%d %H:%M:%f', 'now')`,
-        )
-        .run(scopeValue);
-      const renewed =
-        row !== undefined && row.remaining > 0 && row.agent_id === agentId;
+      // Use the same instant as the ownership decision. Do not sweep unrelated
+      // claims on the renewal path, or purge a lease about to be extended.
+      const renewed = row !== undefined && row.remaining > 0;
       if (renewed) {
-        this.db
-          .prepare(
-            `UPDATE claims
-                SET note = ?,
-                    expires_at = strftime('%Y-%m-%d %H:%M:%f', 'now', '+' || ? || ' seconds'),
-                    updated_at = datetime('now')
-              WHERE claim_id = ?`,
-          )
-          .run(note, ttlSeconds, row.claim_id);
+        const updated = this.db.prepare(
+          `UPDATE claims SET note = ?,
+             expires_at = strftime('%Y-%m-%d %H:%M:%f','now','+' || ? || ' seconds'),
+             updated_at = datetime('now') WHERE claim_id = ?`,
+        ).run(note, ttlSeconds, row.claim_id);
+        if (!updated.changes) throw new Error("Claim disappeared during renewal");
       } else {
+        if (row) this.db.prepare("DELETE FROM claims WHERE claim_id=?").run(row.claim_id);
+        this.db.prepare(
+          "DELETE FROM claims WHERE claim_id IN (SELECT claim_id FROM claims WHERE expires_at <= ? ORDER BY expires_at LIMIT 64)",
+        ).run(cutoff);
         this.db
           .prepare(
             `INSERT INTO claims
@@ -7405,7 +7426,7 @@ export class ChatStore {
   listClaims(
     roomId: number,
     limit = 200,
-    afterKey = "",
+    afterKey: string | undefined = undefined,
     sharedScope: string | null = null,
   ): {
     claims: {
@@ -7422,7 +7443,7 @@ export class ChatStore {
     size_trimmed?: boolean;
   } {
     const PREVIEW = 300;
-    const lim = Math.max(1, Math.floor(limit));
+    const lim = requireIntegerInRange(limit, "list_claims limit", 1, 1000);
     assertSharedClaimScope(sharedScope);
     const tx = this.db.transaction(() => {
       this.requireRoom(roomId);
@@ -7444,10 +7465,10 @@ export class ChatStore {
                   CASE WHEN length(note) > ${PREVIEW} THEN 1 ELSE 0 END AS note_cut,
                   strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) AS expires_at,
                   ceil(unixepoch(expires_at, 'subsec') - unixepoch(@cutoff, 'subsec')) AS expires_in_seconds
-           FROM claims WHERE ${scopeWhere} AND key > @after AND expires_at > @cutoff
+           FROM claims WHERE ${scopeWhere} AND key ${afterKey === undefined ? ">=" : ">"} @after AND expires_at > @cutoff
            ORDER BY key LIMIT @limit`,
         )
-        .all({ scope: scopeValue, after: afterKey, cutoff, limit: lim + 1 }) as {
+        .all({ scope: scopeValue, after: afterKey ?? "", cutoff, limit: lim + 1 }) as {
         claim_id: number;
         key: string;
         holder: string;
@@ -7490,9 +7511,20 @@ export class ChatStore {
   }
 }
 
-function safeParse(s: string): unknown {
+function safeParse(s: string, preserveNumbers = false): unknown {
   try {
-    return JSON.parse(s);
+    // A parsed JSON value is sent through JSON.stringify again, including
+    // for replay. Keep verbatim text if a numeric token would lose digits.
+    if (!preserveNumbers || !/[0-9]{15}|\.\d|[eE][+-]?\d{3}|-0/.test(s)) return JSON.parse(s);
+    return JSON.parse(s, (_key: string, value: unknown, context?: { source: string }) => {
+      if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0) ||
+          (context && context.source !== String(value) &&
+           (Math.abs(value) > Number.MAX_SAFE_INTEGER || value === 0 ||
+            context.source.replace(/[^0-9]/g, "").length > 15)))) {
+        throw new Error("Preserve the original JSON number");
+      }
+      return value;
+    });
   } catch {
     return s;
   }

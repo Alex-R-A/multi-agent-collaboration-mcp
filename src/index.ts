@@ -2129,7 +2129,7 @@ server.registerTool(
       if (codex_nudges && previous?.once && ["armed", "sending"].includes(previous.status)) {
         return fail("A one-time nudge is active in this room. Cancel it or wait for the outcome before enabling recurring notices.");
       }
-      const { created, skipped_directed_seqs } = store.joinRoom(target.id, agentId, {
+      const { created, skipped_directed_seqs, skipped_directed_truncated } = store.joinRoom(target.id, agentId, {
         cursorStart: cursor_start,
         role,
       });
@@ -2191,8 +2191,10 @@ server.registerTool(
         ...(skipped_directed_seqs !== undefined
           ? {
               skipped_directed_seqs,
-              skipped_directed_note:
-                `the skipped backlog held ${skipped_directed_seqs.length} ` +
+              skipped_directed_truncated,
+              skipped_directed_note: skipped_directed_truncated
+                ? "More than 20 messages were addressed to you. Only the first 20 are listed. Page read_history in this room to review the full skipped backlog."
+                : `the skipped backlog held ${skipped_directed_seqs.length} ` +
                 "message(s) addressed to you (seqs listed). my_mentions and " +
                 "catch_up will not show them: read each with " +
                 `get_message({seq, room: "${target.name}"}).`,
@@ -4142,19 +4144,19 @@ server.registerTool(
       touchCapturedRoom(roomId, agentId);
       const lost = lossDisclosure(agentId);
       const requested = max_bytes ?? DEFAULT_MAX_BYTES;
+      const routing = { ...lost, room_id: roomId, room_name: roomName };
+      const reserve = JSON.stringify(routing).length - 1;
+      if (requested - reserve < MIN_CATCH_UP_RESULT_BUDGET) {
+        return fail(`read_history requires max_bytes of at least ${reserve + MIN_CATCH_UP_RESULT_BUDGET} in this room.`);
+      }
       return ok({
-        ...lost,
-        room_id: roomId,
-        room_name: roomName,
+        ...routing,
         ...store.readHistory(
           roomId,
           limit ?? 50,
           before_seq,
           preview_chars,
-          Math.max(
-            MIN_CATCH_UP_RESULT_BUDGET,
-            requested - disclosureReserve(lost),
-          ),
+          requested - reserve,
           agentId,
         ),
       });
@@ -4787,7 +4789,7 @@ server.registerTool(
       const { claims, total, next_key, size_trimmed } = store.listClaims(
         roomId,
         limit ?? 200,
-        after_key ?? "",
+        after_key,
         shared_scope ?? null,
       );
       return ok({

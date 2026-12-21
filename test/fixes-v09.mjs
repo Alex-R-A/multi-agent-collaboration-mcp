@@ -42,18 +42,21 @@ const check = (n, c, x) => {
   const s = new ChatStore(join(dir, "t.db"));
   const r = mkRoom(s, "r", null, null).id;
   mkAgent(s, "a"); s.joinRoom(r, "a", {});
-  // 10 large replies; preview_chars shrinks them so boundByBytes would fit all
-  // it fetched -- but fetchBounded stopped on the raw budget with rows behind.
+  // A preview should make all ten large replies fit. A smaller budget
+  // must still disclose omitted replies when even their previews do not fit.
   const root = s.postMessage(r, "a", "root", "text", null, null, null).seq;
   for (let i = 0; i < 10; i++) {
     s.postMessage(r, "a", "R" + i + ".".repeat(50000), "text", null, root, null);
   }
   const th = s.getThread(r, root, 3, 10);
   check(
-    "get_thread flags byte_limited when a preview cut hides replies",
-    th.replies.length < 10 && th.byte_limited === true,
+    "get_thread returns every reply that fits as a preview",
+    th.replies.length === 10 && !th.byte_limited && th.replies.every(row => row.content.length === 10),
     { replies: th.replies.length, byte_limited: th.byte_limited },
   );
+  const small = s.getThread(r, root, 3, 2000, 4000);
+  check("get_thread still flags omitted replies under a tight budget",
+    small.replies.length < 10 && small.byte_limited === true, small.replies.length);
   // 10 whitespace-heavy JSON matches: reparse compacts them below raw size.
   const gap = " ".repeat(60000);
   for (let i = 0; i < 10; i++) {
