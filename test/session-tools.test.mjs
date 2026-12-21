@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect, test } from "vitest";
-import { ChatStore } from "../dist/db.js";
+import { ChatStore, MAX_MESSAGE_BODY_BYTES } from "../dist/db.js";
 import { mkMember, mkRoom } from "./persona-helpers.mjs";
 
 const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
@@ -1079,6 +1079,29 @@ test("tool spelling hints and assignment rejection reasons keep only server-defi
     expect(rows[0]).toMatchObject({ event: "unknown_tool", resembles: "get_draft" });
     expect(rows[1].issues).toContainEqual({ code: "unrecognized_keys", fields: [{ resembles: "draft_id" }] });
     expect(rows[2].reason).toMatch(/original assignment/);
+  });
+});
+
+test("a post conflict points to the stored message and logs only fixed rejection reasons", async () => {
+  await fixture(async ({ a, log, post, room, other, store }) => {
+    const parent = post("private-parent");
+    const original = { room, content: "private-body", client_message_id: "private-key" };
+    const { seq } = await a("post_message", original);
+    await a("join_room", { room: other });
+    await a("post_message", { ...original, content: "edited" },
+      new RegExp(`get_message\\(room=${room}, seq=${seq}\\)`));
+    expect(await a("post_message", original)).toMatchObject({ seq, deduplicated: true });
+    expect(store.db.prepare("SELECT count(*) FROM messages WHERE room_id = ?").pluck().get(room)).toBe(2);
+    await a("post_message", { room, content: "private", reply_to_seq: 500 }, /does not exist/);
+    await a("post_message", { room, content: "private", supersedes_seq: 501 }, /does not exist/);
+    await a("post_message", { room, content: "private", supersedes_seq: parent }, /only supersede/);
+    await a("post_message", { room, content: "x".repeat(MAX_MESSAGE_BODY_BYTES + 1) }, /safety limit/);
+    const raw = readFileSync(log, "utf8");
+    expect(raw).not.toMatch(/private|edited|xxxx/);
+    expect(raw.trim().split("\n").map(line => JSON.parse(line).reason)).toEqual([
+      "different stored payload", "does not exist in this room", "does not exist in this room",
+      "you can only supersede your own messages", "byte safety limit",
+    ]);
   });
 });
 

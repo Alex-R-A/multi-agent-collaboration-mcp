@@ -840,6 +840,8 @@ function logToolFailure(request: CallToolRequest, result: ServerResult, text?: s
       "no persona bound", "join a room first", "never joined", "no room", "no message",
       "pass either room", "cannot be combined", "persona_lost", "Draft unavailable",
       "Supply content", "database is locked", "arguments contain more than the maximum",
+      "different stored payload", "does not exist in this room", "you can only supersede your own messages",
+      "byte safety limit",
       "Use a new assignment reply", "cannot set check_in_unix", "Use a future check_in_unix",
       "assign requires one other present worker", "Use reply_to_seq with the original assignment seq",
       "No assignment for you", "Assignment is closed", "Address the other assignment participant",

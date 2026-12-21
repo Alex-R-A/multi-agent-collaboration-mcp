@@ -3687,7 +3687,8 @@ export class ChatStore {
         if (prior) {
           if (prior.same_payload !== 1) {
             throw new Error(
-              `client_message_id "${clientMessageId}" is already attached to a different stored payload in this room`,
+              "client_message_id is already attached to a different stored payload in this room. " +
+              `No new post. Read the committed message with get_message(room=${roomId}, seq=${prior.seq}) before retrying.`,
             );
           }
           return {
