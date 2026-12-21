@@ -120,7 +120,7 @@ async function freePort() {
 
 test.each([true, false])("generated watcher uses the MCP database in a separate shell (custom: %s)", async custom => {
   const home = mkdtempSync(join(tmpdir(), "agent-chat-home-"));
-  const db = join(home, "team's chat", "room.db");
+  const db = custom ? join(home, "team's chat", "room.db") : join(home, ".agent-chat-mcp", "chat.db");
   const env = { HOME: home, USERPROFILE: home };
   const client = new Client({ name: "watcher-test", version: "1" });
   try {
@@ -134,13 +134,18 @@ test.each([true, false])("generated watcher uses the MCP database in a separate 
     const joined = await call("join_room", { room: "team" });
     const watch = await call("get_watcher_command", { room: "team", timeout: 1 });
     for (const { poller_launch: launch } of [joined, watch]) {
-      expect(launch.args.includes("--db")).toBe(custom);
-      if (custom) expect(launch.args[launch.args.indexOf("--db") + 1]).toBe(db);
+      expect(launch.args.filter(arg => arg === "--db")).toHaveLength(1);
+      expect(launch.args[launch.args.indexOf("--db") + 1]).toBe(db);
     }
     const { command, args } = watch.poller_launch;
-    const result = spawnSync(command, args, { env, encoding: "utf8", timeout: 10000 });
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ has_updates: false, timed_out: true });
+    const shell = join(home, "shell");
+    const other = join(home, "other.db");
+    for (const shellEnv of [{ HOME: shell, USERPROFILE: shell }, { ...env, AGENT_CHAT_DB: other }]) {
+      const result = spawnSync(command, args, { env: shellEnv, encoding: "utf8", timeout: 10000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ has_updates: false, timed_out: true });
+    }
+    expect(existsSync(other + ".issues.jsonl")).toBe(false);
   } finally {
     await client.close();
     rmSync(home, { recursive: true, force: true });

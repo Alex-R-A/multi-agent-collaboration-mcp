@@ -22,8 +22,8 @@
 - New OpenCode configurations use `mcp.servers`. Upgrades keep disabled
   entries disabled. Global Claude settings can coexist with project entries
   that use the same executable.
-- With a custom database, generated watcher commands now include its
-  absolute path. This path can appear in tool replies, process listings
+- Generated watcher commands now include the absolute database path even
+  for the default database. It can appear in tool replies, process listings
   and shell history. See [file locations](Installation.md#where-agent-chat-keeps-state).
 - Follow the [upgrade guide](Installation.md#upgrading-from-an-earlier-version)
   with the new admin command. It accepts databases from the published

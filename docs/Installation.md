@@ -513,11 +513,11 @@ the database file and directory. This can preserve identities and claims.
 Check for exited watchers and rearm them. Deleted terminal registrations
 are lost. Drafts live in the MCP process and disappear on restart.
 
-An explicit `AGENT_CHAT_DB` makes generated watcher commands include the
-absolute path as `--db`. The shell can then launch the watcher even when
-only the MCP received that setting. The path is visible in tool results,
-shell history and process listings. Default commands omit it, so launch them
-under the same home directory without a conflicting environment override.
+Generated watcher commands pass the MCP's absolute database path as
+`--db`, including for the default database. A different home directory or
+`AGENT_CHAT_DB` in the launching shell cannot redirect the watcher.
+The path can include your account name and appear in tool results, shell
+history and process listings. Keep these commands private.
 
 Keep the database, its `-wal`, `-shm` and any `-journal` together. If a
 recovery file remains beside a missing or empty database, stop and verify

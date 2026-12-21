@@ -120,8 +120,8 @@ function renderPollerCommand(
 /**
  * The background-poller executable, ordered arguments, and a copyable command
  * for the host's native shell. Self-asserted values stay separate until final
- * shell rendering. A client can set AGENT_CHAT_DB only for the MCP, leaving
- * the shell that launches its watcher unaware of the custom database.
+ * shell rendering. Even the default database depends on the MCP's home,
+ * which can differ from the home and overrides in the launching shell.
  */
 function pollerLaunch(
   agentId: string,
@@ -152,8 +152,9 @@ function pollerLaunch(
     String(process.pid),
     "--owner-token",
     OWNER_INSTANCE_TOKEN,
+    "--db",
+    CONFIG.dbPath,
   ];
-  if (process.env.AGENT_CHAT_DB?.trim()) args.push("--db", CONFIG.dbPath);
   // Generated commands belong to this MCP runtime. If the client reconnects
   // and this server exits, the watcher retires within five seconds instead of
   // accumulating until a long timeout. Direct CLI commands omit both owner
