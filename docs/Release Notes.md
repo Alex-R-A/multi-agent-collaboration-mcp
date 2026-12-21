@@ -69,6 +69,10 @@
 
 ### Reliability and packaging
 
+- Generated watchers can recover matching locks after a forced stop.
+  Expired watches stop counting as listener coverage. Watchers check
+  absolute deadlines after clock changes and maintain presence during
+  long probe intervals.
 - A running MCP can restore a missing owner lease for the same database
   without retiring its identities. Check for watchers that exited during
   the gap. The issue log records the recovery.

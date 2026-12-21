@@ -3,7 +3,7 @@
 // skipped (no write attempt) while the membership was seen recently.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,6 +69,89 @@ function setup() {
   store.joinRoom(quiet, peer);
   return { store, busy, quiet, me, peer };
 }
+
+test.each(["chat", "assignment"])("two restarts after a killed owned watcher elect one replacement (%s)", async mode => {
+  const { store, quiet, me, peer } = setup();
+  const lease = ownerLease(process.pid);
+  const args = ["--agent", me, "--room", String(quiet), ...lease.args, "--timeout", "20"];
+  const locks = () => readdirSync(dirname(lease.path)).filter(f => f.endsWith(mode === "chat" ? ".lock" : ".assignment-lock"));
+  try {
+    if (mode === "assignment") {
+      const task = store.postMessage(quiet, me, "check", "text", [peer], null, null, {
+        assignment: "assign", checkInUnix: Math.floor(Date.now() / 1000) + 90,
+      });
+      args.push("--assignment-seqs", String(task.seq));
+    }
+    const first = startPoller(args);
+    await expect.poll(() => locks().length && statSync(join(dirname(lease.path), locks()[0])).size,
+      { timeout: 3000 }).toBeGreaterThan(0);
+    first.child.kill("SIGKILL");
+    await first.done;
+    expect(locks()).toHaveLength(1);
+    const contenders = [startPoller(args), startPoller(args)];
+    const loser = await Promise.race(contenders.map(p => p.done));
+    expect(loser.code, loser.stderr).toBe(2);
+    expect(loser.stderr).toMatch(/live pid/);
+    const active = contenders.filter(p => p.child.exitCode === null);
+    expect(active).toHaveLength(1);
+    const duplicate = await startPoller([...args, "--ok-if-running"]).done;
+    expect(duplicate.code, duplicate.stderr).toBe(0);
+    expect(JSON.parse(duplicate.stdout)).toMatchObject({ already_watching: true, pid: active[0].child.pid });
+    expect(locks()).toHaveLength(1);
+    const logs = readFileSync(db + ".issues.jsonl", "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(logs.filter(entry => entry.event === "watcher_lock_recovered")).toHaveLength(1);
+    active[0].child.kill("SIGTERM");
+    await active[0].done;
+  } finally {
+    store.close();
+  }
+}, 12000);
+
+test("a watcher losing its lock cannot deliver or remove the replacement's lock", async () => {
+  const { store, quiet, me, peer } = setup();
+  const lease = ownerLease(process.pid);
+  const args = ["--agent", me, "--room", String(quiet), ...lease.args, "--timeout", "10"];
+  const locks = () => readdirSync(dirname(lease.path)).filter(f => f.endsWith(".lock"));
+  try {
+    store.postMessage(quiet, peer, "deliver once", "text", [me], null, null);
+    const first = startPoller(args, { AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS: "1200" });
+    await expect.poll(() => locks().length, { timeout: 2000 }).toBe(1);
+    const path = join(dirname(lease.path), locks()[0]);
+    await expect.poll(() => statSync(path).size).toBeGreaterThan(0);
+    rmSync(path);
+    const next = startPoller(args, { AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS: "2100" });
+    const old = await first.done;
+    expect(old.code).toBe(2);
+    expect(old.stderr).toContain("lock lost");
+    expect(old.stdout).toBe("");
+    expect(JSON.parse(readFileSync(path, "utf8")).pid).toBe(next.child.pid);
+    const delivered = await next.done;
+    expect(delivered.code, delivered.stderr).toBe(0);
+    expect(JSON.parse(delivered.stdout).has_updates).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
+test("a process finishing an expired command does not count as active coverage", async () => {
+  const { store, quiet, me } = setup();
+  const lease = ownerLease(process.pid);
+  const args = ["--agent", me, "--room", String(quiet), ...lease.args, "--ok-on-timeout"];
+  try {
+    const { runningWatchers, backgroundWatcherFor } = await import("../web/watchers.mjs");
+    const old = startPoller([...args, "--until", "1"], { AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS: "1600" });
+    const locks = () => readdirSync(dirname(lease.path)).filter(f => f.endsWith(".lock"));
+    await expect.poll(() => locks().length, { timeout: 2000 }).toBe(1);
+    const duplicate = await startPoller([...args, "--ok-if-running", "--timeout", "2"]).done;
+    expect(duplicate.code).toBe(2);
+    expect(duplicate.stderr).toMatch(/live pid/);
+    expect(old.child.exitCode).toBeNull();
+    expect(backgroundWatcherFor(runningWatchers(db), me, quiet)).toBeNull();
+    expect(JSON.parse((await old.done).stdout).timed_out).toBe(true);
+  } finally {
+    store.close();
+  }
+});
 
 test("a manual watcher refreshes its lock during a long interval without writing presence", async () => {
   const { store, me, quiet } = setup();
@@ -139,6 +222,23 @@ test("a quiet verdict needs a probe that started at or after the deadline", asyn
   expect(quietRun.elapsedMs).toBeLessThan(3_000);
 }, 15_000);
 
+test("a future lease timestamp can recover after a backward clock step", async () => {
+  const { store, quiet, me, peer } = setup();
+  try {
+    const lease = ownerLease(process.pid, { ageMs: -30000 });
+    store.postMessage(quiet, peer, "waiting", "text", null, null, null);
+    const watch = startPoller(["--agent", me, "--room", String(quiet), ...lease.args, "--timeout", "5"]);
+    await sleep(1100);
+    expect(watch.child.exitCode).toBeNull();
+    touch(lease.path);
+    const result = await watch.done;
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).has_updates).toBe(true);
+  } finally {
+    store.close();
+  }
+}, 9000);
+
 test("a stale owner lease gets a bounded grace; a dead or foreign owner fails at once", async () => {
   const { store, quiet, me, peer } = setup();
   store.markRead(quiet, me);
@@ -161,7 +261,7 @@ test("a stale owner lease gets a bounded grace; a dead or foreign owner fails at
   const staleLease = ownerLease(process.pid, { ageMs: 20_000 });
   const gaveUp = await startPoller([...scope, ...staleLease.args, "--timeout", "30"]).done;
   expect(gaveUp.code).toBe(2);
-  expect(gaveUp.stderr).toMatch(/owner MCP process instance \d+ has ended/);
+  expect(gaveUp.stderr).toMatch(/owner lease stayed stale for MCP process \d+/);
   expect(gaveUp.elapsedMs).toBeGreaterThan(5_000);
   expect(gaveUp.elapsedMs).toBeLessThan(9_000);
 

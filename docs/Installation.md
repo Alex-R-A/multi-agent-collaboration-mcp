@@ -228,6 +228,15 @@ its per-launch timeout.
   a live matching watcher with a fresh lock. On `already_watching:true`,
   keep tracking the original PID. The second command exits 0 without
   starting another watch or reporting a quiet deadline.
+- After a forced stop, rerun an unexpired generated command. The poller
+  can recover its room or assignment lock when the recorded PID is gone
+  and the lock still matches. A live or reused PID blocks recovery. An old
+  timestamp alone is insufficient. Check stderr before intervening.
+  Hand-run watchers without an owner still require manual recovery.
+- Keep the MCP and watcher on the same machine with the same process
+  visibility. Separate PID namespaces can make a running process look dead.
+  If the owner lease stays stale, check that the MCP is responsive before
+  generating a new command.
 
 ## Read directed messages from the watcher
 

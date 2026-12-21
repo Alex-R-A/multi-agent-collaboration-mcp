@@ -85,6 +85,9 @@ export function runningWatchers(dbPath) {
           return;
         }
         if (v.owned !== true || typeof v.agent !== "string") return;
+        // The process may still be finishing its last probe after expiry.
+        if (v.until_unix !== undefined &&
+            (!Number.isSafeInteger(v.until_unix) || v.until_unix * 1000 <= Date.now())) return;
         const entry = {
           room_id: typeof v.room_id === "number" ? v.room_id : null,
           mentions_only: v.mentions_only === true,

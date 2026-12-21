@@ -238,6 +238,26 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
+test("an absolute deadline crossed during a probe ends the listening window", () => {
+  const fixture = createFixture("poller-until-clock");
+  try {
+    const jump = "const now = Date.now; setTimeout(() => { Date.now = () => now() + 120000 }, 600).unref()";
+    const result = spawnSync(process.execPath, [
+      "--import", "data:text/javascript," + encodeURIComponent(jump),
+      ...pollerArgs(fixture, 30), "--until", String(Math.floor(Date.now() / 1000) + 60), "--ok-on-timeout",
+    ], {
+      encoding: "utf8",
+      env: { ...pollerEnv(fixture), AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS: "1000" },
+      timeout: 4500,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ has_updates: false, timed_out: true });
+  } finally {
+    destroyFixture(fixture);
+  }
+}, 7000);
+
 test("finite timeout uses monotonic time when the wall clock stops", () => {
   const fixture = createFixture("poller-monotonic-timeout");
   try {

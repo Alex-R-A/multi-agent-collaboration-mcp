@@ -237,14 +237,20 @@ test("a long-running owned watcher keeps its lock fresh past the 30 s window", a
     const now = Date.now() / 1000;
     utimesSync(lease, now, now);
   }, 2_000);
-  const child = spawn(process.execPath, [POLLER, "--agent", me, "--owner-pid", String(process.pid), "--owner-token", token, "--timeout", "60"], {
+  const child = spawn(process.execPath, [POLLER, "--agent", me, "--owner-pid", String(process.pid), "--owner-token", token, "--timeout", "60", "--interval", "3600"], {
     env: { ...process.env, AGENT_CHAT_DB: db },
     stdio: "ignore",
   });
   try {
     const { runningWatchers, backgroundWatcherFor } = await import("../web/watchers.mjs");
-    await sleep(38_000);
+    // Make a heartbeat due after the initial probe but before the next one.
+    await sleep(2_000);
+    const old = "2001-01-01 00:00:00";
+    store.db.prepare("UPDATE memberships SET last_seen = ? WHERE room_id = ? AND agent_id = ?").run(old, room, me);
+    await sleep(36_000);
     expect(child.exitCode).toBe(null);
+    expect(store.db.prepare("SELECT unixepoch(last_seen) FROM memberships WHERE room_id = ? AND agent_id = ?")
+      .pluck().get(room, me)).toBeGreaterThan(Date.now() / 1000 - 38);
     for (let i = 0; i < 500; i++) {
       const stale = join(lockDir, i.toString(16).padStart(64, "0") + ".lock");
       writeFileSync(stale, "{}");

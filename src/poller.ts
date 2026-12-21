@@ -339,8 +339,8 @@ type Owner = { pid: number; token: string; lockDir: string };
 
 /**
  * "stale" means the owner process exists and its lease names this exact
- * instance, but the lease has not been refreshed recently. That is what a
- * suspended (or just-resumed) server looks like, so it earns a bounded grace
+ * instance, but the timestamp is outside the freshness window. A clock
+ * adjustment or just-resumed server earns a bounded grace
  * period; a missing process, a mismatched token or an unreadable lease is
  * "dead" at once.
  */
@@ -353,8 +353,7 @@ function ownerState(owner: Owner): "alive" | "stale" | "dead" {
     const value = metadata.value as { pid?: unknown; token?: unknown };
     if (value.pid !== owner.pid || value.token !== owner.token) return "dead";
     const ageMs = Date.now() - metadata.mtimeMs;
-    if (ageMs < -FUTURE_TOLERANCE_MS) return "dead";
-    return ageMs <= OWNER_LEASE_MAX_AGE_MS ? "alive" : "stale";
+    return ageMs >= -FUTURE_TOLERANCE_MS && ageMs <= OWNER_LEASE_MAX_AGE_MS ? "alive" : "stale";
   } catch {
     return "dead";
   }
@@ -381,7 +380,9 @@ async function ownerConfirmed(owner: Owner): Promise<boolean> {
     const now = performance.now();
     ownerStaleSinceMs ??= now;
     const left = ownerStaleSinceMs + OWNER_STALE_GRACE_MS - now;
-    if (left <= 0) return false;
+    if (left <= 0) {
+      argumentError(`owner lease stayed stale for MCP process ${owner.pid}. Check its activity and regenerate the poller command`);
+    }
     await sleep(Math.min(OWNER_STALE_RECHECK_MS, left));
   }
 }
@@ -399,7 +400,10 @@ type LockDescription = {
   owned: boolean;
 };
 
-function acquireLock(path: string, token: string, about: LockDescription, okIfRunning: boolean, untilUnix?: number) {
+function acquireLock(
+  path: string, token: string, about: LockDescription, okIfRunning: boolean,
+  untilUnix?: number, recoveryDb?: Database.Database,
+): { already_watching: true; pid: number; started_unix: number; until_unix?: number } | undefined {
   try {
     const fd = openSync(path, "wx", 0o600);
     try {
@@ -418,6 +422,7 @@ function acquireLock(path: string, token: string, about: LockDescription, okIfRu
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     let owner: number | undefined;
+    let observedToken: string | undefined;
     const retrySignal = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < LOCK_METADATA_READ_ATTEMPTS; attempt++) {
       try {
@@ -427,18 +432,22 @@ function acquireLock(path: string, token: string, about: LockDescription, okIfRu
           typeof metadata.pid === "number" &&
           Number.isSafeInteger(metadata.pid) &&
           metadata.pid > 0 &&
+          metadata.pid <= 2_147_483_647 &&
           typeof metadata.token === "string" &&
           metadata.token.length > 0
         ) {
           owner = metadata.pid;
+          observedToken = metadata.token;
           const age = Date.now() - mtimeMs;
+          const until = typeof metadata.until_unix === "number" && Number.isSafeInteger(metadata.until_unix)
+            ? metadata.until_unix : undefined;
           if (okIfRunning && age >= -FUTURE_TOLERANCE_MS && age <= 30_000 &&
+              (metadata.until_unix === undefined || (until !== undefined && until * 1000 > Date.now())) &&
               Object.entries(about).every(([key, expected]) => metadata[key] === expected) &&
               typeof metadata.started_unix === "number" && Number.isSafeInteger(metadata.started_unix) &&
               metadata.started_unix > 0 && metadata.started_unix <= mtimeMs / 1000 + 1 &&
               processIsAlive(owner)) {
-            return { already_watching: true, pid: owner, started_unix: metadata.started_unix,
-              until_unix: Number.isSafeInteger(metadata.until_unix) ? metadata.until_unix : undefined };
+            return { already_watching: true, pid: owner, started_unix: metadata.started_unix, until_unix: until };
           }
           break;
         }
@@ -463,8 +472,28 @@ function acquireLock(path: string, token: string, about: LockDescription, okIfRu
         `watcher lock references live pid ${owner}; refusing a duplicate (lock: ${path})`,
       );
     }
-    // Fail closed. Automatic stale-lock stealing needs a second interprocess
-    // lock to avoid two reapers deleting each other's replacement.
+    if (recoveryDb && about.owned) {
+      // Serialize recovery only. Another starter may already have replaced
+      // the dead lock. Never unlink a new token, even at the same path.
+      const deadPid = owner;
+      const removed = recoveryDb.transaction(() => {
+        let current: Record<string, unknown>;
+        try {
+          current = readPrivateMetadata(path).value as Record<string, unknown>;
+        } catch {
+          return false;
+        }
+        if (current?.pid !== deadPid || current.token !== observedToken ||
+            current.owned !== true || current.db !== about.db || current.agent !== about.agent ||
+            current.room_id !== about.room_id || current.mentions_only !== about.mentions_only ||
+            processIsAlive(deadPid)) return false;
+        unlinkSync(path);
+        return true;
+      }).immediate();
+      if (removed) pollerIssue("watcher_lock_recovered");
+      // Retry exclusive creation once, without another recovery attempt.
+      return acquireLock(path, token, about, okIfRunning, untilUnix);
+    }
     argumentError(
       `stale watcher lock file: ${path}; remove only this exact file, then retry`,
     );
@@ -477,17 +506,21 @@ const sleep = (milliseconds: number) =>
 async function sleepWhileOwnerAlive(
   milliseconds: number,
   owner: Owner | undefined,
+  untilMs: number,
+  heartbeat: (now: number) => void,
 ): Promise<boolean> {
   // Both kinds need a fresh lock for --ok-if-running, even on hour-long
   // intervals. Only an owned watcher checks its MCP and updates last_seen.
   const tick = owner ? 5_000 : 15_000;
   const deadline = performance.now() + milliseconds;
   for (;;) {
-    const remaining = deadline - performance.now();
+    const remaining = Math.min(deadline - performance.now(), untilMs - Date.now());
     if (remaining <= 0) return true;
     await sleep(Math.min(tick, remaining));
     if (owner && !(await ownerConfirmed(owner))) return false;
-    touchLocks();
+    verifyLocks(true);
+    const now = performance.now();
+    if (owner && now < deadline && Date.now() < untilMs) heartbeat(now);
   }
 }
 
@@ -516,10 +549,21 @@ function pollerIssue(event: string, error?: unknown) {
   writeIssue(logDb, "poller", event, { phase, room_id: roomId, code: issueCode(error), field });
 }
 const lockPaths: string[] = [];
-/** Fresh timestamps distinguish live watchers from stale locks with reused PIDs. */
-function touchLocks(): void {
+/** A deleted lock may already have a new owner when a suspended watcher resumes. */
+function verifyLocks(refresh: boolean): void {
   const now = new Date();
   for (const lockPath of lockPaths) {
+    let token: unknown;
+    try {
+      token = (readPrivateMetadata(lockPath).value as { token?: unknown }).token;
+    } catch {
+      // An unreadable lock cannot establish exclusive ownership.
+    }
+    if (token !== lockToken) {
+      ownsLock = false;
+      argumentError("watcher lock lost or replaced. Check for another watcher before restarting");
+    }
+    if (!refresh) continue;
     try {
       utimesSync(lockPath, now, now);
     } catch (error) {
@@ -561,6 +605,7 @@ function terminate(code: number): never {
 process.once("exit", cleanup);
 process.once("SIGHUP", () => terminate(129));
 process.once("SIGINT", () => terminate(130));
+if (process.platform === "win32") process.once("SIGBREAK", () => terminate(130));
 process.once("SIGTERM", () => terminate(143));
 process.stdout.once("error", error => {
   pollerIssue("stdout_disconnected", error);
@@ -947,7 +992,7 @@ try {
     mentions_only: args.mentionsOnly,
     include_messages: args.includeMessages,
     owned: args.ownerPid !== undefined,
-  }, args.okIfRunning, args.untilUnix);
+  }, args.okIfRunning, args.untilUnix, heartbeatEnabled ? conn : undefined);
   if (duplicate) {
     await new Promise<void>((done, reject) => {
       process.stdout.write(JSON.stringify(duplicate) + "\n", error => error ? reject(error) : done());
@@ -1097,8 +1142,11 @@ try {
       return { ...hit, messages: messages.length ? messages : undefined, more_directed: rows.length > messages.length };
     }).deferred;
   }
-  const deadline = performance.now() + Math.min(args.timeoutSeconds * 1000,
-    args.untilUnix === undefined ? Infinity : Math.max(0, args.untilUnix * 1000 - Date.now()));
+  // The monotonic cap survives clock rollback. Also honor the absolute end
+  // on resume, including systems where monotonic time pauses during sleep.
+  const untilMs = args.untilUnix === undefined ? Infinity : args.untilUnix * 1000;
+  const deadline = performance.now() + Math.min(args.timeoutSeconds * 1000, Math.max(0, untilMs - Date.now()));
+  const remainingMs = () => Math.min(deadline - performance.now(), untilMs - Date.now());
   const scope = {
     room: resolvedRoom?.id ?? null, mentions_only: args.mentionsOnly,
     include_messages: args.includeMessages, assignment_seqs: args.assignmentSeqs,
@@ -1109,11 +1157,10 @@ try {
   // a message committed just before the deadline as quiet. At most one extra
   // probe, so the loop stays bounded.
   const probeStallMs = Math.max(0, Number(process.env.AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS) || 0);
-  let probeStartedAt = 0;
   let finalProbeDone = false;
   for (;;) {
     await assertOwnerAlive();
-    probeStartedAt = performance.now();
+    const startedExpired = remainingMs() <= 0;
     // Probe before deciding that the deadline is quiet. The final sleep lands
     // on the deadline; checking time first discarded messages that arrived
     // during that last interval and reported a false timeout.
@@ -1124,8 +1171,9 @@ try {
     // A probe may wait on a database writer. Recheck the exact process
     // instance before delivering or writing a heartbeat afterward.
     await assertOwnerAlive();
+    verifyLocks(false);
     if (hit) {
-      const ended = args.untilUnix !== undefined && performance.now() >= deadline;
+      const ended = args.untilUnix !== undefined && (finalProbeDone || startedExpired || remainingMs() <= 0);
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
           JSON.stringify({
@@ -1182,12 +1230,11 @@ try {
       exitCode = 0;
       break;
     }
-    const now = performance.now();
-    if (now >= deadline && probeStartedAt < deadline && !finalProbeDone) {
+    if (!startedExpired && !finalProbeDone && remainingMs() <= 0) {
       finalProbeDone = true;
       continue;
     }
-    if (now >= deadline) {
+    if (startedExpired || finalProbeDone) {
       if (args.timeoutOk) {
         await new Promise<void>((resolveWrite, rejectWrite) => {
           process.stdout.write(
@@ -1210,12 +1257,14 @@ try {
       }
       break;
     }
-    heartbeat(now);
-    const remaining = deadline - performance.now();
+    heartbeat(performance.now());
+    const remaining = remainingMs();
     if (remaining <= 0) continue;
     const ownerAlive = await sleepWhileOwnerAlive(
       Math.min(args.intervalSeconds * 1000, remaining),
       owner,
+      untilMs,
+      heartbeat,
     );
     if (!ownerAlive) {
       argumentError(
@@ -1230,6 +1279,8 @@ try {
   const ended = /^(owner MCP process instance |retired_identity:|left_room:|left_all_rooms:|no_room_memberships:)/.test(message);
   if (!(ownsLock && ended)) {
     const event = message.startsWith("watcher lock references live pid") ? "duplicate_watcher"
+      : message.startsWith("owner lease stayed stale") ? "owner_lease_stale"
+      : message.startsWith("watcher lock lost") ? "lock_lost"
       : message.startsWith("stale watcher lock file") ? "stale_lock"
       : message.startsWith("watcher lock metadata") ? "invalid_lock"
       : ended ? "stale_watcher_command" : "poller_failed";
