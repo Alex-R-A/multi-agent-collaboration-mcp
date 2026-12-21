@@ -258,6 +258,19 @@ test("narrow and interleaved FTS windows keep global rank, ties and continuation
   });
 });
 
+test("a long escaped reader ID cannot prevent a bounded prune refusal and replay", () => {
+  fixture(({ s, room, a, b, post }) => {
+    post(a);
+    post(a);
+    s.markRead(room, b, 2);
+    mkMember(s, room, "\u0001".repeat(200));
+    const result = s.pruneMessages(room, a, 1, false, { operationId: "trim", requestKey: "one" });
+    expect(result).toMatchObject({ refused: true, would_delete_unread: 1, deleted: 0 });
+    expect(result.blocking_agent_id).toBeUndefined();
+    expect(s.pruneReplay(a, "trim").result).toEqual(result);
+  });
+});
+
 test("prune chooses the earliest other reader, including ties and soft departures", () => {
   fixture(({ s, room, a, b, post }) => {
     const c = mkMember(s, room, "third");
@@ -268,8 +281,9 @@ test("prune chooses the earliest other reader, including ties and soft departure
     s.leaveRoom(room, b);
     const refuse = () => s.pruneMessages(room, a, 1, false);
     expect(refuse()).toMatchObject({ refused: true, min_read_seq: 1, would_delete_unread: 2 });
+    expect([b, c]).toContain(refuse().blocking_agent_id);
     s.markRead(room, c, 4);
-    expect(refuse()).toMatchObject({ refused: true, min_read_seq: 1, would_delete_unread: 2 });
+    expect(refuse()).toMatchObject({ refused: true, min_read_seq: 1, would_delete_unread: 2, blocking_agent_id: b });
     s.retireConnection({ agentId: b, connectionId: s.getPersona(b).connection_id });
     expect(refuse()).toEqual({ deleted: 3, kept: 1 });
   });

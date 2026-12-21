@@ -727,10 +727,12 @@ const mcpFixtureRun = (async () => {
     );
   }
   const missingPruneId = await call("prune_messages", {
+    expected_room: pruneRoom,
     keep_last: 3,
     force: true,
   });
   const firstPrune = await call("prune_messages", {
+    expected_room: pruneRoom,
     operation_id: "v0120-prune-1",
     keep_last: 3,
     force: true,
@@ -758,6 +760,7 @@ const mcpFixtureRun = (async () => {
     force: true,
   });
   const unacknowledgedPrune = await call("prune_messages", {
+    expected_room: room,
     operation_id: "v0120-prune-2",
     keep_last: 3,
     force: true,
@@ -788,6 +791,7 @@ const mcpFixtureRun = (async () => {
 
   await call("join_room", { room: "prune-replay-mcp" });
   const secondPrune = await call("prune_messages", {
+    expected_room: pruneRoom,
     operation_id: "v0120-prune-2",
     ack_operation_id: "v0120-prune-1",
     keep_last: 3,

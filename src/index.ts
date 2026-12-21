@@ -20,6 +20,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
   closeSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -247,6 +248,8 @@ const roomRef = z
     z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   ])
   .transform((value) => String(value));
+const expectedActiveRoom = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional()
+  .describe("Numeric room_id from join_room. Reject if the active room changed.");
 // Validate process-level configuration before opening the shared
 // database. A typo must fail without mutating production state first.
 const store = (() => {
@@ -265,14 +268,8 @@ let ownerLeasePath: string | null = null;
 let ownerLeaseTimer: NodeJS.Timeout | null = null;
 let unregisterTerminal: (() => void) | undefined;
 
-function startOwnerLease(): void {
-  if (ownerLeasePath !== null) return;
-  if (store.path === ":memory:") {
-    // The server remains useful for ephemeral tests, although a detached
-    // process cannot observe another process's in-memory SQLite database.
-    return;
-  }
-  const lockDir = join(dirname(store.path), ".agent-chat-pollers");
+function publishOwnerLease(path: string, recovering: boolean): void {
+  const lockDir = dirname(path);
   mkdirSync(lockDir, { recursive: true, mode: 0o700 });
   const stat = lstatSync(lockDir);
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
@@ -286,7 +283,6 @@ function startOwnerLease(): void {
     throw new Error(`poller lock directory is group- or world-writable: ${lockDir}`);
   }
 
-  const path = join(lockDir, `owner-${process.pid}.lease`);
   const stagingPath = join(
     lockDir,
     `.owner-${process.pid}-${OWNER_INSTANCE_TOKEN}.tmp`,
@@ -299,6 +295,12 @@ function startOwnerLease(): void {
     );
     closeSync(fd);
     fd = null;
+    if (recovering) {
+      // Publish complete contents without replacing a file that reappeared.
+      linkSync(stagingPath, path);
+      unlinkSync(stagingPath);
+      return;
+    }
     try {
       // Atomic replacement on POSIX makes a reused PID publish its new token
       // without a missing-file window.
@@ -324,13 +326,34 @@ function startOwnerLease(): void {
     } catch {}
     throw error;
   }
+}
+
+function startOwnerLease(): void {
+  if (ownerLeasePath !== null || store.path === ":memory:") return;
+  const database = lstatSync(store.path, { bigint: true });
+  const path = join(dirname(store.path), ".agent-chat-pollers", `owner-${process.pid}.lease`);
+  publishOwnerLease(path, false);
   ownerLeasePath = path;
   ownerLeaseTimer = setInterval(() => {
     if (ownerLeasePath === null) return;
     const now = new Date();
     try {
-      utimesSync(ownerLeasePath, now, now);
+      try {
+        utimesSync(ownerLeasePath, now, now);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const current = lstatSync(store.path, { bigint: true });
+        if (!current.isFile() || current.dev !== database.dev || current.ino !== database.ino) {
+          throw new Error("database file changed");
+        }
+        publishOwnerLease(path, true);
+        publishedNudges = "";
+        recordIssue("owner_lease_restored");
+      }
     } catch (error) {
+      // Never clean up someone else's replacement on a failed recovery.
+      ownerLeasePath = null;
+      unregisterTerminal = undefined;
       void shutdown(1, `poller owner lease refresh failed: ${asMessage(error)}`);
       return;
     }
@@ -444,7 +467,7 @@ BACKGROUND POLLER
 - Codex CLI alternative: join_room with codex_nudges:true queues an automated notice on new unread mentions and replies. This may start a paid turn. No terminal watcher is needed. Check whoami for the current room's status. Queue acceptance does not confirm a read. Rejoin with codex_nudges:false to stop.
 
 RETENTION
-- prune_messages deletes old messages (refuses while any non-author member has them unread; force overrides). Generate a unique operation_id for a new prune; retry an uncertain response with the same id, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
+- prune_messages deletes old messages. Each new prune requires expected_room set to the active numeric room_id. Check it against the intended room before pruning. A refusal can identify a blocking_agent_id with unread history. Force overrides unread and open assignment protection. Generate a unique operation_id for a new prune. Retry an uncertain response with the same arguments, then acknowledge its ack_required result on the next new prune. A room seq you cite in a document stays valid until that message is pruned.
 
 CHAT REPORTS
 - report_chat_bug_or_request_feature files a bug in Agent Chat itself or a feature request, never a bug in the project you work on. The report is stored outside rooms, so pruning or deleting a room keeps it. A one-line notice is posted as you: into room when you pass it (it must succeed, or nothing is filed), else into your active room (best effort: announcement.announced:false carries the reason). refs: up to ${CHAT_REPORT_LIMITS.refs} {room, seq} messages in rooms you joined, checked when filed; a later prune shows as gone:true. Retry an uncertain call with the same operation_id; a different request under that id is refused.
@@ -1109,7 +1132,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** Resolve the active room and return its name from the same lookup. */
-function requireActive(): {
+function requireActive(expectedRoom?: number): {
   agentId: string;
   roomId: number;
   roomName: string;
@@ -1131,6 +1154,9 @@ function requireActive(): {
         "rejoined -- use list_rooms to see what remains, or create_room to " +
         "make a new one",
     );
+  }
+  if (expectedRoom !== undefined && expectedRoom !== session.roomId) {
+    throw new Error(`expected_room ${expectedRoom} does not match the active room ${active.id} (${JSON.stringify(active.name)}). Check the target before using join_room.`);
   }
   return { agentId, roomId: session.roomId, roomName: active.name };
 }
@@ -2432,14 +2458,14 @@ server.registerTool(
     title: "Leave room",
     description:
       "Soft-leave the active room: your read position is kept, rejoining " +
-      "resumes it. Clears the active room; your identity is kept (my_mentions " +
-      "and later joins still work).",
-    inputSchema: z.object({}).strict(),
+      "resumes it. Clears the active room, discards its private drafts and hides " +
+      "its assignments until you rejoin. Keeps your identity and claims. Pass expected_room to check the target.",
+    inputSchema: z.object({ expected_room: expectedActiveRoom }).strict(),
   },
-  async () => {
+  async ({ expected_room }) => {
     try {
       touchSession();
-      const { agentId, roomId } = requireActive();
+      const { agentId, roomId } = requireActive(expected_room);
       const left = store.leaveRoom(roomId, agentId);
       const session = currentSession();
       session.nudges.delete(roomId);
@@ -2450,7 +2476,9 @@ server.registerTool(
       // room. The membership row survives too, so its read position and role
       // are intact for a rejoin.
       session.roomId = null;
-      return ok({ left, room_id: roomId, agent_id: agentId });
+      return ok({ left, room_id: roomId, agent_id: agentId,
+        notice: "Assignments stay open but hidden until you rejoin. Leaving keeps your claims. " +
+          "When finished, call release_claim with room, key, claim_id and any original shared_scope." });
     } catch (e) {
       return failFrom(e);
     }
@@ -2739,7 +2767,7 @@ server.registerTool(
     title: "Post message",
     description:
       "Use require_present:true to reject absent recipients before posting. On recipient_unavailable, check list_agents and correct the recipients with draft_id. " +
-      "Post content (text/JSON) to the active or explicit joined room. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
+      "Post content (text/JSON) to the active or explicit joined room. Pass the original numeric room in replies, corrections and keyed retries. Sequence numbers and message keys are room-local. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
       "recipient state, and `crossed`: how many messages from others in that " +
       "room were past your read marker, including any you answered before marking. " +
       "Check unhandled messages with my_mentions for directed-only work or catch_up for the full room. `posted:true` means committed to SQLite only, not that a " +
@@ -2792,7 +2820,7 @@ server.registerTool(
         .optional()
         .describe(
           "Message body: a string, or a JSON object/array. Strings and " +
-            "object keys must be well-formed Unicode (no lone surrogates).",
+            "object keys must be well-formed Unicode (no lone surrogates). Send integers outside the safe range as strings.",
         ),
       to: z
         .array(
@@ -2977,7 +3005,7 @@ server.registerTool(
       // the serialized body too, but cannot recover this semantic distinction.
       const body = reuse ? draft.body : isText
         ? (content as string)
-        : stringifyWellFormedJson(content, "message content");
+        : stringifyWellFormedJson(content, "message content", { rejectUnsafeIntegers: true });
       if (Buffer.byteLength(body, "utf8") > MAX_MESSAGE_BODY_BYTES) {
         return fail(
           `message body exceeds the ${MAX_MESSAGE_BODY_BYTES}-byte safety limit`,
@@ -4470,20 +4498,23 @@ server.registerTool(
     title: "Set room intro",
     description:
       "Set or update the pinned intro/conventions for the active room. Pass an " +
-      "empty string to clear it. Joiners see this in join_room.",
+      "empty string to clear it. Pass expected_room and expected_pinned from join_room to avoid overwriting a different intro.",
     inputSchema: z.object({
+      expected_room: expectedActiveRoom,
+      expected_pinned: z.string().max(10_000).nullable().optional()
+        .describe("Exact pinned value from join_room, including null when unset. Omit to replace unconditionally."),
       text: z
         .string()
         .max(10_000)
         .describe("Pinned intro text (empty string clears it)"),
     }).strict(),
   },
-  async ({ text }) => {
+  async ({ text, expected_room, expected_pinned }) => {
     try {
       touchSession();
-      const { agentId, roomId } = requireActive();
+      const { agentId, roomId } = requireActive(expected_room);
       const value = text.length > 0 ? text : null;
-      store.setPinned(roomId, agentId, value);
+      store.setPinned(roomId, agentId, value, expected_pinned);
       return ok({ room_id: roomId, pinned: value });
     } catch (e) {
       return failFrom(e);
@@ -4516,6 +4547,7 @@ server.registerTool(
         .max(Number.MAX_SAFE_INTEGER)
         .nullable()
         .describe("Existing message number in the active room, or null to clear"),
+      expected_room: expectedActiveRoom,
       expected_revision: z
         .number()
         .int()
@@ -4524,10 +4556,10 @@ server.registerTool(
         .describe("Current handoff revision returned by join_room"),
     }).strict(),
   },
-  async ({ seq, expected_revision }) => {
+  async ({ seq, expected_revision, expected_room }) => {
     try {
       touchSession();
-      const { agentId, roomId, roomName } = requireActive();
+      const { agentId, roomId, roomName } = requireActive(expected_room);
       const result = store.setRoomHandoff(
         roomId,
         agentId,
@@ -4641,8 +4673,9 @@ server.registerTool(
       "working on it, e.g. 'file:src/db.ts' or 'task:B-414'. Atomic " +
       "single-winner (unlike 'I claim X' chat posts, which can cross). " +
       "Returns claim_id plus RFC3339-UTC expires_at. Claims expire after " +
-      "ttl_seconds (default 900); re-claim your own key to renew without " +
-      "changing claim_id. Retain that id for release_claim. Advisory only: " +
+      "ttl_seconds (default 900). Re-claim your key to renew with the same claim_id. " +
+      "Omit note to keep it and ttl_seconds to keep at least 900 seconds without shortening a longer claim. " +
+      "Retain that id for release_claim. Advisory only: " +
       "nothing is physically locked, and expiry does not prove a writer " +
       "stopped. Ownership is per agent_id. Claims are room-local unless " +
       "shared_scope explicitly selects one database-local namespace across " +
@@ -4687,8 +4720,8 @@ server.registerTool(
           roomId,
           key,
           agentId,
-          ttl_seconds ?? 900,
-          note ?? null,
+          ttl_seconds,
+          note,
           shared_scope ?? null,
         ),
       });
@@ -4824,15 +4857,17 @@ server.registerTool(
   {
     title: "Prune messages",
     description:
-      "Delete the oldest messages in the active room, keeping the newest " +
+      "Each new prune requires expected_room equal to the active numeric room_id. " +
+      "Delete the oldest messages in that room, keeping the newest " +
       "`keep_last` (kept seqs and future numbering unchanged). Open assignments protect their original posts " +
       "unless the manager retired or pruning is forced. Deletion ends tracking. Destructive, " +
       "not reversible. By default REFUSES (refused:true with " +
-      "would_delete_unread/min_read_seq) if any non-author member has not " +
+      "would_delete_unread, min_read_seq and a blocking_agent_id when available) if any non-author member has not " +
       "read a doomed message yet, including members that left; force=true " +
       "prunes anyway. Generate a unique operation_id for a new prune; retry " +
       "an uncertain response with the same id. " + ACK_RULE,
     inputSchema: z.object({
+      expected_room: expectedActiveRoom.describe("Required for new prunes. Use the numeric room_id. Old retries may omit it."),
       operation_id: z
         .string()
         .min(1)
@@ -4865,7 +4900,7 @@ server.registerTool(
         ),
     }).strict(),
   },
-  async ({ operation_id, ack_operation_id, keep_last, force }) => {
+  async ({ operation_id, ack_operation_id, keep_last, force, expected_room }) => {
     try {
       touchSession();
       if (ack_operation_id === operation_id) {
@@ -4881,7 +4916,7 @@ server.registerTool(
       const { agentId: boundAgentId } = requirePersona();
       const replay = store.pruneReplay(boundAgentId, operation_id);
       if (replay !== null) {
-        if (replay.request_key !== requestKey) {
+        if (replay.request_key !== requestKey || (expected_room !== undefined && replay.room_id !== expected_room)) {
           return fail(
             "prune_messages operation_id was already used with different arguments",
           );
@@ -4893,7 +4928,10 @@ server.registerTool(
           ...replay.result,
         });
       }
-      const { agentId, roomId } = requireActive();
+      if (expected_room === undefined) {
+        return fail("New prunes require expected_room. Verify the numeric room_id from join_room or whoami before retrying.");
+      }
+      const { agentId, roomId } = requireActive(expected_room);
       return ok({
         room_id: roomId,
         operation_id,
@@ -4922,7 +4960,7 @@ server.registerTool(
       "confirm=true. Destructive, not reversible, unauthenticated: any caller " +
       "can delete any room. Name-based deletion is refused so retrying an " +
       "uncertain request cannot delete a new room that reused the name. " +
-      "Returns the removed counts.",
+      "Pass expected_name with the numeric ID to catch a mistyped ID. Returns the removed counts.",
     inputSchema: z.object({
       room: z
         .number()
@@ -4930,17 +4968,21 @@ server.registerTool(
         .positive()
         .max(Number.MAX_SAFE_INTEGER)
         .describe("Immutable numeric room id to delete"),
+      expected_name: z.string().min(1).max(200).optional().describe("Exact name expected for this room ID"),
       confirm: z
         .boolean()
         .describe("Must be true; a guard against accidental deletion"),
     }).strict(),
   },
-  async ({ room, confirm }, extra) => {
+  async ({ room, confirm, expected_name }, extra) => {
     try {
       touchSession();
       const { agentId } = requirePersona();
       const target = store.getRoom(room);
       if (!target) return fail(`no room id ${room}`);
+      if (expected_name !== undefined && expected_name !== target.name) {
+        return fail(`expected_name does not match room ${room}. Verify the ID and name with list_rooms before deleting.`);
+      }
       if (confirm !== true) {
         return fail(`pass confirm:true to delete room ${target.id} ("${target.name}")`);
       }

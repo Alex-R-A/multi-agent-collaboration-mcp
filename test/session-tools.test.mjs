@@ -55,6 +55,37 @@ async function fixture(run, port) {
   }
 }
 
+test("a missing owner lease is restored with the same identity and live claim", async () => {
+  await fixture(async ({ a, agent, env, store, log }) => {
+    const locks = join(env.HOME, ".agent-chat-pollers");
+    const lease = join(locks, readdirSync(locks).find(name => name.endsWith(".lease")));
+    const original = readFileSync(lease, "utf8");
+    const { claim_id } = await a("claim", { key: "task:reader" });
+    for (const path of [lease, locks]) {
+      rmSync(path, { recursive: true });
+      await expect.poll(() => existsSync(lease) && readFileSync(lease, "utf8"), { timeout: 4500 }).toBe(original);
+      expect((await a("whoami")).agent_id).toBe(agent);
+      expect(store.getPersona(agent).retired_at).toBeNull();
+      expect((await a("list_claims")).claims[0].claim_id).toBe(claim_id);
+    }
+    const issues = readFileSync(log, "utf8");
+    expect(issues).toContain("owner_lease_restored");
+    expect(issues).not.toContain(JSON.parse(original).token);
+  });
+}, 12000);
+
+test.skipIf(process.platform === "win32")("a missing lease cannot be restored through a redirected lock directory", async () => {
+  await fixture(async ({ env, agent, store }) => {
+    const locks = join(env.HOME, ".agent-chat-pollers");
+    const other = join(env.HOME, "replacement");
+    mkdirSync(other);
+    rmSync(locks, { recursive: true });
+    symlinkSync(other, locks);
+    await expect.poll(() => store.getPersona(agent).retired_at, { timeout: 5000 }).not.toBeNull();
+    expect(readdirSync(other)).toEqual([]);
+  });
+}, 8000);
+
 test("assignment reads distinguish an empty task list from a lost identity", async () => {
   await fixture(async ({ a, room, agent, store }) => {
     const tools = ["list_assignments", "needs_my_attention"];
@@ -67,6 +98,69 @@ test("assignment reads distinguish an empty task list from a lost identity", asy
         expect(await a(name, args)).toMatchObject({ assignments: [], persona_lost: true, retired: true, missing: false });
       }
     }
+  });
+});
+
+test("room guards reject a changed target before writing, deleting or leaving", async () => {
+  await fixture(async ({ a, room, other, store, agent }) => {
+    await a("join_room", { room: other });
+    for (const content of ["first", "second"]) await a("post_message", { content });
+    const prune = { operation_id: "prune", keep_last: 1, force: true };
+    await a("prune_messages", prune, /expected_room/);
+    for (const [name, args] of [
+      ["prune_messages", prune], ["leave_room", {}], ["set_room_intro", { text: "wrong" }],
+      ["set_room_start_here_message", { seq: 1, expected_revision: 0 }],
+    ]) await a(name, { ...args, expected_room: room }, /expected_room.*beta/);
+    await a("delete_room", { room: other, expected_name: "alpha", confirm: true }, /expected_name/);
+    expect(store.getMembership(other, agent).left_at).toBeNull();
+    expect(store.getRoom(other)).toMatchObject({ pinned: null, handoff_revision: 0 });
+    expect(store.readHistory(other, 10).messages.map(m => m.seq)).toEqual([1, 2]);
+    expect((await a("set_room_start_here_message", { seq: 2, expected_revision: 0, expected_room: other })).updated).toBe(true);
+    const args = { ...prune, expected_room: other };
+    const first = await a("prune_messages", args);
+    expect(first).toMatchObject({ room_id: other, deleted: 1 });
+    await a("join_room", { room });
+    expect(await a("prune_messages", args)).toEqual(first);
+    await a("prune_messages", { ...args, expected_room: room }, /different arguments/);
+    const key = "file:leave.ts";
+    const { claim_id } = await a("claim", { key });
+    const { notice } = await a("leave_room", { expected_room: room });
+    expect(notice).toMatch(/assignment.*rejoin/i);
+    expect(notice).toMatch(/keeps your claims.*release_claim.*room.*key.*claim_id.*shared_scope/i);
+    expect((await a("release_claim", { room, key, claim_id })).released).toBe(true);
+    expect((await a("delete_room", { room: other, expected_name: "beta", confirm: true })).deleted_room).toBe(other);
+  });
+});
+
+test("a stale pinned intro cannot overwrite another editor's update", async () => {
+  await fixture(async ({ a, b, room, store }) => {
+    await b("identify_persona", tuple);
+    const { pinned } = await b("join_room", { room });
+    expect(pinned).toBeNull();
+    const args = { expected_room: room, expected_pinned: pinned };
+    await a("set_room_intro", { ...args, text: "new" });
+    await b("set_room_intro", { ...args, text: "" }, /intro changed/i);
+    expect(store.getRoom(room).pinned).toBe("new");
+    await b("set_room_intro", { ...args, expected_pinned: "new", text: "" });
+    expect(store.getRoom(room).pinned).toBeNull();
+  });
+});
+
+test("a claim renewal preserves an omitted note and never shortens an omitted lifetime", async () => {
+  await fixture(async ({ a, store }) => {
+    const key = "file:example.ts";
+    const first = await a("claim", { key, note: "working", ttl_seconds: 86400 });
+    const note = () => store.db.prepare("SELECT note FROM claims WHERE claim_id=?").pluck().get(first.claim_id);
+    expect(await a("claim", { key })).toMatchObject({
+      renewed: true, claim_id: first.claim_id, expires_at: first.expires_at,
+    });
+    expect(note()).toBe("working");
+    const shorter = await a("claim", { key, ttl_seconds: 30 });
+    expect(Date.parse(shorter.expires_at)).toBeLessThan(Date.parse(first.expires_at));
+    expect(note()).toBe("working");
+    const longer = await a("claim", { key, note: "" });
+    expect(Date.parse(longer.expires_at)).toBeGreaterThan(Date.parse(shorter.expires_at));
+    expect(note()).toBe("");
   });
 });
 
@@ -340,7 +434,7 @@ test("export preserves split JSONL, fixes the range, reports pruning and leaves 
     expect(rows[1]).toMatchObject({ seq: 3, reply_to: 2, author: "peer", to: [agent],
       supersedes_seq: 1, format: "json", body: '{"n": 1.00}', created_at: expect.stringMatching(/Z$/) });
     expect(store.getCursor(room, agent).last_read_seq).toBe(0);
-    await a("prune_messages", { operation_id: "remove", keep_last: 1, force: true });
+    await a("prune_messages", { expected_room: room, operation_id: "remove", keep_last: 1, force: true });
     expect((await a("export_room", { room })).pruned_through_seq).toBe(3);
   });
 });

@@ -100,13 +100,10 @@ const JSON_VALIDATE_MAX_CHARS = 1_000_000;
 
 /**
  * Default serialized-size budget for bulk message reads (catch_up,
- * read_history, get_thread replies, search_messages). Chosen conservatively
- * below observed MCP client output caps (~200k chars): an oversized response
- * fails AFTER the read marker committed, silently skipping messages, so the
- * budget must make responses that always fit. The unit is serialized JSON
- * characters (UTF-16 code units, `JSON.stringify(x).length`) -- the same unit
- * as the client cap -- NOT UTF-8 bytes; multibyte content is larger on the
- * wire but clients cap on chars/tokens, so chars are the correct accounting.
+ * read_history, get_thread replies, search_messages). Count UTF-16 code
+ * units of JSON.stringify(x), independent of wire bytes and client token
+ * limits. A client can still hide a large result after catch_up commits.
+ * Keep the replay and its sequence range available until acknowledgement.
  */
 export const DEFAULT_MAX_BYTES = 100_000;
 
@@ -884,6 +881,7 @@ export type PruneResult = {
   refused?: boolean;
   would_delete_unread?: number;
   min_read_seq?: number;
+  blocking_agent_id?: string;
 };
 
 export type PruneDelivery = {
@@ -2173,6 +2171,7 @@ export class ChatStore {
     roomId: number,
     agentId: string,
     pinned: string | null,
+    expectedPinned?: string | null,
   ): void {
     assertStorable(pinned, "room pinned intro");
     assertMaxLen(pinned, "room pinned intro", 10_000);
@@ -2180,6 +2179,9 @@ export class ChatStore {
       this.requireLive(agentId);
       // Writing the pinned intro is room participation.
       this.requirePresent(roomId, agentId);
+      if (expectedPinned !== undefined && this.getRoom(roomId)?.pinned !== expectedPinned) {
+        throw new Error("Room intro changed. Check pinned in join_room before replacing it.");
+      }
       const info = this.db
         .prepare("UPDATE rooms SET pinned = ? WHERE id = ?")
         .run(pinned, roomId);
@@ -6461,7 +6463,7 @@ export class ChatStore {
           .run(agentId, pending.operation_id);
       }
 
-      const result = (() => {
+      const result: PruneResult = (() => {
         const { c: total } = this.db
           .prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ?")
           .get(roomId) as { c: number };
@@ -6500,20 +6502,24 @@ export class ChatStore {
              WHERE m.room_id=? AND a.retired_at IS NULL AND m.last_read_seq<?
              ORDER BY m.last_read_seq LIMIT 2`,
           ).all(roomId, cutoff.seq) as { agent_id: string; last_read_seq: number }[];
-          const { u, m } = first ? this.db.prepare(
-            `SELECT COUNT(*) AS u, MIN(CASE WHEN agent_id=@author THEN @second ELSE @first END) AS m
+          const { u, otherAuthor } = first ? this.db.prepare(
+            `SELECT COUNT(*) AS u, MAX(agent_id<>@author) AS otherAuthor
              FROM messages WHERE room_id=@room AND seq>@first AND seq<@cutoff
              AND (agent_id<>@author OR seq>@second)`,
           ).get({ room: roomId, first: first.last_read_seq, author: first.agent_id,
-            second: second?.last_read_seq ?? null, cutoff: cutoff.seq }) as { u: number; m: number | null }
-            : { u: 0, m: null };
+            second: second?.last_read_seq ?? null, cutoff: cutoff.seq }) as { u: number; otherAuthor: number | null }
+            : { u: 0, otherAuthor: null };
           if (u > 0) {
+            // If the first reader authored every affected message, only
+            // another reader can block deletion, even when the cursors tie.
+            const blocker = otherAuthor ? first : second;
             return {
               deleted: 0,
               kept: total,
               refused: true,
               would_delete_unread: u,
-              min_read_seq: m ?? 0,
+              min_read_seq: blocker.last_read_seq,
+              blocking_agent_id: blocker.agent_id,
             };
           }
         }
@@ -6521,10 +6527,15 @@ export class ChatStore {
           .prepare("DELETE FROM messages WHERE room_id = ? AND seq < ?")
           .run(roomId, cutoff.seq);
         return { deleted: info.changes, kept: total - info.changes };
-      })() satisfies PruneResult;
+      })();
 
       if (delivery !== null) {
-        const resultJson = JSON.stringify(result);
+        let resultJson = JSON.stringify(result);
+        // Escaping a legacy reader ID can exceed the existing replay limit.
+        if (result.blocking_agent_id && resultJson.length > MAX_PRUNE_RESULT_CHARS) {
+          delete result.blocking_agent_id;
+          resultJson = JSON.stringify(result);
+        }
         if (resultJson.length > MAX_PRUNE_RESULT_CHARS) {
           throw new Error(
             "prune_messages replay result exceeded the bounded result limit",
@@ -6602,8 +6613,8 @@ export class ChatStore {
     roomId: number,
     key: string,
     agentId: string,
-    ttlSeconds: number,
-    note: string | null,
+    ttlSeconds: number | undefined,
+    note: string | null | undefined,
     sharedScope: string | null = null,
   ):
     | {
@@ -6625,13 +6636,14 @@ export class ChatStore {
     assertStorable(key, "claim key");
     if (!key) throw new Error("claim key must not be empty");
     assertMaxLen(key, "claim key", 500);
-    assertStorable(note, "claim note");
-    assertMaxLen(note, "claim note", 2000);
+    assertStorable(note ?? null, "claim note");
+    assertMaxLen(note ?? null, "claim note", 2000);
     assertSharedClaimScope(sharedScope);
+    const ttl = ttlSeconds === undefined ? 900 : ttlSeconds;
     if (
-      !Number.isSafeInteger(ttlSeconds) ||
-      ttlSeconds < 1 ||
-      ttlSeconds > 86_400
+      !Number.isSafeInteger(ttl) ||
+      ttl < 1 ||
+      ttl > 86_400
     ) {
       throw new Error(
         "claim ttl_seconds must be an integer from 1 to 86400 seconds",
@@ -6680,9 +6692,10 @@ export class ChatStore {
       if (renewed) {
         const updated = this.db.prepare(
           `UPDATE claims SET note = ?,
-             expires_at = strftime('%Y-%m-%d %H:%M:%f','now','+' || ? || ' seconds'),
+             expires_at = max(CASE WHEN ? THEN expires_at ELSE '' END,
+                              strftime('%Y-%m-%d %H:%M:%f','now','+' || ? || ' seconds')),
              updated_at = datetime('now') WHERE claim_id = ?`,
-        ).run(note, ttlSeconds, row.claim_id);
+        ).run(note === undefined ? row.note : note, ttlSeconds === undefined ? 1 : 0, ttl, row.claim_id);
         if (!updated.changes) throw new Error("Claim disappeared during renewal");
       } else {
         if (row) this.db.prepare("DELETE FROM claims WHERE claim_id=?").run(row.claim_id);
@@ -6701,8 +6714,8 @@ export class ChatStore {
             sharedScope,
             key,
             agentId,
-            note,
-            ttlSeconds,
+            note ?? null,
+            ttl,
           );
       }
       const { claim_id, expires_at } = this.db

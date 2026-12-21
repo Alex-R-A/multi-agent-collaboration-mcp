@@ -51,8 +51,13 @@ export function assertWellFormedJsonValue(value: unknown, field: string): void {
  * without a second recursive walk or a second in-memory representation.
  * Embedded NUL is deliberately allowed here: JSON escapes it for storage and
  * it is valid Unicode. Nonfinite numbers would otherwise serialize as null.
+ * Structured posts also reject integers that may have lost digits on input.
  */
-export function stringifyWellFormedJson(value: unknown, field: string): string {
+export function stringifyWellFormedJson(
+  value: unknown,
+  field: string,
+  { rejectUnsafeIntegers = false } = {},
+): string {
   const encoded = JSON.stringify(value, function (key, child) {
     // Array keys are generated decimal indexes and cannot contain malformed
     // UTF-16. Avoid running the regex on every element of a wide array.
@@ -64,6 +69,9 @@ export function stringifyWellFormedJson(value: unknown, field: string): string {
       : child instanceof Number ? Number.prototype.valueOf.call(child) : null;
     if (numberValue !== null && !Number.isFinite(numberValue)) {
       throw new Error(`${field} number must be finite`);
+    }
+    if (rejectUnsafeIntegers && Number.isInteger(numberValue) && !Number.isSafeInteger(numberValue)) {
+      throw new Error(`${field} integer outside the safe range. Send it as a quoted string to preserve its digits.`);
     }
     // JSON.stringify unboxes String objects only AFTER the replacer runs.
     // They cannot arrive over JSON-RPC, but handling them keeps this shared

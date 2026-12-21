@@ -245,15 +245,23 @@ try {
 
   client.sendBatch([client.tool(101, "post_message", { content: "oversized recipients", to: Array(101).fill(null) })]);
   client.child.stdin.write('{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"post_message","arguments":{"content":{"measurement":1e400}}}}\n');
-  client.sendBatch([client.tool(103, "post_message", { content: { measurement: 12.5, absent: null } })]);
+  client.child.stdin.write('{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"post_message","arguments":{"content":{"nested":[12345678901234567890]}}}}\n');
+  client.sendBatch([client.tool(105, "post_message", { content: [-9007199254740992] })]);
+  const precise = { measurement: 12.5, absent: null, max: Number.MAX_SAFE_INTEGER, order: "12345678901234567890" };
+  client.sendBatch([client.tool(103, "post_message", { content: precise })]);
   const [oversized, overflowed, valid] = await Promise.all([101, 102, 103].map((id) => client.waitFor(id)));
   expect(oversized.result?.isError).toBe(true);
   expect(oversized.result?.content?.[0]?.text).toContain("at most 100 ids");
   expect(overflowed.result?.isError).toBe(true);
   expect(overflowed.result?.content?.[0]?.text).toContain("number must be finite");
+  for (const id of [104, 105]) {
+    const rejected = await client.waitFor(id);
+    expect(rejected.result?.isError).toBe(true);
+    expect(rejected.result?.content?.[0]?.text).toMatch(/integer.*string/i);
+  }
   const stored = store.readHistory(roomA, 10).messages;
   expect(stored).toHaveLength(1);
-  expect(stored[0]).toMatchObject({ seq: client.data(valid).seq, content: { measurement: 12.5, absent: null } });
+  expect(stored[0]).toMatchObject({ seq: client.data(valid).seq, content: precise });
 
   // FIFO covers only the synchronous state-capture prefix: a long wait must
   // not serialize the later join, and it must remain bound to room A.
