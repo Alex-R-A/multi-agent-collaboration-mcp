@@ -827,27 +827,15 @@ try {
     // to keep meaning the room or membership is gone, and a null agents_id
     // is how a vanished persona reports itself.
     const seqs = args.assignmentSeqs;
-    // A quiet directed probe rules out existing tags and reply authors.
-    // They are immutable and pruning only removes a prefix. Take both bounds
-    // in the probe snapshot. Any marker change (including a rewind) resets it.
-    if (args.mentionsOnly) {
-      params.checkedMarker = -1;
-      params.checkedThrough = 0;
-    }
-    const after = args.mentionsOnly
-      ? "CASE WHEN mb.last_read_seq = @checkedMarker THEN @checkedThrough ELSE mb.last_read_seq END"
-      : "mb.last_read_seq";
     const statement = database.prepare(
       `SELECT r.name AS room_name,
               a.id AS agents_id,
               a.retired_at AS retired_at,
               mb.left_at AS left_at,
-              ${args.mentionsOnly ? `mb.last_read_seq AS marker,
-                (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room_id = r.id) AS latest,` : ""}
               ${seqs ? "0" : `EXISTS (
                 SELECT 1 FROM messages g
                 WHERE g.room_id = r.id
-                  AND g.seq > ${after}
+                  AND g.seq > mb.last_read_seq
                   AND g.agent_id != @agent${directed}
                 LIMIT 1
               )`} AS has_updates
@@ -863,8 +851,6 @@ try {
             agents_id: string | null;
             retired_at: string | null;
             left_at: string | null;
-            marker?: number;
-            latest?: number;
             has_updates: number;
           }
         | undefined;
@@ -898,10 +884,6 @@ try {
       if (seqs) {
         const hit = assignmentWake(conn, args.agent, resolvedRoom.id, seqs, args.allReports);
         return hit && { room_id: resolvedRoom.id, room_name: row.room_name, ...hit };
-      }
-      if (!row.has_updates && row.marker !== undefined && row.latest !== undefined) {
-        params.checkedMarker = row.marker;
-        params.checkedThrough = Math.max(row.marker, row.latest);
       }
       return row.has_updates
         ? { room_id: resolvedRoom.id, room_name: row.room_name }
@@ -1181,6 +1163,12 @@ try {
   // a message committed just before the deadline as quiet. At most one extra
   // probe, so the loop stays bounded.
   const probeStallMs = Math.max(0, Number(process.env.AGENT_CHAT_POLLER_TEST_PROBE_STALL_MS) || 0);
+  // Directed waits depend only on committed data, including edits to old
+  // recipients. Compare versions on this connection BEFORE the probe so a
+  // concurrent commit can cause an extra scan but never hide an update.
+  // Our only writes are last_seen heartbeats. Assignments depend on time.
+  const dataVersion = args.mentionsOnly ? conn.prepare("PRAGMA data_version").pluck() : undefined;
+  let quietVersion: number | undefined;
   let finalProbeDone = false;
   for (;;) {
     await assertOwnerAlive();
@@ -1188,7 +1176,9 @@ try {
     // Probe before deciding that the deadline is quiet. The final sleep lands
     // on the deadline; checking time first discarded messages that arrived
     // during that last interval and reported a false timeout.
-    const hit = probe();
+    const version = dataVersion?.get();
+    const hit = typeof version === "number" && version === quietVersion ? undefined : probe();
+    if (!hit && typeof version === "number") quietVersion = version;
     // Test hook (undocumented): stall after each probe, to reproduce a
     // scheduling delay between the probe and the deadline check.
     if (probeStallMs > 0) await sleep(probeStallMs);

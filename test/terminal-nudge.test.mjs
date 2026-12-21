@@ -162,6 +162,9 @@ onMac("a shell-launched poller pins the Claude tty across re-arms without resett
     state.shellParent = parent;
     await remember();
     expect(proofs()).toHaveLength(1);
+    exec.mockClear();
+    await remember();
+    expect(exec).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }

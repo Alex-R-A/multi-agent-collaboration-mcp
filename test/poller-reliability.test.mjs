@@ -197,20 +197,21 @@ test("the all-rooms watcher reports the room whose waiting message is oldest", a
   expect(JSON.parse(next.stdout).room_id).toBe(busy);
 });
 
-test.each(["rewind", "reply after prune", "new tag", "first post"])("directed room checks after a quiet probe honor %s", async mode => {
+test.each(["rewind", "reply after prune", "new tag", "first post", "retag", "retag all rooms"])("directed checks after a quiet probe honor %s", async mode => {
   const { store, quiet, me, peer } = setup();
   const lease = ownerLease(process.pid);
   try {
-    let earlier, parent;
+    let earlier, parent, other;
     if (mode !== "first post") {
       earlier = store.postMessage(quiet, peer, "earlier", "text", [me], null, null);
       parent = store.postMessage(quiet, me, "parent", "text", null, null, null);
       store.markRead(quiet, me);
-      store.postMessage(quiet, peer, "for someone else", "text", ["elsewhere"], null, null);
+      other = store.postMessage(quiet, peer, "for someone else", "text", ["elsewhere"], null, null);
     }
     const seen = store.db.prepare("SELECT last_seen FROM memberships WHERE room_id = ? AND agent_id = ?").pluck();
     store.db.prepare("UPDATE memberships SET last_seen = NULL WHERE room_id = ? AND agent_id = ?").run(quiet, me);
-    const watcher = startPoller(["--agent", me, "--room", String(quiet), ...lease.args,
+    const scope = mode === "retag all rooms" ? [] : ["--room", String(quiet)];
+    const watcher = startPoller(["--agent", me, ...scope, ...lease.args,
       "--mentions-only", "--include-messages", "--timeout", "2", "--ok-on-timeout"]);
     // The initial heartbeat follows the first quiet probe.
     await expect.poll(() => seen.get(quiet, me), { timeout: 1500 }).toBeTruthy();
@@ -221,6 +222,9 @@ test.each(["rewind", "reply after prune", "new tag", "first post"])("directed ro
     } else if (mode === "reply after prune") {
       expected = store.postMessage(quiet, peer, "reply", "text", null, parent.seq, null);
       store.pruneMessages(quiet, me, 1, true);
+    } else if (mode.startsWith("retag")) {
+      store.db.prepare("UPDATE messages SET mentions = ? WHERE id = ?").run(JSON.stringify([me]), other.id);
+      expected = other;
     } else {
       expected = store.postMessage(quiet, peer, "new", "text", [me], null, null);
     }

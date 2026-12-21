@@ -181,6 +181,10 @@ function observation(token: string, tag: string, tty?: string) {
 export async function rememberPoller(db: string, binding: ExpectedBinding, owner: { pid: number; token: string }) {
   if (!terminalEnabled(db)) return;
   const path = route(db, binding.agentId, binding.connectionId);
+  const proof = path + ".poller";
+  // Exclusive creation cannot replace an earlier observation. Delivery
+  // still checks the proof and the current destination independently.
+  if (lstatSync(proof, { throwIfNoEntry: false })) return;
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
   const { pid, parent, tag, codex, profile } = metadata(path).data;
   if (pid !== owner.pid || typeof tag !== "string") return;
@@ -199,7 +203,6 @@ export async function rememberPoller(db: string, binding: ExpectedBinding, owner
   }
   if (liveToken(path, pid) !== owner.token || !terminalEnabled(db) ||
       !lstatSync(path, { throwIfNoEntry: false })) return;
-  const proof = path + ".poller";
   try {
     writeFileSync(proof, JSON.stringify(observation(owner.token, tag, tty)), { flag: "wx", mode: 0o600 });
   } catch (error) {
