@@ -83,6 +83,28 @@ test("an unknown flag lists the valid ones and says to copy the command", () => 
   expect(issues().map(entry => [entry.event, entry.phase, entry.field])).toEqual(Array(3).fill(["poller_failed", "arguments", "unknown"]));
 });
 
+test("a malformed or half-copied owner pair says to copy the command", () => {
+  const scope = ["--agent", agent, "--room", String(room), "--db", db];
+  const token = lease.args[3];
+  const cases = [
+    // A token cut short: seen twice in the real problem log of 2026-12-21 to 12-24.
+    [[...scope, "--owner-pid", String(process.pid), "--owner-token", token.slice(0, 30)],
+      "agent-chat-poller: --owner-token must be a UUID v4. ", "--owner-token"],
+    [[...scope, "--owner-pid", String(process.pid)],
+      "agent-chat-poller: --owner-pid and --owner-token must be supplied together. ", "--owner-pid"],
+    [[...scope, "--owner-token", token],
+      "agent-chat-poller: --owner-pid and --owner-token must be supplied together. ", "--owner-pid"],
+  ];
+  for (const [args, start] of cases) {
+    const result = run([...args, "--timeout", "1"]);
+    expect(result.status, start).toBe(2);
+    expect(result.stderr, start).toContain(start + "Copy the command from get_watcher_command unchanged instead of retyping it.");
+  }
+  // One record per start, still classified by the flag the message begins with.
+  expect(issues().map(entry => [entry.event, entry.phase, entry.field]))
+    .toEqual(cases.map(([, , field]) => ["poller_failed", "arguments", field]));
+});
+
 test("the listed flags are exactly the ones the watcher accepts", () => {
   const listed = /Valid flags: (.+?)\. Copy the command/.exec(run(["--agent", "x", "--no-such-flag"]).stderr)[1].split(" ");
   // Read from the argument parser itself, so a flag added there cannot be forgotten here.

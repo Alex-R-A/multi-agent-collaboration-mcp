@@ -712,3 +712,30 @@ test("a settings save during publication survives and the old settings are recov
   expect(readFileSync(config, "utf8")).toBe('{"concurrent":true}');
   expect(readFileSync(failure.trim().split(" with ")[1], "utf8")).toBe(before);
 });
+
+test("a wrong word is named on the first line, before the usage", () => {
+  const cases = [
+    [["setup", "cursor"], "agent-chat-admin: Unknown client cursor."],
+    [["update", "claude"], "agent-chat-admin: Unknown command update. Did you mean upgrade?"],
+    [["install", "claude"], "agent-chat-admin: Unknown command install. Did you mean setup?"],
+    [["remove", "claude"], "agent-chat-admin: Unknown command remove."],
+    [["setup"], "agent-chat-admin: setup needs a client name."],
+    [["rollback", "claude"], "agent-chat-admin: rollback needs --server PATH, the old release's dist/index.js."],
+    [[], "agent-chat-admin: Give a command: setup, doctor, backup, upgrade, rollback."],
+    [["setup", "claude", "now"], "agent-chat-admin: Unexpected extra word: now."],
+  ];
+  for (const [args, first] of cases) {
+    const lines = run(args, {}, 2).split("\n");
+    expect(lines[0], args.join(" ")).toBe(first);
+    expect(lines[1], args.join(" ")).toBe("Usage:");
+    // Nothing was written for a refused line.
+    expect(existsSync(config), args.join(" ")).toBe(false);
+  }
+});
+
+test("a client name is accepted in any letter case", () => {
+  // Reaches the registration lookup instead of the usage, and names the client in lower case.
+  expect(run(["doctor", "Claude"], {}, 2)).toBe("agent-chat-admin: No Agent Chat registration for claude. Use setup first.\n");
+  run(["setup", "CLAUDE"]);
+  expect(JSON.parse(readFileSync(config, "utf8")).mcpServers["agent-chat"].args).toEqual([original]);
+});

@@ -473,16 +473,30 @@ function checkNewDatabase(path) {
 
 async function main() {
   checkLaunchArgs();
-  const { tokens, values, positionals: [action, client, ...extra] } = parseArgs({
+  const { tokens, values, positionals: [action, typedClient, ...extra] } = parseArgs({
     tokens: true, allowPositionals: true,
     options: { server: { type: "string" }, "running-commit": { type: "string" },
       "running-artifact-hash": { type: "string" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(usage);
   requireNodeApi();
-  check(String(client).toLowerCase() !== "gemini", geminiRemoved);
+  check(String(typedClient).toLowerCase() !== "gemini", geminiRemoved);
   check(tokens.filter(token => token.kind === "option").length === Object.keys(values).length, "Specify each option only once.\n" + usage);
-  check(["setup", "doctor", "backup", "upgrade", "rollback"].includes(action) && !extra.length &&
+  const actions = ["setup", "doctor", "backup", "upgrade", "rollback"];
+  // A client name is accepted in any letter case: "setup Claude" means claude.
+  const client = typedClient !== undefined && Object.hasOwn(paths, typedClient.toLowerCase()) ? typedClient.toLowerCase() : typedClient;
+  // Name the mistake before the usage. The usage alone leaves the reader to
+  // compare their line with twelve others.
+  const mistake = action === undefined ? "Give a command: " + actions.join(", ") + "."
+    : !actions.includes(action)
+      ? "Unknown command " + action + "." + ({ update: " Did you mean upgrade?", install: " Did you mean setup?" }[action] ?? "")
+    : client === undefined ? action + " needs a client name."
+    : !Object.hasOwn(paths, client) ? "Unknown client " + client + "."
+    : extra.length ? "Unexpected extra word: " + extra[0] + "."
+    : action === "rollback" && !values.server ? "rollback needs --server PATH, the old release's dist/index.js."
+    : "";
+  check(!mistake, mistake + "\n" + usage);
+  check(actions.includes(action) && !extra.length &&
     (values.server === undefined || ["upgrade", "rollback"].includes(action)) &&
     (values["running-commit"] === undefined || (action === "doctor" && values["running-commit"])) &&
     (values["running-artifact-hash"] === undefined || (action === "doctor" && /^[0-9a-f]{64}$/.test(values["running-artifact-hash"]))) &&

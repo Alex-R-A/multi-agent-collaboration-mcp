@@ -24,9 +24,9 @@ method and run only the setup lines for your clients. The examples pair
 Codex and Claude Code. Substitute `antigravity` or `opencode`
 as needed. Codex setup requires its CLI.
 
-Check the [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp)
-first. If it is still 0.20.0, use the checkout below for OpenCode v2,
-custom Claude profiles and the other 0.21.0 changes.
+The published package is the latest release on
+[npm](https://www.npmjs.com/package/multi-agent-collaboration-mcp). For
+changes that have not reached npm, install from source.
 
 ### Published package
 

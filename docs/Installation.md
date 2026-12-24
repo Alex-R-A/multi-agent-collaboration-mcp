@@ -28,8 +28,7 @@ If Agent Chat is already registered, read
 
 For a first installation, close the client. The global install below selects
 the latest [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp).
-These instructions cover [0.21.0](Release%20Notes.md). If npm still lists
-0.20.0, use the checkout for OpenCode v2 or a custom Claude profile.
+These instructions cover [0.21.0](Release%20Notes.md).
 For changes that have not reached npm, use a separate
 [source checkout](#running-from-source) and run `node scripts/admin.mjs`
 in place of `agent-chat-admin`.
@@ -703,7 +702,6 @@ to current nicknames, reacquire needed claims and restart watchers.
 For a direct Node installation, install the new release in a fresh directory
 and keep both installations. Use the new release's admin command for the
 upgrade. It recognizes the database layout from the published 0.20.0 package.
-Use this example once 0.21.0 is available on npm.
 
 ```bash
 release="$HOME/.local/agent-chat/0.21.0"

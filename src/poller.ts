@@ -108,6 +108,8 @@ const KNOWN_FLAGS = [
   "--interval", "--timeout", "--until", "--assignment-seqs", "--all-reports", "--ok-on-timeout", "--ok-if-running",
   "--help", "--version",
 ] as const;
+// The next step after a mistyped, cut or half-copied command.
+const COPY_GENERATED_COMMAND = "Copy the command from get_watcher_command unchanged instead of retyping it.";
 
 function parseInteger(value: string, flag: string, min: number, max: number): number {
   if (!/^\d+$/.test(value)) argumentError(`${flag} must be an integer`);
@@ -168,7 +170,9 @@ function parseArgs(argv: string[]): Args {
           ownerToken,
         )
       ) {
-        argumentError(`${flag} must be a UUID v4`);
+        // The token is never typed by hand: a malformed one means the
+        // generated command was retyped or cut.
+        argumentError(`${flag} must be a UUID v4. ${COPY_GENERATED_COMMAND}`);
       }
     }
     else if (flag === "--db") {
@@ -211,8 +215,7 @@ function parseArgs(argv: string[]): Args {
       process.exit(0);
     } else {
       argumentError(
-        `unknown argument: ${flag}. Valid flags: ${KNOWN_FLAGS.join(" ")}. ` +
-          "Copy the command from get_watcher_command unchanged instead of retyping it.",
+        `unknown argument: ${flag}. Valid flags: ${KNOWN_FLAGS.join(" ")}. ${COPY_GENERATED_COMMAND}`,
       );
     }
   }
@@ -226,7 +229,7 @@ function parseArgs(argv: string[]): Args {
   if (agent.length > 200) argumentError("--agent is too long");
   if (room && room.length > 500) argumentError("--room is too long");
   if ((ownerPid === undefined) !== (ownerToken === undefined)) {
-    argumentError("--owner-pid and --owner-token must be supplied together");
+    argumentError(`--owner-pid and --owner-token must be supplied together. ${COPY_GENERATED_COMMAND}`);
   }
   return {
     agent,
