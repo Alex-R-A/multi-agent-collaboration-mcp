@@ -365,13 +365,27 @@ test("directed handoff keeps the full-room watcher separate and marks before rep
 });
 
 test("reply guidance needs another present recipient, including untagged replies", async () => {
-  await fixture(async ({ a, agent, post, room, store }) => {
+  await fixture(async ({ a, agent, post, room, store, env }) => {
     const own = await a("post_message", { content: "update" });
     expect(own.reply_wait).toBeUndefined();
     const reply = reply_to_seq => a("post_message", { reply_to_seq, content: "follow-up" });
     expect((await reply(own.seq)).reply_wait).toBeUndefined();
     const peer = post("peer question", [agent]);
-    expect((await reply(peer)).reply_wait).toContain("get_watcher_command");
+    const guidance = (await reply(peer)).reply_wait;
+    // The fact comes first, then the action with the room to use.
+    expect(guidance.startsWith("You have no watcher running in this room, so a reply cannot wake you after this turn. ")).toBe(true);
+    expect(guidance).toContain(`start the command from get_watcher_command with room ${room}, mentions_only true`);
+    // The sentence must be true: with a watcher of the poster's own running in this room it is not sent.
+    await a("catch_up", { operation_id: "clear-before-watching" });
+    const watch = await a("get_watcher_command", { room, mentions_only: true, timeout: 30 });
+    const watcher = spawn(watch.poller_launch.command, watch.poller_launch.args, { env, stdio: "ignore" });
+    try {
+      await expect.poll(async () => (await reply(peer)).reply_wait, { timeout: 8000 }).toBeUndefined();
+    } finally {
+      watcher.kill("SIGTERM");
+      await once(watcher, "exit");
+    }
+    expect((await reply(peer)).reply_wait).toContain("You have no watcher running in this room");
     expect((await a("post_message", { content: "guarded", reply_to_seq: peer, require_present: true })).reply_wait).toBeTruthy();
     store.leaveRoom(room, "peer");
     expect((await reply(peer)).reply_wait).toBeUndefined();

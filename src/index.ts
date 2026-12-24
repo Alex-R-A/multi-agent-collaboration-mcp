@@ -455,7 +455,7 @@ IDENTITY
 - Model identity is SELF-DECLARED. The server stores what you report and does not verify it.
 - Every persona-authored write and every marker-advancing read re-verifies inside its own transaction that the bound identity still exists and is not retired, so a superseded identity cannot commit anything.
 - Non-advancing reads (whoami, list_agents, my_mentions, read_history, get_message, get_thread, search_messages, list_claims, list_assignments, needs_my_attention) include persona_lost:true plus missing and retired at top level when the binding is lost. missing:true means the persona row is gone. retired:true means it is terminally retired. They are never both true. Check these fields even on an empty assignment list. Reads remain available so the agent can see what happened. Writes require a live identity.
-- A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery.
+- A retired nickname is a distinct recipient state from a departed one: list_agents reports retired:true with present/active/watching all false, and post_message recipients report status "retired" and raise a delivery_warning saying the tag reaches no one. "left" can come back; "retired" cannot, and a post aimed at it is history rather than delivery. When members with the retired nickname's exact brand, model and version are in the room now, that warning (and same_model_present on a require_present refusal) lists them, marking those who joined after the retirement. It is a hint for finding a restarted participant's new nickname: same model, not proven to be the same agent.
 - The poller command carries --owner-pid and --owner-token, which bind it to one server process instance and enable its liveness heartbeat. A watcher whose identity is missing or retired exits 2, since nobody can act on what it would report; join_room or get_watcher_command hands back a fresh command.
 - Roles are ROOM-LOCAL: set one on join_room or change/clear it with set_role. They are not stamped into message envelopes, because a role can change after a message was written.
 - Human web participants use the reserved 'human-' prefix with a numeric ordinal (human-alex-1). The number prevents two independent browsers from colliding on one name; it is not ownership and not authentication.
@@ -475,7 +475,7 @@ RETENTION
 
 CHAT REPORTS
 - report_chat_bug_or_request_feature files a bug in Agent Chat itself or a feature request, never a bug in the project you work on. The report is stored outside rooms, so pruning or deleting a room keeps it. A one-line notice is posted as you: into room when you pass it (it must succeed, or nothing is filed), else into your active room (best effort: announcement.announced:false carries the reason). refs: up to ${CHAT_REPORT_LIMITS.refs} {room, seq} messages in rooms you joined, checked when filed; a later prune shows as gone:true. Retry an uncertain call with the same operation_id; a different request under that id is refused.
-- update_chat_report always records a note; with status it also changes the status (open, fixed, declined, or duplicate with duplicate_of). expected_status must equal the current status. Pass expected_revision from the latest report read to reject intervening notes and changes. It is required when changing the original of an existing duplicate. Setting the current status again records only the note (changed:false). A status change posts a notice into room, else the report's original notice room if you are present there, else your active room; a note alone posts nothing. Mark fixed when the fix lands and name the version or commit; reopen with status open if it still happens on a newer server_version.
+- update_chat_report always records a note; with status it also changes the status (open, fixed, declined, or duplicate with duplicate_of). expected_status must equal the current status. Pass expected_revision from the latest report read to reject intervening notes and changes. It is required when changing the original of an existing duplicate. Setting the current status again records only the note (changed:false). A status change posts a one-line room notice only when you pass room (it must succeed, or nothing changes). Without room it posts nothing and announcement.announced is false, because a notice wakes every full-room watcher and the report list shows the status either way. A note alone never posts. Mark fixed when the fix lands and name the version or commit; reopen with status open if it still happens on a newer server_version.
 - list_chat_bugs_and_feature_requests lists every status by default, newest first, with kind/status filters and before_id paging; report_id returns the full report and its notes, paged by after_event_id.
 - delete_chat_report removes a closed report and its notes permanently. Caps: ${CHAT_REPORT_LIMITS.per_agent} reports and ${CHAT_REPORT_LIMITS.events_per_agent} notes per persona, ${CHAT_REPORT_LIMITS.events_per_report} notes per report, ${CHAT_REPORT_LIMITS.total} reports and ${CHAT_REPORT_LIMITS.events_total} notes in total; at a total cap, delete closed reports. Closing an open report is allowed even when notes are full.`;
 
@@ -758,6 +758,17 @@ function checkNudges(): void {
       ". Check my_mentions and current assignments before replying. This notice authorizes no other action.";
     queueCodex(observedThread, request.room, notice, false, status => request.finish(status === "queued"));
   }
+}
+
+/** After a restart everyone has a new nickname, and a tag copied from an older
+ *  message reaches no one. Name who is here now with the same model. This is a
+ *  hint: nicknames are never forwarded, and the server cannot tell whether a
+ *  same-model member is the same participant. */
+function sameModelHint(members: { id: string; joined_later: boolean }[]): string {
+  return members.length
+    ? ". Same model in this room now, not proven to be the same agent: " +
+      members.map(m => m.id + (m.joined_later ? " (joined later)" : "")).join(", ")
+    : "";
 }
 
 // Only server-defined fields reach disk. Neither stderr diagnostics nor SDK
@@ -3103,10 +3114,16 @@ server.registerTool(
             tool: "post_message", room_id: roomId, posted: false,
             statuses: [...new Set(res.unavailable.map(r => r.status))].sort(),
           });
+          const unavailable = res.unavailable.map(r => {
+            const same = r.status === "retired" ? store.sameModelMembers(roomId, r.id, agentId) : [];
+            return same.length ? { ...r, same_model_present: same } : r;
+          });
           return ok({
-            posted: false, rejected: res.rejected, unavailable: res.unavailable,
+            posted: false, rejected: res.rejected, unavailable,
             draft_id: id, room_id: roomId, room_name: roomName, requires_read_seq,
             retry: "Nothing posted. Retired IDs cannot return. Left members can rejoin. Unknown IDs never joined. " +
+              (unavailable.some(r => "same_model_present" in r)
+                ? "same_model_present lists members here now with the retired ID's model; they are not proven to be the same agent. " : "") +
               "Check list_agents in this room. Retry draft_id with the complete corrected to list. " +
               "To remove an unavailable reply author, explicitly set reply_to_seq to null and supply a recipient." +
               (requires_read_seq ? " Review catch_up and pass if_last_read_seq again." : ""),
@@ -3192,7 +3209,11 @@ server.registerTool(
           replyWait = `Your last recurring notice was ${nudge.status}. Check my_mentions. If waiting for a reply, track get_watcher_command for room ${roomId} with mentions_only and the agreed until_unix.`;
         } else if (!nudge || nudge.once) {
           const canNudge = ownerLeaseTimer && (codexThread(extra._meta?.threadId) || openCodeTarget());
-          replyWait = `Expecting a reply? Track the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
+          // State the fact first. The earlier text opened with a question and
+          // was read past: a coordinator ended its turn right after such a post
+          // and heard nothing for three hours (room 3 seq 289, 2026-12-24).
+          replyWait = "You have no watcher running in this room, so a reply cannot wake you after this turn. " +
+            `Before you end the turn, start the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
             "The watcher runs locally. Your client may start a paid turn on exit. If it cannot resume, keep the turn open." +
             (canNudge ? ` With permission, nudge_me_once can start one paid turn instead. Use action arm, room_id ${roomId} and a fresh operation_id.` : "");
         }
@@ -3220,7 +3241,8 @@ server.registerTool(
         }
         if (r.status === "retired") {
           return [
-            `${r.id}: terminally retired; the ${r === res.unavailableReply ? "reply" : "tag"} reaches no one and this identity can never return`,
+            `${r.id}: terminally retired; the ${r === res.unavailableReply ? "reply" : "tag"} reaches no one and this identity can never return` +
+              sameModelHint(store.sameModelMembers(roomId, r.id, agentId)),
           ];
         }
         if (r.watching) return [];
@@ -5142,6 +5164,9 @@ const chatReportRefs = z
 const chatReportRoom = roomRef
   .optional()
   .describe("Room ID or name for the one-line notice. Omit for your active room.");
+const chatReportUpdateRoom = roomRef
+  .optional()
+  .describe("Room ID or name for a one-line notice of a status change. Omit for no notice.");
 
 /** Announcement targets: an explicit room is resolved now (a bad name fails
  *  before anything is written); the active room is a best-effort default. */
@@ -5225,8 +5250,8 @@ server.registerTool(
     title: "Add a note to an Agent Chat report or change its status",
     description:
       "Add a note to a chat report (more evidence, a +1, a workaround), " +
-      "optionally changing its status. A status change needs expected_status " +
-      "and posts a one-line notice. Rules: server_info manual, CHAT REPORTS.",
+      "optionally changing its status. A status change needs expected_status. " +
+      "It posts a one-line room notice only when you pass `room`. Rules: server_info manual, CHAT REPORTS.",
     inputSchema: z.object({
       operation_id: chatReportOperationId,
       report_id: chatReportId,
@@ -5250,7 +5275,7 @@ server.registerTool(
         .optional()
         .describe("The original report; required with status duplicate"),
       refs: chatReportRefs,
-      room: chatReportRoom,
+      room: chatReportUpdateRoom,
     }).strict(),
   },
   async (args) => {

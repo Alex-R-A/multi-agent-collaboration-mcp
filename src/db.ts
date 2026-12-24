@@ -6974,6 +6974,29 @@ export class ChatStore {
     return { result: { announced: false, reason } };
   }
 
+  /**
+   * Present members of a room that declared the same brand, model and version
+   * as `agentId`, oldest membership first. A hint for a tag sent to a retired
+   * identity after a restart. The server cannot know that any of them is the
+   * same participant, so callers must word it as a hint. `joined_later` is
+   * true when that membership began after `agentId` was retired.
+   */
+  sameModelMembers(roomId: number, agentId: string, exclude: string): { id: string; joined_later: boolean }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.id AS id,
+                (r.retired_at IS NOT NULL AND m.joined_at > r.retired_at) AS joined_later
+           FROM agents r
+           JOIN agents a ON a.brand = r.brand AND a.model = r.model AND a.version = r.version
+                        AND a.id <> r.id AND a.is_human = 0 AND a.retired_at IS NULL
+           JOIN memberships m ON m.agent_id = a.id AND m.room_id = ? AND m.left_at IS NULL
+          WHERE r.id = ? AND r.is_human = 0 AND a.id <> ?
+          ORDER BY m.joined_at, a.id`,
+      )
+      .all(roomId, agentId, exclude) as { id: string; joined_later: number }[];
+    return rows.map((row) => ({ id: row.id, joined_later: row.joined_later === 1 }));
+  }
+
   private chatPersona(agentId: string): { brand: string | null; model: string | null; version: string | null } {
     return this.db
       .prepare("SELECT brand, model, version FROM agents WHERE id = ?")
@@ -7132,11 +7155,12 @@ export class ChatStore {
 
   /**
    * Add a note to a report, optionally changing its status. A status change
-   * needs expected_status (refused if the status moved meanwhile) and is
-   * announced: target.explicitRoomId, else the report's original announcement
-   * room if the caller is still present there, else the active room. Setting
-   * the current status again records the note only (changed: false). Notes
-   * alone are not announced.
+   * needs expected_status (refused if the status moved meanwhile). It is
+   * announced only in target.explicitRoomId, the room the caller named: a
+   * notice is an ordinary room message and wakes every full-room watcher,
+   * and the report list shows the new status either way. Setting the current
+   * status again records the note only (changed: false). Notes alone are
+   * never announced.
    */
   updateChatReport(
     agentId: string,
@@ -7350,12 +7374,9 @@ export class ChatStore {
           .run(input.report_id);
       }
       let announcement: ChatReportAnnouncement | undefined;
-      if (changed) {
-        const original =
-          report.announce_room_id !== null &&
-          this.getMembership(report.announce_room_id, agentId)?.left_at === null
-            ? report.announce_room_id
-            : null;
+      if (changed && target.explicitRoomId === null) {
+        announcement = { announced: false, reason: "a status change posts a room notice only when you pass room" };
+      } else if (changed) {
         const reason =
           input.note.length > 300 ? `${safeCut(input.note, 300)}...` : input.note;
         const announced = this.announceChatReport(
@@ -7363,7 +7384,7 @@ export class ChatStore {
           `Chat report #${input.report_id} (${report.kind}: ${report.title}) is now ` +
             `${newStatus}${input.duplicate_of !== undefined ? ` (duplicate of #${input.duplicate_of})` : ""}: ${reason}`,
           target.explicitRoomId,
-          [original, target.activeRoomId],
+          [],
         );
         if ("roomId" in announced) {
           this.db

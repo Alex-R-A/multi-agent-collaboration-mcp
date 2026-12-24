@@ -151,15 +151,18 @@ test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () =
     expect((await b.call(UPDATE, fix)).error).toMatch(/needs expected_status/);
     expect((await b.call(UPDATE, { ...fix, expected_status: "fixed" })).error).toMatch(/is now open, not fixed/);
     expect((await b.call(LIST, { report_id: filed.report_id })).report.status).toBe("open");
-    // The notice goes to the report's original room (B is present there),
-    // not B's active room.
-    const fixed = await b.call(UPDATE, { ...fix, expected_status: "open" });
+    // A room the caller is not in is refused, and nothing changes.
+    expect((await b.call(UPDATE, { ...fix, operation_id: randomUUID(), expected_status: "open", room: "nowhere" })).isError).toBe(true);
+    expect((await b.call(LIST, { report_id: filed.report_id })).report.status).toBe("open");
+    // With a room, the notice goes there, as the caller. B names the report's
+    // room, which is not B's active room.
+    const fixed = await b.call(UPDATE, { ...fix, expected_status: "open", room: "work" });
     expect(fixed).toMatchObject({ changed: true, status: "fixed", announcement: { announced: true, room_name: "work" } });
     expect(roomMessages("side")).toHaveLength(0);
     const fixNotice = roomMessages("work").at(-1);
     expect(fixNotice.agent_id).toBe(bId);
     expect(fixNotice.body).toContain(`Chat report #${filed.report_id} (bug: ${bug.title}) is now fixed: fixed in abc123`);
-    const fixedRetry = await b.call(UPDATE, { ...fix, expected_status: "open" });
+    const fixedRetry = await b.call(UPDATE, { ...fix, expected_status: "open", room: "work" });
     expect(fixedRetry).toMatchObject({ replayed: true, event_id: fixed.event_id, changed: true });
     // Same status again: the note only.
     const again = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "still fixed", status: "fixed", expected_status: "fixed" });
@@ -216,13 +219,22 @@ test("MCP: filing, notices, notes, status, duplicates, delete, refs", async () =
     expect(afterPrune.refs[0].gone).toBe(true);
     expect(afterPrune.announcement).toMatchObject({ announced: true, room_name: "work", seq: null, gone: true });
 
-    // B leaves work: the next status notice falls back to B's active room.
+    // Without a room a status change posts nothing, wherever the caller is:
+    // not in the report's original room, and not in the caller's active room.
+    const noticesBefore = { work: roomMessages("work").length, side: roomMessages("side").length };
+    const reopen = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "back in 0.19", status: "open", expected_status: "fixed" });
+    expect(reopen).toMatchObject({ changed: true, status: "open",
+      announcement: { announced: false, reason: "a status change posts a room notice only when you pass room" } });
+    expect({ work: roomMessages("work").length, side: roomMessages("side").length }).toEqual(noticesBefore);
+    expect((await b.call(LIST, { report_id: filed.report_id })).report.status).toBe("open");
+    // B leaves work and names its own room: the notice goes there.
     await b.call("join_room", { room: "work" });
     await b.call("leave_room");
     await b.call("join_room", { room: "side" });
-    const reopen = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "back in 0.19", status: "open", expected_status: "fixed" });
-    expect(reopen.announcement).toMatchObject({ announced: true, room_name: "side" });
-    expect(roomMessages("side").at(-1).body).toContain("is now open: back in 0.19");
+    const closed = await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "gone in 0.20", status: "fixed", expected_status: "open", room: "side" });
+    expect(closed.announcement).toMatchObject({ announced: true, room_name: "side" });
+    expect(roomMessages("side").at(-1).body).toContain("is now fixed: gone in 0.20");
+    await b.call(UPDATE, { operation_id: randomUUID(), report_id: filed.report_id, note: "back in 0.21", status: "open", expected_status: "fixed" });
 
     // No active room: filed anyway, with the reason.
     const c = await seat();
