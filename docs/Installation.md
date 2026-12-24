@@ -234,6 +234,10 @@ its per-launch timeout.
   a live matching watcher with a fresh lock. On `already_watching:true`,
   keep tracking the original PID. The second command exits 0 without
   starting another watch or reporting a quiet deadline.
+- A watcher that is killed cannot remove its lock. The next generated
+  watcher takes the lock over at once when that process no longer exists,
+  and after two minutes without a touch when its process ID now belongs
+  to another program. Until then a start is refused as a duplicate.
 - After a forced stop, rerun an unexpired generated command. The poller
   can recover its room or assignment lock when the recorded PID is gone
   and the lock still matches. A live or reused PID blocks recovery. An old

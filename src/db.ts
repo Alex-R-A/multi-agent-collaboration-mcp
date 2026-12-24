@@ -3479,7 +3479,13 @@ export class ChatStore {
       const manager = agent === job.manager;
       const other = manager ? job.worker : job.manager;
       if ((manager || to?.length) && (to?.length !== 1 || to[0] !== other)) {
-        throw new Error("Address the other assignment participant in to.");
+        // An assignment post has exactly one recipient. Name it, and name what
+        // to drop, so the caller does not read this as "the manager is missing".
+        const extra = (to ?? []).filter((id) => id !== other);
+        throw new Error(`Address the other assignment participant in to: exactly ${JSON.stringify(other)}` +
+          (extra.length
+            ? `, without ${extra.map((id) => JSON.stringify(id)).join(", ")}. Tag other readers in a separate message.`
+            : "."));
       }
       const pendingDecision = job.action === "blocked" || job.action === "report";
       const requested = job.action === "request_status";
@@ -3499,7 +3505,14 @@ export class ChatStore {
         const hint = manager && requested && action === "request_status"
           ? "For a present worker, renew after missed_check_in or a missing deadline with a new future check_in_unix."
           : "Use list_assignments.";
-        throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. ${hint}`);
+        // The same conditions as `allowed` above, as a list the caller can act on.
+        const now = manager
+          ? ["cancel", ...(job.action === "report" ? ["accept"] : []), ...(pendingDecision ? ["decision"] : []),
+            ...(!pendingDecision && !requested ? ["request_status"] : [])]
+          : pendingDecision ? []
+          : ["report", "blocked", requested ? "status" : "progress", ...(job.action === "assign" ? ["acknowledge"] : [])];
+        throw new Error(`Invalid assignment action ${action} after ${job.action} for ${manager ? "manager" : "worker"}. ` +
+          `Allowed now: ${now.length ? now.join(", ") : "none until the manager answers"}. ${hint}`);
       }
     }
     this.db.prepare(`INSERT INTO assignment_events(message_id, assignment_id, action, check_in_unix)
@@ -6100,6 +6113,9 @@ export class ChatStore {
   ): {
     matches: SearchMessageRow[];
     search_snapshot: string;
+    /** Present only when the query as written was not valid FTS5. */
+    query_used?: string;
+    note?: string;
     byte_limited?: boolean;
     next_offset?: number;
   } {
@@ -6185,7 +6201,7 @@ export class ChatStore {
          FROM json_each(?) j`,
       ).safeIntegers().get(JSON.stringify(normalizedRoomIds)) as { lo: bigint | null; hi: bigint | null; span: bigint | null };
       const range = lo !== null && hi !== null && span !== null && (hi - lo) * 8n < span ? [lo, hi] : [];
-      const ranked = this.db
+      const rank = (text: string) => this.db
         .prepare(
           `SELECT g.id AS id
            FROM messages_fts f
@@ -6196,7 +6212,66 @@ export class ChatStore {
            ${range.length ? "AND f.rowid BETWEEN ? AND ?" : ""}
            ORDER BY rank, g.id LIMIT ? OFFSET ?`,
         )
-        .all(query, ...normalizedRoomIds, ...range, limit + 1, off) as { id: number }[];
+        .all(text, ...normalizedRoomIds, ...range, limit + 1, off) as { id: number }[];
+      // FTS5 reads punctuation as query syntax, so a hyphenated word, a path
+      // or an id fails to parse and the raw error names no fix. Search the
+      // same words as literal text instead, and say so in the answer. The
+      // snapshot above keeps the query as written, so paging stays consistent.
+      // A double quote, AND, OR, NOT, NEAR or a trailing * shows the caller is
+      // writing FTS5 syntax. Such a query is never reread as plain text: an
+      // empty answer could be taken for "no such message", and an error
+      // cannot. Its error says how to repair it.
+      let ranked: { id: number }[];
+      let literal: { query_used: string; note: string } | undefined;
+      try {
+        ranked = rank(query);
+      } catch (error) {
+        if ((error as { code?: string }).code !== "SQLITE_ERROR") throw error;
+        // A query known to be valid separates a bad query from a broken index.
+        try {
+          rank('"agentchatvalidftsprobe"');
+        } catch {
+          throw error;
+        }
+        const parts = query.trim().split(/\s+/);
+        const quote = (word: string) => `"${word.replaceAll('"', '""')}"`;
+        const operator = (word: string) => word === "AND" || word === "OR" || word === "NOT";
+        if (query.includes('"') || query.includes("NEAR(") ||
+            parts.some((word) => operator(word) || (word.length > 1 && word.endsWith("*")))) {
+          // Offer a repaired query only where quoting word by word cannot
+          // change the caller's grouping, and only if it really parses.
+          let repaired: string | undefined;
+          if (!/["()]/.test(query)) {
+            const candidate = parts.map((word) => operator(word) || /^[\p{L}\p{N}_]+\*?$/u.test(word) ? word
+              : word.endsWith("*") ? `${quote(word.slice(0, -1))}*` : quote(word)).join(" ");
+            try {
+              rank(candidate);
+              repaired = candidate;
+            } catch {
+              // No suggestion is better than one that fails too.
+            }
+          }
+          throw Object.assign(new Error(
+            `${(error as Error).message}. The query uses FTS5 syntax (a double quote, AND, OR, NOT, NEAR or a trailing *), ` +
+              "so it was not searched as plain text. Close every quote, and put each id, path or hyphenated word in double quotes" +
+              (repaired ? `, for example: ${repaired}` : "") + ".",
+          ), { code: "SQLITE_ERROR" });
+        }
+        const words = parts.map(quote).join(" ");
+        literal = {
+          query_used: words,
+          note: `query is not valid FTS5 (${(error as Error).message}), so its ` +
+            "words were searched as literal text. Fix the syntax to use OR, NOT or prefix*.",
+        };
+        // The addition is part of the bounded answer. Without room for it,
+        // or if the literal form fails too, report the original error.
+        if (maxBytes - SEARCH_ENVELOPE - JSON.stringify(literal).length < 0) throw error;
+        try {
+          ranked = rank(words);
+        } catch {
+          throw error;
+        }
+      }
       const hasExtra = ranked.length > limit;
       const pageIds = (hasExtra ? ranked.slice(0, limit) : ranked).map(
         (row) => row.id,
@@ -6221,7 +6296,7 @@ export class ChatStore {
           ...this.rowToMessage(searchRow, previewChars, reader),
         };
       };
-      const budget = maxBytes - SEARCH_ENVELOPE;
+      const budget = maxBytes - SEARCH_ENVELOPE - (literal ? JSON.stringify(literal).length : 0);
       const matches: SearchMessageRow[] = [];
       let used = 2;
       let byteLimited = false;
@@ -6260,6 +6335,7 @@ export class ChatStore {
       return {
         matches,
         search_snapshot: currentSnapshot,
+        ...literal,
         ...(byteLimited ? { byte_limited: true as const } : {}),
         ...(more && matches.length > 0
           ? { next_offset: off + matches.length }

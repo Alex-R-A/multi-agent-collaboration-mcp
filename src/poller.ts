@@ -102,6 +102,13 @@ function argumentError(message: string): never {
   throw new Error(message);
 }
 
+// Every flag parseArgs accepts, for the unknown-argument message.
+const KNOWN_FLAGS = [
+  "--agent", "--room", "--db", "--owner-pid", "--owner-token", "--mentions-only", "--include-messages",
+  "--interval", "--timeout", "--until", "--assignment-seqs", "--all-reports", "--ok-on-timeout", "--ok-if-running",
+  "--help", "--version",
+] as const;
+
 function parseInteger(value: string, flag: string, min: number, max: number): number {
   if (!/^\d+$/.test(value)) argumentError(`${flag} must be an integer`);
   const parsed = Number(value);
@@ -203,7 +210,10 @@ function parseArgs(argv: string[]): Args {
       writeFileSync(1, USAGE);
       process.exit(0);
     } else {
-      argumentError(`unknown argument: ${flag}`);
+      argumentError(
+        `unknown argument: ${flag}. Valid flags: ${KNOWN_FLAGS.join(" ")}. ` +
+          "Copy the command from get_watcher_command unchanged instead of retyping it.",
+      );
     }
   }
 
@@ -260,6 +270,16 @@ const LOCK_METADATA_RETRY_DELAY_MS = 25;
 const MAX_PRIVATE_METADATA_BYTES = 1024;
 const OWNER_LEASE_MAX_AGE_MS = 15_000;
 const FUTURE_TOLERANCE_MS = 5_000;
+// A running watcher touches its lock every tick (verifyLocks), at worst about
+// every 23 s. One left untouched this long belongs to a watcher that is gone,
+// whatever its pid names today and whether or not it can be read: a killed
+// watcher cannot remove its lock, and the system reuses process ids. Kept well
+// above the 30 s freshness window: a lock that only looks a minute old may
+// belong to a live watcher and is still refused.
+// A computer asleep for longer makes a live watcher's lock look abandoned. A
+// start just after waking can then take it over; the first watcher stops at
+// its next check, because the token differs (verifyLocks), so one remains.
+const LOCK_ABANDONED_MS = 120_000;
 
 type PrivateMetadata = {
   value: unknown;
@@ -409,7 +429,7 @@ type LockDescription = {
 function acquireLock(
   path: string, token: string, about: LockDescription, okIfRunning: boolean,
   untilUnix?: number, recoveryDb?: Database.Database,
-): { already_watching: true; pid: number; started_unix: number; until_unix?: number } | undefined {
+): { already_watching: true; pid: number; started_unix: number; until_unix?: number; next: string } | undefined {
   try {
     const fd = openSync(path, "wx", 0o600);
     try {
@@ -429,6 +449,7 @@ function acquireLock(
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     let owner: number | undefined;
     let observedToken: string | undefined;
+    let observedMtimeMs: number | undefined;
     const retrySignal = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; attempt < LOCK_METADATA_READ_ATTEMPTS; attempt++) {
       try {
@@ -444,6 +465,7 @@ function acquireLock(
         ) {
           owner = metadata.pid;
           observedToken = metadata.token;
+          observedMtimeMs = mtimeMs;
           const age = Date.now() - mtimeMs;
           const until = typeof metadata.until_unix === "number" && Number.isSafeInteger(metadata.until_unix)
             ? metadata.until_unix : undefined;
@@ -453,7 +475,8 @@ function acquireLock(
               typeof metadata.started_unix === "number" && Number.isSafeInteger(metadata.started_unix) &&
               metadata.started_unix > 0 && metadata.started_unix <= mtimeMs / 1000 + 1 &&
               processIsAlive(owner)) {
-            return { already_watching: true, pid: owner, started_unix: metadata.started_unix, until_unix: until };
+            return { already_watching: true, pid: owner, started_unix: metadata.started_unix, until_unix: until,
+              next: "A matching watcher is already running. Keep tracking that process and do not start another." };
           }
           break;
         }
@@ -462,7 +485,16 @@ function acquireLock(
         Atomics.wait(retrySignal, 0, 0, LOCK_METADATA_RETRY_DELAY_MS);
       }
     }
+    const untouchedTooLong = (mtimeMs: number): boolean => Date.now() - mtimeMs > LOCK_ABANDONED_MS;
     if (owner === undefined) {
+      try {
+        observedMtimeMs = lstatSync(path).mtimeMs;
+      } catch {
+        observedMtimeMs = undefined;
+      }
+    }
+    const abandoned = observedMtimeMs !== undefined && untouchedTooLong(observedMtimeMs);
+    if (owner === undefined && !abandoned) {
       // The exclusive create publishes the pathname before the tiny metadata
       // write completes. Give that bounded publication window time to settle,
       // then preserve exclusion without falsely calling an invalid lock stale.
@@ -473,16 +505,32 @@ function acquireLock(
           `recovery`,
       );
     }
-    if (processIsAlive(owner)) {
+    if (owner !== undefined && !abandoned && processIsAlive(owner)) {
       argumentError(
-        `watcher lock references live pid ${owner}; refusing a duplicate (lock: ${path})`,
+        `watcher lock references live pid ${owner}; refusing a duplicate (lock: ${path}). ` +
+          `A watcher for this agent and scope is already running: keep tracking that one and do not start another. ` +
+          `If none is running, a generated watcher takes this lock over once it has gone untouched for ` +
+          `${LOCK_ABANDONED_MS / 1000} seconds, so retry then.`,
       );
     }
     if (recoveryDb && about.owned) {
       // Serialize recovery only. Another starter may already have replaced
-      // the dead lock. Never unlink a new token, even at the same path.
+      // the dead lock. Never unlink a new token, even at the same path: a
+      // replacement is freshly written, so it fails the untouched test below.
       const deadPid = owner;
       const removed = recoveryDb.transaction(() => {
+        let stillUntouched: boolean;
+        try {
+          stillUntouched = untouchedTooLong(lstatSync(path).mtimeMs);
+        } catch {
+          return false;
+        }
+        if (deadPid === undefined) {
+          // It could not be read. Remove it only while it stays untouched.
+          if (!stillUntouched) return false;
+          unlinkSync(path);
+          return true;
+        }
         let current: Record<string, unknown>;
         try {
           current = readPrivateMetadata(path).value as Record<string, unknown>;
@@ -492,7 +540,7 @@ function acquireLock(
         if (current?.pid !== deadPid || current.token !== observedToken ||
             current.owned !== true || current.db !== about.db || current.agent !== about.agent ||
             current.room_id !== about.room_id || current.mentions_only !== about.mentions_only ||
-            processIsAlive(deadPid)) return false;
+            (processIsAlive(deadPid) && !stillUntouched)) return false;
         unlinkSync(path);
         return true;
       }).immediate();

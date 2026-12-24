@@ -27,6 +27,8 @@ const TIMEOUT_OVERRIDES_MS = {
   "test/poller-reliability.test.mjs": 120_000,
   // One case keeps a real watcher running past the 30 s lock-freshness window.
   "test/background-watcher.test.mjs": 120_000,
+  // Starts real watchers and waits through their five-second lock touch.
+  "test/poller-abandoned-lock.test.mjs": 90_000,
 };
 
 let active = null;

@@ -2778,7 +2778,7 @@ server.registerTool(
     title: "Post message",
     description:
       "Use require_present:true to reject absent recipients before posting. On recipient_unavailable, check list_agents and correct the recipients with draft_id. " +
-      "Post content (text/JSON) to the active or explicit joined room. Pass the original numeric room in replies, corrections and keyed retries. Sequence numbers and message keys are room-local. On stale_read, review get_draft and catch_up, then pass only draft_id and if_last_read_seq, plus content if revising. Returns `seq`, " +
+      "Post content (text/JSON) to the active or explicit joined room. Pass the original numeric room in replies, corrections and keyed retries. Sequence numbers and message keys are room-local. On stale_read, review get_draft and catch_up, then pass draft_id and if_last_read_seq, plus content if revising; other parameters may be repeated unchanged. Returns `seq`, " +
       "recipient state, and `crossed`: how many messages from others in that " +
       "room were past your read marker, including any you answered before marking. " +
       "Check unhandled messages with my_mentions for directed-only work or catch_up for the full room. `posted:true` means committed to SQLite only, not that a " +
@@ -2798,6 +2798,7 @@ server.registerTool(
         "assign: one present worker in to. For all other actions reply_to_seq must be the original assignment seq. " +
         "Worker: acknowledge, progress, blocked (needs decision), status (answer request_status), report (ready for review). " +
         "Manager: include worker in to for request_status, decision (resume blocked work or request revisions), accept (close report), cancel. " +
+        "An assignment post has one recipient: a worker may omit to or name only the manager. Tag other readers in a separate message. " +
         "Repeat a pending request_status only if its deadline is missing or expired. Supply a new future check_in_unix. " +
         "Use content for the actual instructions, question, status or evidence. Omit for ordinary chat.",
       ),
@@ -2979,11 +2980,33 @@ server.registerTool(
         if (draft.requires_read_seq && if_last_read_seq === undefined) {
           return fail("This draft requires if_last_read_seq. Review the room with catch_up first.");
         }
-        if ((!correcting && suppliedRecipients) || [room, expected_room, priority, require_present, assignment, check_in_unix,
-            supersedes_seq, client_message_id, crossed_preview_chars].some(v => v !== undefined)) {
-          return fail(correcting ? "Use only draft_id, corrected to or reply_to_seq, if_last_read_seq and optional content."
-            : "Use only draft_id, if_last_read_seq and optional revised content.");
+        // A natural retry repeats the original call, as the tool text asks for
+        // keyed retries. A parameter that says the same as the stored draft is
+        // accepted; one that would change the draft is refused and named.
+        // crossed_preview_chars only shapes the answer.
+        const sameRoom = (value: string | undefined) =>
+          value === undefined || store.resolveRoom(value)?.id === draft.roomId;
+        const sameIds = (given: string[]) =>
+          JSON.stringify([...given].sort()) === JSON.stringify([...(draft.to ?? [])].sort());
+        const changed = [
+          !sameRoom(room) && "room",
+          !sameRoom(expected_room) && "expected_room",
+          priority !== undefined && priority !== (draft.priority ?? false) && "priority",
+          require_present !== undefined && require_present !== (draft.require_present ?? false) && "require_present",
+          assignment !== undefined && assignment !== draft.assignment && "assignment",
+          check_in_unix !== undefined && check_in_unix !== draft.check_in_unix && "check_in_unix",
+          supersedes_seq !== undefined && supersedes_seq !== draft.supersedes_seq && "supersedes_seq",
+          client_message_id !== undefined && client_message_id !== draft.client_message_id && "client_message_id",
+          !correcting && to !== undefined && !sameIds(to) && "to",
+          !correcting && reply_to_seq !== undefined && reply_to_seq !== draft.reply_to_seq && "reply_to_seq",
+        ].filter((name): name is string => typeof name === "string");
+        if (changed.length > 0) {
+          return fail(`A draft retry cannot change ${changed.join(", ")}. ` +
+            (correcting ? "Use only draft_id, corrected to or reply_to_seq, if_last_read_seq and optional content."
+              : "Use only draft_id, if_last_read_seq and optional revised content.") +
+            " Repeating the original values is accepted.");
         }
+        expected_room = undefined;
         room = String(draft.roomId);
         to ??= draft.to;
         if (reply_to_seq === undefined) reply_to_seq = draft.reply_to_seq;
@@ -3100,6 +3123,7 @@ server.registerTool(
           retry:
             "call catch_up for this room, review the complete delta, then " +
             "re-send the SAME content by passing draft_id and if_last_read_seq set to new_last_read_seq. " +
+            "Other parameters may be repeated unchanged or left out; a changed one is refused. " +
             "Use get_draft to review. Also pass content only to revise the draft.",
         });
       }
@@ -4629,7 +4653,13 @@ server.registerTool(
       "or names without changing the active room. Every match includes " +
       "room_id and room_name. `query` is FTS5 syntax: bare terms are ANDed; " +
       "supports OR, NOT, " +
-      'quoted "phrases", and prefix* . Use this instead of paging read_history ' +
+      'quoted "phrases", and prefix* . Plain text that is not valid FTS5, such as ' +
+      "a hyphenated word, a path or an id, is searched as literal words: messages " +
+      "containing them are returned, and the answer carries query_used and note. " +
+      "Text with a double quote, AND, OR, NOT, NEAR or a trailing * is always read " +
+      "as FTS5 syntax; if it does not parse, the call fails with an error that says " +
+      "to put each id, path or hyphenated word in double quotes, often with a " +
+      "repaired query to send. Use this instead of paging read_history " +
       "to find where a topic was discussed. `next_offset` present = more " +
       "matches exist (a byte cut or the limit); pass it back as `offset` with " +
       "the same response's `search_snapshot` and the same room set. If " +
@@ -4644,7 +4674,9 @@ server.registerTool(
         .describe(
           "Previously joined room ids or names; omit to search only the active room",
         ),
-      query: z.string().min(1).max(1000).describe("FTS5 search query"),
+      query: z.string().min(1).max(1000).describe(
+        "FTS5 search query, or plain text. Plain text with punctuation is searched as literal words.",
+      ),
       limit: z
         .number()
         .int()
