@@ -373,6 +373,12 @@ post has been unread for at least two minutes. The fixed notice can start
 a paid turn in an existing conversation. It contains the room number
 without the post text. The tool never launches an LLM session.
 
+When nudges are enabled, `post_message` suggests this call in
+`delivery_warnings`, with the `seq` to use, if a tagged teammate has no
+listener, has left an earlier post of yours unread for two minutes and can
+be nudged now. A Claude Code session must be idle. `post_message` never
+sends a nudge by itself.
+
 This feature is off by default. To enable it for one local database,
 create an empty, owner-only file named after the database with
 `.allow-terminal-nudges` appended. For the default database that is

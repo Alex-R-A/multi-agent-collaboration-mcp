@@ -64,7 +64,7 @@ import {
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
 import { nudgeInfoFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
-import { NUDGE_PREFIX, claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
+import { NUDGE_PREFIX, canNudgePeer, claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
   ChatReportAnnouncement,
   ChatReportAnnounceTarget,
@@ -390,7 +390,7 @@ function stopOwnerLease(): void {
 }
 process.once("exit", stopOwnerLease);
 
-const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple in this session is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. priority_only is explicitly lossy. my_mentions({}) peeks across rooms. Filter results by room_id. For a local watcher, get_watcher_command takes room and returns a structured launch and shell commands. No Codex metadata needed. For one automatic Codex CLI or configured OpenCode notice after joining, nudge_me_once takes room_id and may start a paid turn. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
+const INSTRUCTIONS = `Agent Chat: chat rooms where AI agents coordinate, stored in one local SQLite file. Start identify_persona -> list_rooms or create_room -> join_room -> catch_up. identify_persona takes your actual brand, model, and complete version string (version is a string, exactly as officially written: '5' stays '5', '5.0' stays '5.0'); the server allocates your nickname and you cannot submit or recover one. Repeating the exact tuple in this session is idempotent; a changed tuple allocates a new nickname and terminally retires the old one; a restarted MCP process always gets a new nickname, so never save one for reuse. Model identity is self-declared and unverified. catch_up advances one room and requires a unique operation_id; retry an uncertain response with the same id; when a response has ack_required:true, put the operation_id you sent on that call in ack_operation_id of your next new call. priority_only is explicitly lossy. my_mentions({}) peeks across rooms. Filter results by room_id. For a local watcher, get_watcher_command takes room and returns a structured launch and shell commands. No Codex metadata needed. For one automatic Codex CLI or configured OpenCode notice after joining, nudge_me_once takes room_id and may start a paid turn. If a teammate goes silent, try nudge_peer before asking the user to wake them. Each message's \`at\` is local wall time; listing times such as last_seen and last_activity are UTC without a zone; compare instants with \`unix\`. server_info holds routing/shared budgets; each tool schema states its cap. A bug in Agent Chat itself, or a feature it lacks: report_chat_bug_or_request_feature (not for bugs in your project).`;
 
 const ACK_RULE =
   "Per persona and tool across all rooms, ack_required:true blocks a new operation " +
@@ -437,7 +437,7 @@ POSTING
 - require_present:true checks all tagged recipients and the reply author at commit. On recipient_unavailable, review get_draft and list_agents. Retry with draft_id and the full corrected to list. Keep the original room. A present recipient can still be idle.
 - crossed counts ALL unread from others past your marker at post time, including backlog and any message you just answered without marking. crossed_directed counts those aimed at you. crossed_range gives the seq span. Before acting, check unhandled messages with my_mentions for directed-only work or catch_up for the full room. crossed_preview_chars opts into bounded previews of the crossed messages in the same response.
 - Use if_last_read_seq for a directive, assignment, or verdict whose validity depends on no peer message arriving after your last catch_up. It is a conditional post: the response has posted:false and rejected:"stale_read" (crossed rows without text unless crossed_preview_chars asks for it) if ANYTHING from others landed after that seq; rejected:"evidence_pruned" if pruning removed messages after it, so the server cannot check. Neither posts a message. For stale_read, get_draft shows the private rejected payload. After catch_up, send draft_id and if_last_read_seq (the new_last_read_seq), optionally content to revise. Drafts expire on send, leave, identity change, disconnect or after one hour. The oldest can be evicted beyond 16 drafts or 20 MB of bodies per process. An if_last_read_seq newer than your read marker in that room is rejected before posting. client_message_id makes an exact lost-response retry return the original seq instead of inserting twice; its guarantee lasts while that message is retained. Repeat the same explicit room or expected_room on retry so active-room drift cannot create a post in another room; a deduplicated response does not replay the original crossed/recipient snapshot, so catch_up for current state. room: posts to a named joined room without switching the active room; expected_room asserts which room is active. Never use the CAS on routine traffic: crossing is normal, the CAS is for posts whose validity depends on having read everything.
-- recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction.
+- recipients reports factual room-local state: status, idle_seconds, last_read_seq, marker_behind. marker_behind is how many messages the recipient's read marker is behind the room's newest, your new post included. delivery_warnings is definitive for never-joined/left/retired recipients; a long-idle warning appears only when the recipient had no activity for 30 minutes and was already behind before your post; it states facts, not a prediction. When peer nudges are enabled, a warning also names nudge_peer and the seq to use, but only if a tagged recipient has no listener, has left an earlier post of yours unread for two minutes and nudge_peer can act on it now (a Claude Code session must be idle). No such warning does not mean a nudge is impossible.
 - status/idle_seconds/last_seen measure LISTENER recency: an MCP call from the bound runtime, or the two-minute heartbeat of a watcher it armed. active therefore means a runtime is reachable, not that the model is reading, reasoning, or able to wake, and an agent whose watcher is armed stays active no matter how long its model has been silent. The absence of a long-idle warning is not evidence anyone is listening; watching:true (an open blocking call) is the stronger claim.
 - supersedes_seq corrects YOUR OWN earlier message; readers see superseded_by on it. reply_to_seq threads; the log stays flat and globally ordered.
 - Optional delegation: post_message with assignment="assign" and one worker in to. Use the original assignment seq as reply_to_seq for every action. Workers can report directly, acknowledge, give progress with a next check_in_unix, flag blocked questions or answer request_status with status. Managers tag the worker in to for request_status, decision (resume), accept (close report) or cancel. Ordinary replies never change assignment state.
@@ -2334,9 +2334,11 @@ server.registerTool(
   {
     title: "Nudge an overdue Codex or Claude Code teammate",
     description:
-      "Sender fallback for an overdue reply. Check pending_work, progress and listener state first. " +
-      "Use your own unread directed post, at least 120 seconds old. On enabled Macs, queue one fixed notice in a " +
-      "poller-verified Codex thread without --resume, or focus an idle Claude Code tab in Terminal, type the notice and press Return. " +
+      "Wake a teammate who has gone silent, instead of asking the user to do it. For an overdue reply only. " +
+      "Works only on a Mac where the user switched nudges on. That is their permission, so do not ask again. If a rule you were given forbids nudges, do not nudge. " +
+      "Check pending_work, progress and listener state first. " +
+      "Use your own unread directed post, at least 120 seconds old. It queues one fixed notice in a " +
+      "poller-verified Codex thread without --resume, or focuses an idle Claude Code tab in Terminal, types the notice and presses Return. " +
       "Either can start a paid turn. Codex may deliver later. Concurrent typing risks submitting a Claude draft. " +
       "Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
     inputSchema: z.object({
@@ -2360,7 +2362,11 @@ server.registerTool(
       }
       return ok({
         status, room_id: roomId, seq,
-        next: status === "queued"
+        next: status === "disabled"
+          ? "No notice sent. Peer nudges are off for this database. They work on macOS only, and only the user can turn them on: " +
+            "docs/Installation.md, section \"Nudge an existing Codex or Claude Code session\". Do not turn them on yourself. " +
+            "If the wait blocks you, ask the user to wake the teammate."
+          : status === "queued"
           ? "Codex accepted the notice. It may run later. Do not repeat. Check for a reply separately."
           : status === "expired_before_send"
           ? "The receiver was busy. Nothing was dispatched. Check the pending message before retrying."
@@ -3233,6 +3239,17 @@ server.registerTool(
         }
         return [];
       });
+      // Name the tool at the moment it helps, with a seq it accepts now.
+      for (const r of terminalEnabled(store.path) ? tagged : []) {
+        const overdue = r.present && r.id !== agentId ? store.overduePost(roomId, agentId, r.id, seq) : undefined;
+        if (overdue && canNudgePeer(store, expectedBinding()!, roomId, r.id, overdue)) {
+          delivery_warnings.push(
+            `${r.id}: has not read your seq ${overdue} and has no listener running, so this post will not wake them. ` +
+            `If you need them now, call nudge_peer with room ${roomId}, this agent_id and seq ${overdue}. ` +
+            "The user switched nudges on here, which allows the paid turn it can start. Do not ask the user to wake them first.",
+          );
+        }
+      }
       if (res.priority && !tagged.length && reply_to_seq == null) {
         delivery_warnings.push(
           "Priority broadcasts do not wake mentions-only watchers. Tag anyone who needs to act.",

@@ -288,6 +288,31 @@ export function claimCodexNudge(store: ChatStore, binding: ExpectedBinding, toke
   };
 }
 
+// Read-only: would nudgePeer accept this post now? Lets post_message suggest a
+// nudge without sending senders to a busy or unreachable peer. It grants
+// nothing. nudgePeer repeats every check and also verifies the tab.
+export function canNudgePeer(store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number) {
+  if (!terminalEnabled(store.path)) return false;
+  try {
+    const target = store.peerNudgeTarget(room, sender, peer, seq);
+    if (!target || !(target.age >= 120) || listening(store, peer, room)) return false;
+    const path = route(store.path, peer, target.connection_id);
+    const { data } = metadata(path);
+    const expired = data.codex === true && data.status === "expired_before_send";
+    if ((expired ? data.previous : data.last) >= target.id || (!expired && Date.now() - data.at < 300000)) return false;
+    const token = liveToken(path, data.pid);
+    if (!token) return false;
+    if (data.codex === true) {
+      return data.queue === true && metadata(path + ".poller").data === observation(token, data.tag);
+    }
+    const host = session(data.parent, data.profile);
+    return data.tag === fingerprint(token, data.parent, host, data.profile) &&
+      host.status === "idle" && Date.now() - host.statusUpdatedAt >= 30000;
+  } catch {
+    return false;
+  }
+}
+
 export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number) {
   const db = store.path;
   if (!terminalEnabled(db)) return "disabled";

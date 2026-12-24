@@ -4926,6 +4926,19 @@ export class ChatStore {
 
   /** Only the original sender can request a wake for an outstanding message.
    * Both identities must still hold their seats. Never fetch chat text here. */
+  // The sender's newest earlier post to a peer that has stayed unread for the
+  // two minutes nudge_peer requires. Reads the peer's unread range only.
+  overduePost(room: number, sender: string, peer: string, before: number): number | undefined {
+    const row = this.db.prepare(
+      `SELECT g.seq FROM messages g
+       WHERE g.room_id=? AND g.agent_id=? AND g.seq<?
+         AND g.seq>(SELECT last_read_seq FROM memberships WHERE room_id=? AND agent_id=?)
+         AND unixepoch() - unixepoch(g.created_at) >= 120 AND ${directedAt("g")}
+       ORDER BY g.seq DESC LIMIT 1`,
+    ).get(room, sender, before, room, peer, peer, peer) as { seq: number } | undefined;
+    return row?.seq;
+  }
+
   peerNudgeTarget(room: number, sender: ExpectedBinding, peer: string, seq: number) {
     if (peer === sender.agentId) return undefined;
     return this.db.prepare(
