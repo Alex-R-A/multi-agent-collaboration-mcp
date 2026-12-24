@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   constants, copyFileSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
@@ -35,6 +35,19 @@ const geminiRemoved = "gemini is no longer a client: Google replaced Gemini CLI 
 const name = "agent-chat";
 const home = homedir();
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
+// Backup and settings-copy names say when (UTC) and why they were made, then
+// mkdtemp adds six random characters so two runs in one minute cannot collide.
+const stamp = why => new Date().toISOString().slice(0, 16).replace(":", "").replace("T", "-") + "Z-" + why + "-";
+// Count and size of earlier copies, from names and sizes only; nothing is opened.
+function copies(folder, prefix) {
+  let count = 0, bytes = 0;
+  for (const name of stat(folder)?.isDirectory() ? readdirSync(folder) : []) {
+    if (!name.startsWith(prefix) || !stat(join(folder, name))?.isDirectory()) continue;
+    count++;
+    for (const file of readdirSync(join(folder, name))) bytes += stat(join(folder, name, file))?.size ?? 0;
+  }
+  return { folder, count, bytes };
+}
 const object = value => !!value && typeof value === "object" && !Array.isArray(value);
 function check(valid, message) {
   if (!valid) throw new Error(message);
@@ -253,10 +266,10 @@ function proposed(item, target) {
   return source;
 }
 
-function publish({ path, before, source }, updated) {
+function publish({ path, before, source }, updated, action) {
   const parent = dirname(path);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const folder = mkdtempSync(join(parent, ".agent-chat-settings-"));
+  const folder = mkdtempSync(join(parent, ".agent-chat-settings-" + stamp(action)));
   const backup = join(folder, "previous");
   const staged = join(folder, "next");
   let captured = false, published = false;
@@ -307,7 +320,7 @@ function identity(db) {
   };
 }
 
-async function snapshot(path, save, expected) {
+async function snapshot(path, save, expected, why) {
   const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!before) {
     checkNewDatabase(path);
@@ -326,7 +339,7 @@ async function snapshot(path, save, expected) {
     if (!save) return { state };
     const base = join(home, ".agent-chat-mcp/backups");
     mkdirSync(base, { recursive: true, mode: 0o700 });
-    const dir = mkdtempSync(join(base, "chat-" + Date.now() + "-"));
+    const dir = mkdtempSync(join(base, "chat-" + stamp(why)));
     pending = dir;
     const partial = join(dir, "chat.partial");
     writeFileSync(partial, "", { flag: "wx", mode: 0o600 });
@@ -504,7 +517,7 @@ async function main() {
   const item = registration(client);
   const { node, server, database } = item;
   check(server || action === "setup", "No Agent Chat registration for " + client + ". Use setup first.");
-  if (action === "backup") return snapshot(database, true);
+  if (action === "backup") return snapshot(database, true, undefined, "manual");
   if (item.disabled) {
     check(action !== "setup" && action !== "doctor", "Agent Chat is disabled in " + item.path + ". Enable it there if intended. Settings unchanged.");
     console.error("Agent Chat will stay disabled in " + client + ".");
@@ -557,7 +570,9 @@ async function main() {
       viewer_port: settings.viewerPort,
       database_id: state.id, messages: state.messages,
       configured_commit: build.commit, artifact_hash: build.artifact_hash, running_commit: running ?? null,
-      running_artifact_hash: runningHash ?? null, files_verified: !!build.file_hashes }, null, 2));
+      running_artifact_hash: runningHash ?? null, files_verified: !!build.file_hashes,
+      backups: copies(join(home, ".agent-chat-mcp/backups"), "chat-"),
+      settings_copies: copies(dirname(item.path), ".agent-chat-settings-") }, null, 2));
     check((!running || running === build.commit) && (!runningHash || runningHash === build.artifact_hash),
       "Running build differs. Restart the client and recheck server_info.");
     if (!runningHash) console.error("Running build unverified. Pass --running-artifact-hash from server_info. A commit alone can match different builds.");
@@ -584,7 +599,7 @@ async function main() {
     throw new Error("From a source checkout, select a separate built release with upgrade CLIENT --server /release/dist/index.js.");
   }
   const updated = proposed(item, target);
-  const backup = server || stat(database) ? await snapshot(database, true) : null;
+  const backup = server || stat(database) ? await snapshot(database, true, undefined, "before-" + action) : null;
   await probe(node, target, build, backup);
   if (backup) {
     const { state } = await snapshot(database, false, backup.source);
@@ -594,7 +609,7 @@ async function main() {
     checkNewDatabase(database);
     check(installationPath(database) === dbPath, "Database path changed during setup. Settings left unchanged.");
   }
-  publish(item, updated);
+  publish(item, updated, action);
   console.log("Configured " + client + " for " + build.commit + " with " + database + "." +
     (item.disabled ? " Agent Chat remains disabled." : " Restart " + client + " and check server_info."));
   if (action === "upgrade") console.log("Previous server for rollback --server: " + server);

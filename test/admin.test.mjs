@@ -86,6 +86,29 @@ test("Claude operations use the explicit profile and leave the default registrat
   expect(readFileSync(config, "utf8")).toBe(saved);
 });
 
+test("backups and settings copies say when and why they were made, and doctor counts them", () => {
+  const profile = join(home, "named profile");
+  const env = { CLAUDE_CONFIG_DIR: profile };
+  run(["setup", "claude"], env);
+  new ChatStore(database).close();
+  run(["backup", "claude"], env);
+  run(["upgrade", "claude", "--server", candidate()], env);
+  run(["rollback", "claude", "--server", original], env);
+  const when = "\\d{4}-\\d{2}-\\d{2}-\\d{4}Z";
+  const backups = join(home, ".agent-chat-mcp/backups");
+  const names = readdirSync(backups).sort();
+  expect(names.map(name => name.replace(new RegExp("^chat-" + when + "-"), "").slice(0, -7)).sort())
+    .toEqual(["before-rollback", "before-upgrade", "manual"]);
+  for (const name of names) expect(name).toMatch(new RegExp("^chat-" + when + "-[a-z-]+-[A-Za-z0-9]{6}$"));
+  const settingsCopies = readdirSync(profile).filter(name => name.startsWith(".agent-chat-settings-"));
+  expect(settingsCopies.map(name => name.split("Z-")[1].slice(0, -7)).sort()).toEqual(["rollback", "upgrade"]);   // setup found no settings file, so it kept no copy
+  for (const name of settingsCopies) expect(name).toMatch(new RegExp("^\\.agent-chat-settings-" + when + "-[a-z]+-[A-Za-z0-9]{6}$"));
+  const report = JSON.parse(run(["doctor", "claude"], env));
+  expect(report.backups).toMatchObject({ folder: backups, count: 3 });
+  expect(report.backups.bytes).toBeGreaterThan(0);
+  expect(report.settings_copies).toMatchObject({ folder: profile, count: 2 });
+});
+
 test("blank DB values follow the client's home without masking conflicting paths", () => {
   run(["setup", "claude"], { AGENT_CHAT_DB: "  " });
   const settings = JSON.parse(readFileSync(config, "utf8"));
