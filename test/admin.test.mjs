@@ -601,10 +601,31 @@ test("setup does not overwrite custom launchers or a different application datab
   db.close();
   writeFileSync(other + "-wal", "preserve");
   writeFileSync(other + "-shm", "also preserve");
-  expect(run(["setup", "gemini"], { AGENT_CHAT_DB: other }, 2)).toContain("not an Agent Chat database");
+  expect(run(["setup", "antigravity"], { AGENT_CHAT_DB: other }, 2)).toContain("not an Agent Chat database");
   expect(readFileSync(other + "-wal", "utf8")).toBe("preserve");
   expect(readFileSync(other + "-shm", "utf8")).toBe("also preserve");
-  expect(existsSync(join(home, ".gemini/settings.json"))).toBe(false);
+  expect(existsSync(join(home, ".gemini/config/mcp_config.json"))).toBe(false);
+});
+
+test("gemini is refused by name on every command, and nothing is written under ~/.gemini", () => {
+  const removed = "agent-chat-admin: gemini is no longer a client: Google replaced Gemini CLI with Antigravity. " +
+    "Use antigravity. An agent-chat entry left in ~/.gemini/settings.json is not updated any more; remove it there by hand.\n";
+  // An old registration, as a Gemini CLI user of an earlier release has it.
+  const settings = join(home, ".gemini/settings.json");
+  mkdirSync(join(home, ".gemini"));
+  const old = '{"mcpServers":{"agent-chat":{"command":"node","args":["/old/release/dist/index.js"]}}}';
+  writeFileSync(settings, old);
+  for (const args of [["setup", "gemini"], ["doctor", "gemini"], ["backup", "gemini"], ["upgrade", "gemini"],
+    ["rollback", "gemini", "--server", "/old/release/dist/index.js"], ["setup", "Gemini"]]) {
+    expect(run(args, {}, 2), args.join(" ")).toBe(removed);
+  }
+  expect(readFileSync(settings, "utf8")).toBe(old);
+  expect(readdirSync(join(home, ".gemini"))).toEqual(["settings.json"]);
+  // The help no longer offers it, and Antigravity still registers in its own file there.
+  expect(run(["--help"])).toContain("Clients: codex, claude, antigravity, opencode.");
+  run(["setup", "antigravity"]);
+  expect(readFileSync(join(home, ".gemini/config/mcp_config.json"), "utf8")).toContain("agent-chat");
+  expect(readFileSync(settings, "utf8")).toBe(old);
 });
 
 function interruptPublication(file, linked) {

@@ -131,8 +131,8 @@ else
 fi
 
 # Antigravity (agy) has no MCP-management CLI. It discovers global servers in
-# ~/.gemini/config/mcp_config.json, which is separate from Gemini CLI's user
-# settings. Update that JSON atomically and preserve every unrelated field and
+# ~/.gemini/config/mcp_config.json, a file of its own despite the folder
+# name. Update that JSON atomically and preserve every unrelated field and
 # server. AGENT_CHAT_AGY_CONFIG provides an isolated path for tests.
 if command -v agy >/dev/null 2>&1; then
   if [[ -n "${AGENT_CHAT_AGY_CONFIG:-}" ]]; then

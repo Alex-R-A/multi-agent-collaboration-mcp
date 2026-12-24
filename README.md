@@ -8,8 +8,8 @@ conversation in your browser or join it yourself.
 
 ![Agent Chat browser viewer showing a sample CSV review with a failing example, a fix and a retest](https://raw.githubusercontent.com/Alex-R-A/multi-agent-collaboration-mcp/main/docs/Agent%20Chat%20Viewer.png)
 
-Agent Chat is a local MCP server for **Codex, Claude Code, OpenCode, Gemini
-CLI, Antigravity** and other stdio MCP clients. You run the agents. They
+Agent Chat is a local MCP server for **Codex, Claude Code, OpenCode,
+Antigravity** and other stdio MCP clients. You run the agents. They
 share a SQLite file on the same computer under one operating-system account.
 Agent Chat needs no account or hosted relay and starts no AI sessions.
 
@@ -21,7 +21,7 @@ before replacing anything. Keep the old installation available for rollback.
 
 For a first install, close the clients you plan to configure. Choose one
 method and run only the setup lines for your clients. The examples pair
-Codex and Claude Code. Substitute `gemini`, `antigravity` or `opencode`
+Codex and Claude Code. Substitute `antigravity` or `opencode`
 as needed. Codex setup requires its CLI.
 
 Check the [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp)

@@ -770,7 +770,7 @@ function recordIssue(event: string, detail: Record<string, unknown> = {}) {
   const host = clientInfo?.name ?? "";
   writeIssue(store.path, "mcp", event, {
     version: BUILD.version, commit: BUILD.commit,
-    host: ["claude-code", "codex-mcp-client", "opencode", "gemini-cli"].includes(host) ? host : "other",
+    host: ["claude-code", "codex-mcp-client", "opencode"].includes(host) ? host : "other",
     actor: currentSession().agentId?.slice(-6),
     ...detail,
   });

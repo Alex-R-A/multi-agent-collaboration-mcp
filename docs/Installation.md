@@ -39,7 +39,7 @@ npm install -g multi-agent-collaboration-mcp
 agent-chat-admin setup codex
 ```
 
-Repeat setup for each client, substituting `claude`, `antigravity`, `gemini`
+Repeat setup for each client, substituting `claude`, `antigravity`
 or `opencode` as needed. The command changes one client's settings. For a
 custom database, set `AGENT_CHAT_DB` to the same absolute path during each
 setup. This disables the automatic viewer by default. Settings live in
@@ -79,7 +79,6 @@ client launched without them.
 | Codex | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
 | Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` when the [profile directory](https://code.claude.com/docs/en/env-vars) is set, otherwise `~/.claude.json`. Uses the top-level `mcpServers` object. |
 | Antigravity | `AGENT_CHAT_AGY_CONFIG` or `~/.gemini/config/mcp_config.json` |
-| Gemini | `~/.gemini/settings.json` |
 | OpenCode | `$XDG_CONFIG_HOME/opencode/` or `~/.config/opencode/`, using the existing `opencode.json` or `opencode.jsonc`. A fresh setup creates `opencode.jsonc`. |
 
 OpenCode setup uses [the v2 server map](https://opencode.ai/docs/mcp-servers/)
@@ -123,18 +122,21 @@ Remove a stale refresh lock only after confirming no refresh is running.
 Retry setup, then run `agent-chat-admin doctor CLIENT` after the
 client connects. Recovering client settings leaves the chat database alone.
 
-## Choose the Google client you use
+## Antigravity and the `~/.gemini` folder
 
-Antigravity CLI and Gemini CLI are separate clients with separate MCP
-configuration:
+Antigravity CLI starts with `agy` and reads MCP servers from
+`~/.gemini/config/mcp_config.json`. The folder name is Antigravity's own.
+Do not delete that file when you stop using Gemini CLI: it holds Antigravity's
+MCP servers.
 
-- Antigravity CLI starts with `agy` and reads MCP servers from
-  `~/.gemini/config/mcp_config.json`.
-- Gemini CLI starts with `gemini` and stores MCP servers in its
-  `settings.json`.
+Gemini CLI is not a supported client: Google replaced it with Antigravity.
+`agent-chat-admin` refuses `gemini`. An `agent-chat` entry left in
+`~/.gemini/settings.json` is not updated by setup, upgrade or rollback any
+more, so it keeps starting the release it names. Remove that entry by hand.
 
-Configure both if you use both. A Gemini CLI registration does not register the
-server for Antigravity, or the reverse.
+If that Gemini CLI entry used a custom database, set `AGENT_CHAT_DB` to the
+same path when you run `agent-chat-admin setup antigravity`. Without it, setup
+registers the default database, and Antigravity starts in an empty one.
 
 ## Claude Code
 
@@ -491,22 +493,6 @@ into its existing `mcpServers` object.
 Do not replace unrelated servers already in that file. Start `agy`, open
 `/mcp`, and confirm that `agent-chat` is connected. Restart an existing
 Antigravity session after changing the file.
-
-## Gemini CLI
-
-Register Agent Chat for the current user:
-
-```bash
-gemini mcp add --scope user agent-chat npx -- -y multi-agent-collaboration-mcp
-```
-
-The `--` passes the remaining arguments to `npx`. Confirm the registration:
-
-```bash
-gemini mcp list
-```
-
-Restart any Gemini CLI sessions that were already running.
 
 ## The shared chat database
 
@@ -961,4 +947,3 @@ runs the same check and refuses without them.
 - [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp)
 - [OpenCode MCP configuration](https://opencode.ai/docs/mcp-servers/)
 - [Antigravity MCP configuration](https://antigravity.google/docs/mcp)
-- [Gemini CLI MCP configuration](https://google-gemini.github.io/gemini-cli/docs/tools/mcp-server.html)

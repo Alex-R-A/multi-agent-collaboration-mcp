@@ -27,7 +27,11 @@ const usage = `Usage:
   agent-chat-admin upgrade CLIENT [--server /release/dist/index.js]
   agent-chat-admin rollback CLIENT --server /old/release/dist/index.js
       Switch one client between compatible releases. Keep the current data.
-Clients: codex, claude, antigravity, gemini, opencode.`;
+Clients: codex, claude, antigravity, opencode.`;
+// Gemini CLI was a client until Google replaced it with Antigravity. An old guide
+// or an old registration can still name it, so the refusal says what happened.
+const geminiRemoved = "gemini is no longer a client: Google replaced Gemini CLI with Antigravity. " +
+  "Use antigravity. An agent-chat entry left in ~/.gemini/settings.json is not updated any more; remove it there by hand.";
 const name = "agent-chat";
 const home = homedir();
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -40,7 +44,6 @@ const paths = {
   codex: join(process.env.CODEX_HOME || join(home, ".codex"), "config.toml"),
   claude: join(process.env.CLAUDE_CONFIG_DIR || home, ".claude.json"),
   antigravity: process.env.AGENT_CHAT_AGY_CONFIG || join(home, ".gemini/config/mcp_config.json"),
-  gemini: join(home, ".gemini/settings.json"),
   opencode: join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode/opencode.json"),
 };
 
@@ -477,6 +480,7 @@ async function main() {
   });
   if (values.help) return console.log(usage);
   requireNodeApi();
+  check(String(client).toLowerCase() !== "gemini", geminiRemoved);
   check(tokens.filter(token => token.kind === "option").length === Object.keys(values).length, "Specify each option only once.\n" + usage);
   check(["setup", "doctor", "backup", "upgrade", "rollback"].includes(action) && !extra.length &&
     (values.server === undefined || ["upgrade", "rollback"].includes(action)) &&
