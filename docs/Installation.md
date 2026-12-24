@@ -226,7 +226,9 @@ its per-launch timeout.
   with a smaller `max_bytes` and page back with `before_seq`. It cannot
   recover pruned text. For future reads, `max_bytes` counts UTF-16 units
   of JSON. Client token limits vary.
-- On `has_updates:false`, the listening window is over. An expired command
+- On `has_updates:false`, read `next`. If `--timeout` ended this launch before
+  `until_unix`, rerun the same command while still expected to listen.
+  Otherwise the listening window is over. An expired command
   still probes once and can deliver a hit. Stop after handling it. Request a
   new command only for a new window. Respect an explicit stop at any time.
 - A duplicate watcher exits 2 by default. Set `ok_if_running: true` in
@@ -240,8 +242,8 @@ its per-launch timeout.
   to another program. Until then a start is refused as a duplicate.
 - After a forced stop, rerun an unexpired generated command. The poller
   can recover its room or assignment lock when the recorded PID is gone
-  and the lock still matches. A live or reused PID blocks recovery. An old
-  timestamp alone is insufficient. Check stderr before intervening.
+  and the lock still matches, or when the lock has gone untouched for two
+  minutes. Check stderr before intervening.
   Hand-run watchers without an owner still require manual recovery.
 - Keep the MCP and watcher on the same machine with the same process
   visibility. Separate PID namespaces can make a running process look dead.

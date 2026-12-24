@@ -1213,6 +1213,9 @@ try {
   const untilMs = args.untilUnix === undefined ? Infinity : args.untilUnix * 1000;
   const deadline = performance.now() + Math.min(args.timeoutSeconds * 1000, Math.max(0, untilMs - Date.now()));
   const remainingMs = () => Math.min(deadline - performance.now(), untilMs - Date.now());
+  // --timeout ends one launch, --until ends the listening window. Only the
+  // second means stop. A generated pair can differ by a rounded-up second.
+  const windowOver = () => untilMs - Date.now() <= 2_000;
   const scope = {
     room: resolvedRoom?.id ?? null, mentions_only: args.mentionsOnly,
     include_messages: args.includeMessages, assignment_seqs: args.assignmentSeqs,
@@ -1247,7 +1250,7 @@ try {
     await assertOwnerAlive();
     verifyLocks(false);
     if (hit) {
-      const ended = args.untilUnix !== undefined && (finalProbeDone || startedExpired || remainingMs() <= 0);
+      const ended = windowOver() && (finalProbeDone || startedExpired || remainingMs() <= 0);
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
           JSON.stringify({
@@ -1325,7 +1328,9 @@ try {
               ...(unreadDirectedChat ? { unread_directed_chat: true } : {}),
               next: scopeHint + (args.untilUnix === undefined
                 ? "If still expected to listen, re-run this same command."
-                : "Listening window ended. Do not restart this command. If a reply is overdue, check pending_work and list_agents before escalating."),
+                : !windowOver()
+                ? "Only this launch ended, at its --timeout. The listening window is open until until_unix. If still expected to listen, re-run this same command now."
+                : "Listening window ended. Do not restart this command. For a new window, get a new command from get_watcher_command. If a reply is overdue, check pending_work and list_agents before escalating."),
             }) + "\n",
             (error) => (error ? rejectWrite(error) : resolveWrite()),
           );
