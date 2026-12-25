@@ -241,8 +241,9 @@ its per-launch timeout.
   once per launch. Run it under a line reader
   that wakes you per line, such as Claude Code's Monitor tool (the returned
   `how_to` names its timeout_ms). Each launch ends after at most 29
-  minutes with a last line carrying `follow_ended:true` and the exact
-  `restart_command`; start it again unless `next` says the window is over.
+  minutes with a last line carrying `follow_ended:true`. While the window is
+  open it has the exact `restart_command`: start it again. When the window is
+  over it has no command and `next` says not to restart.
   In a quiet room the one-shot watcher with a long `until_unix` costs no
   turns while nothing happens; prefer it there.
 - Every watcher keeps a `seen-*.json` file fresh beside its lock. When an

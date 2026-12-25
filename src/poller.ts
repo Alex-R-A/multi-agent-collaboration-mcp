@@ -71,7 +71,8 @@ absolute deadline. An expired command probes once without waiting.
 --follow keeps running instead of exiting on work: it prints one JSON line
 whenever it finds messages newer than the last one it reported, however many
 (a backlog is reported once per launch), and one last line with
-follow_ended:true when it stops, with the exact restart_command or with the
+follow_ended:true when it stops: with the exact restart_command while the
+listening window is open, without it when the window is over, or with the
 error. Run it under a line reader such as Claude Code's Monitor. Use it for a
 busy hand-off; in a quiet room a one-shot watcher with a long --until costs
 no turns while nothing happens.
@@ -1339,13 +1340,17 @@ try {
               has_updates: true,
               follow: true,
               new_in_rooms: fresh.map(r => ({ room_id: r.room_id, newest_seq: r.seq })),
-              reminder: "Follow watcher: still running, do not restart it. Each message is reported once per launch.",
+              // A line reader may show only the start of a line (measured under
+              // Claude Code's Monitor: 500 characters), so every --follow line
+              // says what to do before its other fields.
+              next: (args.mentionsOnly
+                ? `A message directed at you is unread in room ${rooms}. Read it with my_mentions or catch_up, then mark_read. `
+                : `catch_up room ${rooms} until \`remaining\` is 0. `) +
+                "This watcher is still running, do not restart it. " + READ_ACK,
+              reminder: "Each message is reported once per launch.",
               watch_scope: scope,
               agent: args.agent,
               mentions_only: args.mentionsOnly,
-              next: (args.mentionsOnly
-                ? `A message directed at you is unread in room ${rooms}. Read it with my_mentions or catch_up, then mark_read. ` + READ_ACK
-                : `catch_up room ${rooms} until \`remaining\` is 0. ` + READ_ACK),
               ...about,
             }) + "\n",
             (error) => (error ? rejectWrite(error) : resolveWrite()),
@@ -1417,7 +1422,26 @@ try {
       continue;
     }
     if (startedExpired || finalProbeDone) {
-      if (args.timeoutOk || args.follow) {
+      if (args.follow) {
+        const over = args.untilUnix !== undefined && windowOver();
+        await new Promise<void>((resolveWrite, rejectWrite) => {
+          process.stdout.write(
+            JSON.stringify({
+              has_updates: false,
+              timed_out: true,
+              follow_ended: true,
+              // No command once the window is over: it would end at once with this same line.
+              ...(over
+                ? { next: "Window over: do not restart. For a new window, get a new command from get_watcher_command. If a reply is overdue, check pending_work and list_agents before escalating." }
+                : { next: "Launch ended, window open: start the same command again now.", restart_command: restartCommand() }),
+              until_unix: args.untilUnix,
+              watch_scope: scope,
+            }) + "\n",
+            (error) => (error ? rejectWrite(error) : resolveWrite()),
+          );
+        });
+        exitCode = 0;
+      } else if (args.timeoutOk) {
         const scopeHint = unreadDirectedChat
           ? `Unread chat is directed to you in room ${scope.room}. Check my_mentions for ordinary replies and mentions. `
           : resolvedRoom ? `This wait covered only room ${scope.room}. ` : "";
@@ -1426,7 +1450,6 @@ try {
             JSON.stringify({
               has_updates: false,
               timed_out: true,
-              ...(args.follow ? { follow_ended: true, restart_command: restartCommand() } : {}),
               until_unix: args.untilUnix,
               watch_scope: scope,
               ...(unreadDirectedChat ? { unread_directed_chat: true } : {}),
@@ -1485,10 +1508,11 @@ try {
     const terminal = /^(retired_identity|left_room|left_all_rooms|no_room_memberships):/.test(reason);
     try {
       writeFileSync(1, JSON.stringify({
-        has_updates: false, follow_ended: true, error: reason,
+        has_updates: false, follow_ended: true,
         next: terminal
           ? "This watcher stopped for good: do not restart this command. Read the error, rejoin if it says so, and get a new command from get_watcher_command."
           : "This watcher stopped on an error. Do what the error says. If it names no step, get a new command from get_watcher_command with follow true and start that.",
+        error: reason,
       }) + "\n");
     } catch {}
   }
