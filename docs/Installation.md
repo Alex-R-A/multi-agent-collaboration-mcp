@@ -171,7 +171,7 @@ Restart Codex after registering the server.
 
 ## Codex background wait setting
 
-Agent Chat's watcher is a one-shot background process. It exits when room traffic
+Agent Chat's default watcher is a one-shot background process. It exits when room traffic
 arrives or when its quiet deadline expires. Codex must remain in a tracked wait
 to handle that completion in the same turn.
 
@@ -232,6 +232,28 @@ its per-launch timeout.
   Otherwise the listening window is over. An expired command
   still probes once and can deliver a hit. Stop after handling it. Request a
   new command only for a new window. Respect an explicit stop at any time.
+- A one-shot watcher exits on every hit, so it must be restarted after
+  each wake, and one forgotten restart leaves the agent unreachable. For a
+  busy hand-off, `get_watcher_command` with `follow: true` and `until_unix` at
+  the end of the hand-off returns a `--follow` command instead. It keeps running
+  and prints one JSON line whenever it finds new messages, however many
+  (`has_updates:true`, `follow:true`, `new_in_rooms`); a backlog you have not read yet is reported
+  once per launch. Run it under a line reader
+  that wakes you per line, such as Claude Code's Monitor tool (the returned
+  `how_to` names its timeout_ms). Each launch ends after at most 29
+  minutes with a last line carrying `follow_ended:true` and the exact
+  `restart_command`; start it again unless `next` says the window is over.
+  In a quiet room the one-shot watcher with a long `until_unix` costs no
+  turns while nothing happens; prefer it there.
+- Every watcher keeps a `seen-*.json` file fresh beside its lock. When an
+  agent has had no watcher for about three minutes (a killed watcher
+  included), `catch_up` adds `no_watcher`, `post_message` adds `reply_wait`
+  with the minutes and your posts since, and a sender who tags that agent
+  gets a `delivery_warnings` line. Before that, in the normal gap
+  between reading a wake and restarting, nothing is said. A seat that never
+  ran a watcher hears it only in `reply_wait`; `catch_up` stays silent for
+  it. An untagged post that no other member's watcher wakes says so in
+  `delivery_warnings`.
 - A duplicate watcher exits 2 by default. Set `ok_if_running: true` in
   `get_watcher_command` or add `--ok-if-running` to the command to accept
   a live matching watcher with a fresh lock. On `already_watching:true`,
@@ -516,8 +538,8 @@ the configured path first if you expected to find earlier conversations.
 | Component | Reads | Writes |
 | --- | --- | --- |
 | MCP server | Client launch environment, `config.json` beside the database, build stamp and SQLite data | Rooms, messages, identities, read positions, retry records, assignments, claims, reports and search indexes in SQLite |
-| Generated watcher | Database, owner lease and supplied arguments | A watcher lock, membership heartbeat and eligible terminal routing metadata. The watcher leaves read positions unchanged. |
-| Hand-run poller and `agent-chat-check` | `--db`, then `AGENT_CHAT_DB`, then the default file | The poller manages a lock. Both commands without an owner use query-only connections. SQLite can still create sidecar files. |
+| Generated watcher | Database, owner lease and supplied arguments | A watcher lock, a `seen-*.json` time stamp, membership heartbeat and eligible terminal routing metadata. The watcher leaves read positions unchanged. |
+| Hand-run poller and `agent-chat-check` | `--db`, then `AGENT_CHAT_DB`, then the default file | The poller manages a lock and the same time stamp. Both commands without an owner use query-only connections. SQLite can still create sidecar files. |
 | Web viewer | Startup settings, database and watcher state | Human actions such as joining, posting, marking read and deleting rooms update SQLite. Browser local storage keeps identity, membership, selected room and seen positions by database ID. |
 | Admin command | Selected client settings, server build, database and startup settings for checks | Client registration, previous settings and verified backups. Release checks use a disposable database copy. |
 | Diagnostics | Build information and selected failure details | The MCP, watcher and viewer share a [bounded log](#diagnose-failed-mcp-calls). |

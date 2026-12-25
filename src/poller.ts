@@ -10,6 +10,7 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  readdirSync,
   mkdirSync,
   openSync,
   readSync,
@@ -40,6 +41,7 @@ type Args = {
   untilUnix?: number;
   timeoutOk: boolean;
   okIfRunning: boolean;
+  follow: boolean;
 };
 
 type Hit = {
@@ -59,13 +61,20 @@ Usage:
             [--owner-pid <pid> --owner-token <uuid>]
             [--mentions-only [--include-messages]] [--interval <seconds>] [--timeout <seconds>]
             [--assignment-seqs <seq,seq,...> [--all-reports]]
-            [--until <unix-seconds>] [--ok-on-timeout] [--ok-if-running]
+            [--until <unix-seconds>] [--ok-on-timeout] [--ok-if-running] [--follow]
 
 Use --help or -h for help and --version for the package version.
 An explicit --db overrides AGENT_CHAT_DB.
 The interval must be 5..3600 seconds (default 5). The timeout must be
 1..86400 seconds (default 1200). --until caps every launch at the same
 absolute deadline. An expired command probes once without waiting.
+--follow keeps running instead of exiting on work: it prints one JSON line
+whenever it finds messages newer than the last one it reported, however many
+(a backlog is reported once per launch), and one last line with
+follow_ended:true when it stops, with the exact restart_command or with the
+error. Run it under a line reader such as Claude Code's Monitor. Use it for a
+busy hand-off; in a quiet room a one-shot watcher with a long --until costs
+no turns while nothing happens.
 Exit 0 = work exists; with --ok-on-timeout,
 exit 0 also reports a quiet deadline as has_updates:false. Without it,
 timeout exits 124. With --ok-if-running a fresh matching watcher reports
@@ -106,7 +115,7 @@ function argumentError(message: string): never {
 const KNOWN_FLAGS = [
   "--agent", "--room", "--db", "--owner-pid", "--owner-token", "--mentions-only", "--include-messages",
   "--interval", "--timeout", "--until", "--assignment-seqs", "--all-reports", "--ok-on-timeout", "--ok-if-running",
-  "--help", "--version",
+  "--follow", "--help", "--version",
 ] as const;
 // The next step after a mistyped, cut or half-copied command.
 const COPY_GENERATED_COMMAND = "Copy the command from get_watcher_command unchanged instead of retyping it.";
@@ -135,6 +144,7 @@ function parseArgs(argv: string[]): Args {
   let untilUnix: number | undefined;
   let timeoutOk = false;
   let okIfRunning = false;
+  let follow = false;
 
   for (let i = 0; i < argv.length; i++) {
     let flag = argv[i];
@@ -205,6 +215,9 @@ function parseArgs(argv: string[]): Args {
     } else if (flag === "--ok-if-running") {
       if (inline !== undefined) argumentError(`${flag} takes no value`);
       okIfRunning = true;
+    } else if (flag === "--follow") {
+      if (inline !== undefined) argumentError(`${flag} takes no value`);
+      follow = true;
     } else if (flag === "--since") {
       argumentError(
         "--since is intentionally unsupported: a frozen baseline re-fires forever once crossed; every probe reads the current read marker instead",
@@ -226,6 +239,10 @@ function parseArgs(argv: string[]): Args {
   }
   if (allReports && !assignmentSeqs) argumentError("--all-reports requires --assignment-seqs");
   if (includeMessages && !mentionsOnly) argumentError("--include-messages requires --mentions-only");
+  if (follow && assignmentSeqs) argumentError("--follow cannot be combined with --assignment-seqs");
+  if (follow && includeMessages) {
+    argumentError("--follow does not print messages inline; drop --include-messages and read them with my_mentions or catch_up");
+  }
   if (agent.length > 200) argumentError("--agent is too long");
   if (room && room.length > 500) argumentError("--room is too long");
   if ((ownerPid === undefined) !== (ownerToken === undefined)) {
@@ -246,6 +263,7 @@ function parseArgs(argv: string[]): Args {
     untilUnix,
     timeoutOk,
     okIfRunning,
+    follow,
   };
 }
 
@@ -673,9 +691,17 @@ process.stderr.once("error", error => {
   terminate(2);
 });
 
+// The exact command that started this watcher, for a --follow watcher's last
+// line: its reader restarts it from there without asking for a new command.
+function restartCommand(): string {
+  const quote = (part: string) => /^[A-Za-z0-9_./:=@%+-]+$/.test(part) ? part : `'${part.replace(/'/g, "'\\''")}'`;
+  return [process.execPath, ...process.argv.slice(1)].map(quote).join(" ");
+}
+let followMode = false;
 let exitCode = 2;
 try {
   const args = parseArgs(process.argv.slice(2));
+  followMode = args.follow;
   phase = "database_preflight";
   const requestedPath = dbPath(args.db);
   logDb = requestedPath;
@@ -1211,6 +1237,47 @@ try {
       return { ...hit, messages: messages.length ? messages : undefined, more_directed: rows.length > messages.length };
     }).deferred;
   }
+  // --follow: report each new arrival once, per room, and keep running. The
+  // newest unread seq per watched room decides what is new; a backlog the
+  // reader has not caught up on is never reported twice.
+  const followNewest = args.follow
+    ? conn.prepare(
+        `SELECT mb.room_id AS room_id,
+                (SELECT MAX(g.seq) FROM messages g
+                  WHERE g.room_id = mb.room_id AND g.seq > mb.last_read_seq
+                    AND g.agent_id != @agent${directed}) AS seq
+           FROM memberships mb
+          WHERE mb.agent_id = @agent AND mb.left_at IS NULL${resolvedRoom ? " AND mb.room_id = @room_id" : ""}`,
+      )
+    : undefined;
+  const followReported = new Map<number, number>();
+  const roomName = args.follow ? conn.prepare("SELECT name FROM rooms WHERE id = ?").pluck() : undefined;
+  // Every watcher keeps a "seen" file fresh while it runs. Its mtime outlives
+  // a killed watcher, so the server can say how long an agent has had none.
+  // Named like web/watchers.mjs lastWatcherSeen looks it up: database, persona, scope.
+  const seenDb = createHash("sha256").update(path).digest("hex");
+  const seenPath = join(lockDir, `seen-${createHash("sha256")
+    .update(`${seenDb}\0${args.agent}\0${resolvedRoom?.id ?? "*"}`).digest("hex")}.json`);
+  let seenTouchedMs = -Infinity;
+  // Each new identity leaves seen files behind; drop those untouched for 7 days.
+  try {
+    for (const name of readdirSync(lockDir)) {
+      if (!/^seen-[0-9a-f]{64}\.json$/.test(name)) continue;
+      const file = join(lockDir, name);
+      if (Date.now() - lstatSync(file).mtimeMs > 7 * 86_400_000) unlinkSync(file);
+    }
+  } catch (error) {
+    pollerIssue("seen_cleanup_failed", error);
+  }
+  const touchSeen = () => {
+    if (performance.now() - seenTouchedMs < 30_000) return;
+    seenTouchedMs = performance.now();
+    try {
+      writeFileSync(seenPath, JSON.stringify({ agent: args.agent, room_id: resolvedRoom?.id ?? null }), { mode: 0o600 });
+    } catch (error) {
+      pollerIssue("seen_write_failed", error);
+    }
+  };
   // The monotonic cap survives clock rollback. Also honor the absolute end
   // on resume, including systems where monotonic time pauses during sleep.
   const untilMs = args.untilUnix === undefined ? Infinity : args.untilUnix * 1000;
@@ -1238,6 +1305,7 @@ try {
   let finalProbeDone = false;
   for (;;) {
     await assertOwnerAlive();
+    touchSeen();
     const startedExpired = remainingMs() <= 0;
     // Probe before deciding that the deadline is quiet. The final sleep lands
     // on the deadline; checking time first discarded messages that arrived
@@ -1252,7 +1320,39 @@ try {
     // instance before delivering or writing a heartbeat afterward.
     await assertOwnerAlive();
     verifyLocks(false);
-    if (hit) {
+    if (hit && args.follow) {
+      const rows = followNewest!.all(params) as { room_id: number; seq: number | null }[];
+      const fresh = rows.filter(r => r.seq !== null && r.seq > (followReported.get(r.room_id) ?? 0));
+      for (const r of rows) if (r.seq !== null) followReported.set(r.room_id, Math.max(r.seq, followReported.get(r.room_id) ?? 0));
+      if (fresh.length) {
+        // Name the room that has the NEW message. The probe's hit is the room
+        // with the oldest unread message, which may be a backlog already
+        // reported (review, room 4 seq 432).
+        const target = fresh.find(r => r.room_id === hit.room_id) ?? fresh[0];
+        const about = target.room_id === hit.room_id
+          ? hit
+          : { room_id: target.room_id, room_name: String(roomName!.get(target.room_id) ?? "") };
+        const rooms = fresh.map(r => r.room_id).join(", ");
+        await new Promise<void>((resolveWrite, rejectWrite) => {
+          process.stdout.write(
+            JSON.stringify({
+              has_updates: true,
+              follow: true,
+              new_in_rooms: fresh.map(r => ({ room_id: r.room_id, newest_seq: r.seq })),
+              reminder: "Follow watcher: still running, do not restart it. Each message is reported once per launch.",
+              watch_scope: scope,
+              agent: args.agent,
+              mentions_only: args.mentionsOnly,
+              next: (args.mentionsOnly
+                ? `A message directed at you is unread in room ${rooms}. Read it with my_mentions or catch_up, then mark_read. ` + READ_ACK
+                : `catch_up room ${rooms} until \`remaining\` is 0. ` + READ_ACK),
+              ...about,
+            }) + "\n",
+            (error) => (error ? rejectWrite(error) : resolveWrite()),
+          );
+        });
+      }
+    } else if (hit) {
       const ended = windowOver() && (finalProbeDone || startedExpired || remainingMs() <= 0);
       await new Promise<void>((resolveWrite, rejectWrite) => {
         process.stdout.write(
@@ -1317,7 +1417,7 @@ try {
       continue;
     }
     if (startedExpired || finalProbeDone) {
-      if (args.timeoutOk) {
+      if (args.timeoutOk || args.follow) {
         const scopeHint = unreadDirectedChat
           ? `Unread chat is directed to you in room ${scope.room}. Check my_mentions for ordinary replies and mentions. `
           : resolvedRoom ? `This wait covered only room ${scope.room}. ` : "";
@@ -1326,6 +1426,7 @@ try {
             JSON.stringify({
               has_updates: false,
               timed_out: true,
+              ...(args.follow ? { follow_ended: true, restart_command: restartCommand() } : {}),
               until_unix: args.untilUnix,
               watch_scope: scope,
               ...(unreadDirectedChat ? { unread_directed_chat: true } : {}),
@@ -1377,6 +1478,20 @@ try {
   process.stderr.write(
     `agent-chat-poller: ${error instanceof Error ? error.message : String(error)}\n`,
   );
+  // A --follow watcher is read line by line (a Monitor), which may not show
+  // stderr: say on stdout that it stopped, why, and whether to restart.
+  if (followMode) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const terminal = /^(retired_identity|left_room|left_all_rooms|no_room_memberships):/.test(reason);
+    try {
+      writeFileSync(1, JSON.stringify({
+        has_updates: false, follow_ended: true, error: reason,
+        next: terminal
+          ? "This watcher stopped for good: do not restart this command. Read the error, rejoin if it says so, and get a new command from get_watcher_command."
+          : "This watcher stopped on an error. Do what the error says. If it names no step, get a new command from get_watcher_command with follow true and start that.",
+      }) + "\n");
+    } catch {}
+  }
   exitCode = 2;
 } finally {
   cleanup();

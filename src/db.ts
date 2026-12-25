@@ -2259,6 +2259,15 @@ export class ChatStore {
     return tx.immediate();
   }
 
+  /** Messages `agentId` posted in `roomId` after `sinceMs` (Unix ms): the
+   *  "posts since your watcher stopped" count in no-watcher notices. */
+  postsSince(roomId: number, agentId: string, sinceMs: number): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND agent_id = ? AND unixepoch(created_at) > ?")
+      .get(roomId, agentId, Math.floor(sinceMs / 1000)) as { c: number };
+    return row.c;
+  }
+
   getRoom(roomId: number): RoomRow | undefined {
     return this.db.prepare("SELECT * FROM rooms WHERE id = ?").get(roomId) as
       | RoomRow

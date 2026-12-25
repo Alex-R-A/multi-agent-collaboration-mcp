@@ -353,7 +353,11 @@ test("directed handoff keeps the full-room watcher separate and marks before rep
     post("another request", [agent]);
     const reply = await a("post_message", { content: "reviewed", reply_to_seq: question });
     expect(reply).toMatchObject({ crossed: 1, crossed_directed: 1 });
-    expect(reply.reply_wait).toMatch(/watcher runs locally.*client may start a paid turn/);
+    // The watcher exited on this hit seconds ago: inside the 180 s grace the
+    // normal read-then-restart gap is not reported (Agent Chat reports 11, 12;
+    // three-model vote, room 4 seqs 424-455). After the grace it is
+    // (test/follow-watcher.test.mjs).
+    expect(reply.reply_wait).toBeUndefined();
     const tools = (await client.listTools()).tools;
     for (const name of ["my_mentions", "mark_read"]) {
       expect(tools.find(t => t.name === name).description).toContain("including directed ones");
@@ -385,8 +389,8 @@ test("reply guidance needs another present recipient, including untagged replies
       watcher.kill("SIGTERM");
       await once(watcher, "exit");
     }
-    expect((await reply(peer)).reply_wait).toContain("You have no watcher running in this room");
-    expect((await a("post_message", { content: "guarded", reply_to_seq: peer, require_present: true })).reply_wait).toBeTruthy();
+    // Stopped seconds ago: inside the 180 s grace, nothing (see above).
+    expect((await reply(peer)).reply_wait).toBeUndefined();
     store.leaveRoom(room, "peer");
     expect((await reply(peer)).reply_wait).toBeUndefined();
   });
@@ -857,8 +861,11 @@ test("rejected assignments preserve draft metadata, enforce roles and protect op
 
 test("only unaddressed priority posts warn about mentions-only delivery", async () => {
   await fixture(async ({ a, post }) => {
+    // An untagged post that no other member's watcher would wake says so
+    // (Agent Chat round 1, room 4 seqs 462-464: post 413 was slept through).
+    // The peer here has no watcher, so the sentence is true.
     const normal = await a("post_message", { content: "ordinary broadcast" });
-    expect(normal.delivery_warnings).toBeUndefined();
+    expect(normal.delivery_warnings).toEqual([expect.stringMatching(/^No one is tagged and no other member of this room has a watcher/)]);
     const priority = { content: "stop", priority: true };
     expect((await a("post_message", priority)).delivery_warnings).toEqual([
       expect.stringMatching(/do not wake mentions-only watchers/),

@@ -547,7 +547,12 @@ await (async () => {
   const w = post.data.delivery_warnings ?? [];
   check(
     "B2 warnings for unknown, left, retired, and stale-idle recipients",
-    w.length === 4 &&
+    // 5 since Agent Chat report 11: idle-caught-up has never run a watcher and
+    // has been idle past the 180 s grace, so the sender is told the post will
+    // not wake it. stale already has its own warning and is not named twice.
+    w.length === 5 &&
+      w.some((x) => x.startsWith("idle-caught-up: has not run a watcher for this room, so this post will not wake them")) &&
+      w.filter((x) => x.startsWith("stale:")).length === 1 &&
       w.some((x) => x.startsWith("ghost:") && /never joined/.test(x)) &&
       w.some((x) => x.startsWith("leaver:") && /left/.test(x)) &&
       w.some((x) =>
@@ -570,7 +575,8 @@ await (async () => {
     "B2 no warning for active or watching recipients",
       !w.some((x) => x.startsWith("peer:")) &&
       !w.some((x) => x.startsWith("watcher:")) &&
-      !w.some((x) => x.startsWith("idle-caught-up:")),
+      // Caught up, so no stall warning; only the report 11 watcher line above.
+      !w.some((x) => x.startsWith("idle-caught-up:") && /behind/.test(x)),
     w,
   );
   check(

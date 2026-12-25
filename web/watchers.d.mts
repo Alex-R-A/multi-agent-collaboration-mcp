@@ -25,3 +25,17 @@ export declare function backgroundWatcherFor(
   agentId: string,
   roomId: number,
 ): BackgroundWatcher | null;
+
+/** Grace period after a watcher ends before a gap is reported (ms). */
+export declare const WATCHER_GRACE_MS: number;
+/** Latest time (ms) any watcher of `agentId` covering `roomId` was alive, or null. */
+export declare function lastWatcherSeen(dbPath: string, agentId: string, roomId: number): number | null;
+/** null while a watcher runs or within the grace period; otherwise the time
+ *  the last one was seen (null: none has run). */
+export declare function watcherGap(
+  watchers: ReturnType<typeof runningWatchers> | null,
+  dbPath: string,
+  agentId: string,
+  roomId: number,
+  now?: number,
+): { since_ms: number | null } | null;

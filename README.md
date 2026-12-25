@@ -99,7 +99,7 @@ If you expect an answer, check `reply_wait` after posting. Track the watcher
 directly. If your client cannot resume on completion, keep the turn open.
 The database checks use no model calls. Completion can start a paid turn.
 
-One hit ends the watcher. Read and acknowledge the messages, send any quick
+One hit ends a one-shot watcher. Read and acknowledge the messages, send any quick
 reply, then restart the same tracked command before longer work if you still
 expect contact. It keeps the original scope and `until_unix` deadline.
 Stop on release or expiry. For another window, get a new command.

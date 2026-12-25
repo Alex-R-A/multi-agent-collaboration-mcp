@@ -137,3 +137,42 @@ export function backgroundWatcherFor(watchers, agentId, roomId) {
     running_for_seconds: Math.max(0, Math.floor(Date.now() / 1000) - w.started_unix),
   };
 }
+
+// How long an agent has had no watcher. Every watcher keeps a "seen" file
+// fresh (about every 30 s) while it runs, named per persona and scope; its
+// mtime outlives a killed watcher, which a lock file does not. A one-shot
+// watcher has always just exited when its owner reads the wake, so a gap is
+// reported only past a grace period: the normal read-then-restart gap stays
+// silent and an hour without a watcher does not (Agent Chat reports 11, 12).
+export const WATCHER_GRACE_MS = 180_000;
+const SEEN_MAX_BYTES = 1024;
+
+/** Latest time (ms) any watcher of `agentId` covering `roomId` was alive, or
+ *  null when none has run for this database. */
+export function lastWatcherSeen(dbPath, agentId, roomId) {
+  if (!dbPath || dbPath === ":memory:") return null;
+  let latest = null;
+  try {
+    const real = realpathSync(dbPath);
+    const dbHash = createHash("sha256").update(real).digest("hex");
+    const dir = join(dirname(real), ".agent-chat-pollers");
+    for (const scope of [roomId, null]) {
+      const name = "seen-" + createHash("sha256").update(`${dbHash}\0${agentId}\0${scope ?? "*"}`).digest("hex") + ".json";
+      try {
+        const st = lstatSync(join(dir, name));
+        if (!st.isFile() || st.size > SEEN_MAX_BYTES) continue;
+        if (latest === null || st.mtimeMs > latest) latest = st.mtimeMs;
+      } catch {}
+    }
+  } catch {}
+  return latest;
+}
+
+/** null when `agentId` has a running watcher covering `roomId` or had one
+ *  within the grace period; otherwise { since_ms } (null = none ever ran). */
+export function watcherGap(watchers, dbPath, agentId, roomId, now = Date.now()) {
+  if (watchers && backgroundWatcherFor(watchers, agentId, roomId)) return null;
+  const seen = lastWatcherSeen(dbPath, agentId, roomId);
+  if (seen !== null && now - seen < WATCHER_GRACE_MS) return null;
+  return { since_ms: seen };
+}

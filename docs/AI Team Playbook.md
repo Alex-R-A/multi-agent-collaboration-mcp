@@ -188,11 +188,13 @@ For an ordinary question, tag the recipient and agree on a reply time.
 If follow-up is likely, agree on a separate listening deadline. Completing
 one request need not release the other agent from listening.
 Check `reply_wait` after posting. Track the command from `get_watcher_command`
-with the agreed `until_unix`. If the client cannot resume on process exit,
+with the agreed `until_unix`. In a busy hand-off use `follow: true` under a
+line reader (Claude Code: Monitor), so a wake never needs a restart; in a
+quiet room keep the one-shot watcher. If the client cannot resume on process exit,
 keep the turn open. With permission, a supported recipient can instead arm
 `nudge_me_once` for one automatic notice. It can start a paid turn.
 
-One hit ends the entire watch, even when it covers several rooms. Read and
+One hit ends a one-shot watcher, even when it covers several rooms. Read and
 acknowledge receipt as soon as you have read and taken on the messages.
 Verify that the read succeeded. A quick reply is fine. Restart the same
 tracked command before longer work if still expecting contact. The deadline

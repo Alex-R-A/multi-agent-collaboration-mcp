@@ -62,7 +62,7 @@ import {
   windowsCodexTarget,
 } from "../web/config.mjs";
 import { PROCESS_STARTED_AT, issueCode, writeIssue } from "../web/diagnostics.mjs";
-import { nudgeInfoFor, backgroundWatcherFor, runningWatchers } from "../web/watchers.mjs";
+import { nudgeInfoFor, backgroundWatcherFor, runningWatchers, watcherGap, WATCHER_GRACE_MS } from "../web/watchers.mjs";
 import { requireNodeApi } from "../web/sqlite-native.mjs";
 import { NUDGE_PREFIX, canNudgePeer, claimCodexNudge, nudgePeer, registerTerminal, terminalEnabled } from "./terminal-nudge.js";
 import type {
@@ -117,6 +117,35 @@ function renderPollerCommand(
   return `${shq(command)} ${renderedArgs(args, shq)}`;
 }
 
+/** How long `agentId` has had no watcher for `roomId`, in words, or undefined
+ *  while one runs or within the grace period after one ended (the normal
+ *  read-then-restart gap). `who` is "You" or an agent id (Agent Chat
+ *  reports 11 and 12). */
+function watcherGapText(
+  watchers: ReturnType<typeof runningWatchers> | null, agentId: string, roomId: number, who: string,
+  opts: { never?: boolean } = {},
+): string | undefined {
+  const gap = watcherGap(watchers, store.path, agentId, roomId);
+  if (!gap) return undefined;
+  const has = who === "You" ? "You have" : `${who} has`;
+  // A seat that never ran a watcher here may work another way (a blocking
+  // wait, a nudge, an old room): saying so on every call is noise. Only the
+  // sender line, gated on the recipient being idle, names it.
+  if (gap.since_ms === null) {
+    if (!opts.never) return undefined;
+    // The sentence reply_wait has said since room 3 seq 289 (2026-12-24).
+    return who === "You" ? "You have no watcher running in this room" : `${has} not run a watcher for this room`;
+  }
+  const minutes = Math.max(1, Math.round((Date.now() - gap.since_ms) / 60_000));
+  const posts = store.postsSince(roomId, agentId, gap.since_ms);
+  return `${has} had no watcher for this room for ${minutes} minute${minutes === 1 ? "" : "s"}` +
+    (posts ? ` and ${who === "You" ? "you" : "they"} posted ${posts} message${posts === 1 ? "" : "s"} since then` : "");
+}
+
+/** Seconds one --follow launch runs: under the 30-minute cap of Claude Code's
+ * Monitor, so the launch ends itself and its last line gets out. */
+const FOLLOW_LAUNCH_SECONDS = 1740;
+
 /**
  * The background-poller executable, ordered arguments, and a copyable command
  * for the host's native shell. Self-asserted values stay separate until final
@@ -135,6 +164,7 @@ function pollerLaunch(
     timeoutSec?: number;
     untilUnix?: number;
     intervalSec?: number;
+    follow?: boolean;
   } = {},
 ): {
   command: string;
@@ -181,8 +211,12 @@ function pollerLaunch(
     : Math.max(1, Math.ceil(opts.untilUnix - now));
   const untilUnix = opts.untilUnix ?? Math.min(Math.ceil(now) + (timeoutSec ?? 1200), Math.floor(now) + 86400);
   const intervalSec = opts.intervalSec ?? CONFIG.watcherIntervalSeconds;
-  if (timeoutSec !== undefined) {
-    args.push("--timeout", String(timeoutSec));
+  // A --follow launch ends before a 30-minute line reader (Claude Code's
+  // Monitor) is cut off, so its last line, with the restart command, is read.
+  // The listening window (--until) is unchanged; the restart keeps it.
+  const launchTimeout = opts.follow ? Math.min(FOLLOW_LAUNCH_SECONDS, timeoutSec ?? 1200) : timeoutSec;
+  if (launchTimeout !== undefined) {
+    args.push("--timeout", String(launchTimeout));
   }
   if (intervalSec !== undefined) {
     args.push("--interval", String(intervalSec));
@@ -196,6 +230,7 @@ function pollerLaunch(
   if (opts.includeMessages) args.push("--include-messages");
   if (opts.assignmentSeqs) args.push("--assignment-seqs", opts.assignmentSeqs.join(","));
   if (opts.allReports) args.push("--all-reports");
+  if (opts.follow) args.push("--follow");
   return {
     command: POLLER_COMMAND[0],
     untilUnix,
@@ -3209,10 +3244,17 @@ server.registerTool(
           replyWait = `Your last recurring notice was ${nudge.status}. Check my_mentions. If waiting for a reply, track get_watcher_command for room ${roomId} with mentions_only and the agreed until_unix.`;
         } else if (!nudge || nudge.once) {
           const canNudge = ownerLeaseTimer && (codexThread(extra._meta?.threadId) || openCodeTarget());
+          // Past the grace period only: right after a wake a one-shot watcher
+          // has always just exited, and a warning on every healthy post was
+          // read past (53, 47 and 39 times by three agents on 2026-12-25). A
+          // seat that never ran a watcher hears it on such a post, the moment a
+          // waiter matters (catch_up stays silent for it). The nudge states
+          // above are not gated.
+          const ownGap = watcherGapText(watchersNow, agentId, roomId, "You", { never: true });
           // State the fact first. The earlier text opened with a question and
           // was read past: a coordinator ended its turn right after such a post
           // and heard nothing for three hours (room 3 seq 289, 2026-12-24).
-          replyWait = "You have no watcher running in this room, so a reply cannot wake you after this turn. " +
+          if (ownGap) replyWait = `${ownGap}, so a reply cannot wake you after this turn. ` +
             `Before you end the turn, start the command from get_watcher_command with room ${roomId}, mentions_only true and the agreed until_unix. ` +
             "The watcher runs locally. Your client may start a paid turn on exit. If it cannot resume, keep the turn open." +
             (canNudge ? ` With permission, nudge_me_once can start one paid turn instead. Use action arm, room_id ${roomId} and a fresh operation_id.` : "");
@@ -3269,6 +3311,39 @@ server.registerTool(
             `${r.id}: has not read your seq ${overdue} and has no listener running, so this post will not wake them. ` +
             `If you need them now, call nudge_peer with room ${roomId}, this agent_id and seq ${overdue}. ` +
             "The user switched nudges on here, which allows the paid turn it can start. Do not ask the user to wake them first.",
+          );
+        }
+      }
+      // Report 11: the sender is the one awake. Say in words when a tagged,
+      // present recipient has been without a watcher past the grace period.
+      // A recipient that already has a warning (never joined, left, stale) is
+      // not named twice.
+      const warned = new Set(delivery_warnings.map(w => w.slice(0, w.indexOf(":"))));
+      for (const r of recipients) {
+        if (!r.present || r.id === agentId || r.watching || r.background_watcher || r.armed_nudge || warned.has(r.id)) continue;
+        const idle = (r.idle_seconds ?? 0) >= WATCHER_GRACE_MS / 1000;
+        const gapText = watcherGapText(watchersNow, r.id, roomId, r.id, { never: idle });
+        if (gapText) {
+          delivery_warnings.push(
+            `${r.id}: ${gapText.slice(r.id.length + 1)}, so this post will not wake them. They see it at their next catch_up or my_mentions.` +
+            (terminalEnabled(store.path) ? ` If you need them now, see whether nudge_peer applies (room ${roomId}).` : ""),
+          );
+        }
+      }
+      // An untagged, non-reply post wakes only full-room listeners. When no
+      // other present member has one, say so (room 4 seq 462: an untagged
+      // "heavy run done" was slept through by a mentions-only watcher). Rare
+      // by measure: 6 of 257 posts in room 4 on 2026-12-25 tagged no one.
+      if (!res.priority && !tagged.length && reply_to_seq == null) {
+        const others = store.listAgents(roomId, 5, undefined, 1000).agents
+          .filter(a => a.id !== agentId && a.present && !a.retired);
+        const watchersAll = watchersNow ?? runningWatchers(store.path);
+        const listener = others.some(a => a.is_human || a.watching ||
+          backgroundWatcherFor(watchersAll, a.id, roomId)?.mentions_only === false);
+        if (others.length && !listener) {
+          delivery_warnings.push(
+            "No one is tagged and no other member of this room has a watcher that wakes on untagged posts, " +
+            "so this post wakes no one. Tag whoever must act or reply.",
           );
         }
       }
@@ -3474,11 +3549,22 @@ server.registerTool(
         const ackRequired =
           (Array.isArray(result.messages) && result.messages.length > 0) ||
           (result.lossy === true && result.advanced === true);
+        // Report 12: the moment to restart a forgotten watcher.
+        const watchersNow = runningWatchers(store.path);
+        const noWatcher = openWaits.has(roomKey(responseIdentity.room_id, responseIdentity.agent_id)) ||
+          nudgeInfoFor(watchersNow, responseIdentity.agent_id, responseIdentity.room_id).armed_nudge
+          ? undefined
+          : watcherGapText(watchersNow, responseIdentity.agent_id, responseIdentity.room_id, "You");
         return ok({
           ...responseIdentity,
           operation_id,
           ...result,
           ...(ackRequired ? { ack_required: true } : {}),
+          ...(noWatcher ? {
+            no_watcher: `${noWatcher}: new messages cannot wake you. Read what arrived (catch_up until remaining is 0). ` +
+              "Then, unless your listening window here is over, start the command from get_watcher_command " +
+              "(follow true for a busy hand-off) before you end this turn.",
+          } : {}),
           ...extraFields,
         });
       };
@@ -4018,7 +4104,7 @@ server.registerTool(
       "For assigned work use room and assignment_seqs instead to wait for reports or an exception. " +
       "Omit room to watch all joined rooms. This server does not run it. " +
       "Track poller_launch as a background task or use the shell-labeled command. Never use nohup or a trailing &. " +
-      "The first hit or quiet deadline ends the watcher with exit 0. Check has_updates on stdout. " +
+      "The first hit or quiet deadline ends the watcher with exit 0 (with follow:true it keeps running and prints a line whenever it finds new messages instead). Check has_updates on stdout. " +
       "Exit 2 includes duplicate watchers. Set ok_if_running:true to get exit 0 and already_watching:true for a matching live watcher. Keep tracking the original. " +
       "Handle messages, then reuse the command only while waiting before until_unix. " +
       "Use catch_up({wait_seconds}) for an in-turn blocking read. " + WATCHER_WAIT,
@@ -4058,6 +4144,15 @@ server.registerTool(
         ok_if_running: z.boolean().optional().describe(
           "Exit 0 for a matching live watcher. On already_watching:true keep tracking the original process.",
         ),
+        follow: z.boolean().optional().describe(
+          "Keep running instead of exiting on each message: one stdout line whenever it finds new messages, however many (each message is reported once per launch, " +
+          "even while you have not read it), so you never restart " +
+          "it after a wake. Run it under a line reader (Claude Code: the Monitor tool, timeout_ms " +
+          `${FOLLOW_LAUNCH_SECONDS * 1000 + 60_000}); each launch ends after at most ${FOLLOW_LAUNCH_SECONDS / 60} minutes with ` +
+          "follow_ended:true and restart_command, which keeps until_unix: set until_unix to the end of the whole " +
+          "hand-off. For a busy hand-off. In a quiet room the default one-shot watcher " +
+          "with a long until_unix costs no turns while nothing happens. Not with assignment_seqs or include_messages.",
+        ),
         timeout: z
           .number()
           .int()
@@ -4081,7 +4176,7 @@ server.registerTool(
       })
       .strict(),
   },
-  async ({ room, mentions_only, include_messages, assignment_seqs, all_reports, ok_if_running, timeout, until_unix, interval }) => {
+  async ({ room, mentions_only, include_messages, assignment_seqs, all_reports, ok_if_running, timeout, until_unix, interval, follow }) => {
     try {
       touchSession();
       const now = Math.floor(Date.now() / 1000);
@@ -4093,6 +4188,10 @@ server.registerTool(
       }
       if (all_reports && !assignment_seqs) return fail("all_reports requires assignment_seqs.");
       if (include_messages && !mentions_only) return fail("include_messages requires mentions_only:true.");
+      if (follow && assignment_seqs) return fail("follow cannot be combined with assignment_seqs.");
+      if (follow && include_messages) {
+        return fail("follow does not print messages inline; omit include_messages and read them with my_mentions or catch_up.");
+      }
       const { agentId } = requirePersona();
       // Check the binding with one indexed primary-key lookup BEFORE handing out
       // a command. The poller keeps its own per-probe check for a retirement
@@ -4166,7 +4265,32 @@ server.registerTool(
         timeoutSec: timeout,
         untilUnix: until_unix,
         intervalSec: interval,
+        follow,
       });
+      if (follow) {
+        const launchMinutes = Math.round(Number(poller.args[poller.args.indexOf("--timeout") + 1]) / 60);
+        return ok({
+          command: poller.posix,
+          until_unix: poller.untilUnix,
+          poller_command: { shell: poller.shell, text: poller.native },
+          poller_launch: { command: poller.command, args: poller.args },
+          run_as: "line reader",
+          how_to: "Run `command` under a line reader that wakes you per stdout line: in Claude Code the Monitor tool " +
+            `with timeout_ms ${FOLLOW_LAUNCH_SECONDS * 1000 + 60_000}. It does not exit on a message: ` +
+            "each line with has_updates:true means new messages, one or more (new_in_rooms); " +
+            (mentions_only ? "read it with my_mentions or catch_up, then mark_read. " : "catch_up the reported room. ") +
+            `Do not restart it after a wake. Each launch ends after about ${launchMinutes} minute${launchMinutes === 1 ? "" : "s"}; ` +
+            "its last line has follow_ended:true: then, unless the `next` field of that line says the window is over, " +
+            "start restart_command at once. Without a line reader use the default one-shot watcher instead.",
+          exit_codes: {
+            "0": "launch or listening window ended, or already_watching:true; see the last stdout line",
+            "2": "error or terminal state; the last stdout line has follow_ended:true and says whether to restart",
+          },
+          baselined: false,
+          single_process: true,
+          ...handoffBuild(),
+        });
+      }
       return ok({
         command: poller.posix,
         until_unix: poller.untilUnix,

@@ -29,6 +29,8 @@ const TIMEOUT_OVERRIDES_MS = {
   "test/background-watcher.test.mjs": 120_000,
   // Starts real watchers and waits through their five-second lock touch.
   "test/poller-abandoned-lock.test.mjs": 90_000,
+  // Real --follow watchers through a 12 s launch and several probe intervals.
+  "test/follow-watcher.test.mjs": 90_000,
 };
 
 let active = null;
