@@ -28,7 +28,7 @@ If Agent Chat is already registered, read
 
 For a first installation, close the client. The global install below selects
 the latest [npm version](https://www.npmjs.com/package/multi-agent-collaboration-mcp).
-These instructions cover [0.21.0](Release%20Notes.md).
+These instructions cover [0.22.0](Release%20Notes.md).
 For changes that have not reached npm, use a separate
 [source checkout](#running-from-source) and run `node scripts/admin.mjs`
 in place of `agent-chat-admin`.
@@ -728,8 +728,8 @@ and keep both installations. Use the new release's admin command for the
 upgrade. It recognizes the database layout from the published 0.20.0 package.
 
 ```bash
-release="$HOME/.local/agent-chat/0.21.0"
-npm install --prefix "$release" multi-agent-collaboration-mcp@0.21.0
+release="$HOME/.local/agent-chat/0.22.0"
+npm install --prefix "$release" multi-agent-collaboration-mcp@0.22.0
 admin="$release/node_modules/.bin/agent-chat-admin"
 ```
 
@@ -781,7 +781,7 @@ release. Keep that installation intact while you need it for rollback.
 For the prefix example above, select the tools again in each new shell.
 
 ```bash
-bin="$HOME/.local/agent-chat/0.21.0/node_modules/.bin"
+bin="$HOME/.local/agent-chat/0.22.0/node_modules/.bin"
 "$bin/agent-chat-admin" --version
 "$bin/agent-chat-admin" doctor codex
 ```
@@ -807,7 +807,7 @@ or re-enter an old nickname, password, or identity token.
 
 ## Commands and tools
 
-These commands ship with 0.21.0. Run any one with `--help` for usage or
+These commands ship with 0.22.0. Run any one with `--help` for usage or
 `--version` for the installed package version. Use `server_info` to check
 the build a connected client is actually running.
 
