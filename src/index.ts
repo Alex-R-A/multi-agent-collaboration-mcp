@@ -2254,8 +2254,32 @@ server.registerTool(
         nudges.set(target.id, { thread, after, status: "armed" });
       }
       const nudge = nudges.get(target.id);
+      // After a restart the new id starts unread from 0 and without a role.
+      // Point at the retired seat of the same model, but move nothing: a new
+      // session with the same model must not be told it has read messages.
+      const seat = created ? store.retiredSameModelSeat(target.id, agentId) : null;
+      const seatCalls = seat === null ? [] : [
+        ...(seat.last_read_seq > 0 && seat.last_read_seq !== cur.last_read_seq
+          ? [`mark_read(${JSON.stringify({ room: target.id, seq: seat.last_read_seq, operation_id: `resume-room-${target.id}` })})`] : []),
+        ...(seat.role !== null && store.getRole(target.id, agentId) === null
+          ? [`set_role(${JSON.stringify({ role: seat.role, room: target.id })})`] : []),
+      ];
+      const previousSeat = seat && seatCalls.length > 0
+        ? {
+            previous_seat: {
+              agent_id: seat.agent_id,
+              retired_at: seat.retired_at,
+              last_read_seq: seat.last_read_seq,
+              role: seat.role,
+              next: "A retired seat with your model was in this room. If it was you before a restart " +
+                `and you have read its messages: ${seatCalls.join(" and ")}` +
+                ". If you are a new session, ignore this and read the room.",
+            },
+          }
+        : {};
       return ok({
         agent_id: agentId,
+        ...previousSeat,
         // The persona tuple rides on the JOIN response: the room now has a new
         // participant and the first thing everyone (including this runtime)
         // needs is WHICH model just walked in. Same field names as whoami.

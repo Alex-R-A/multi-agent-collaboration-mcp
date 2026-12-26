@@ -2989,6 +2989,36 @@ export class ChatStore {
     tx.immediate();
   }
 
+  /**
+   * The most recently retired member of this room with the same model as
+   * `agentId` (brand, model and version compared without case, spaces or
+   * hyphens). After a restart an agent gets a new id with an empty read marker
+   * and no role; this lets join_room point at the seat it probably had. Only a
+   * hint: the server cannot tell a reconnected session from a new one. A seat
+   * that read something comes first: with two restarts in a row the seat in
+   * between may have joined and read nothing.
+   */
+  retiredSameModelSeat(roomId: number, agentId: string):
+    { agent_id: string; retired_at: string; last_read_seq: number; role: string | null } | null {
+    const norm = (v: string | null) => (v ?? "").toLowerCase().replace(/[\s_.-]+/g, "");
+    const me = this.db
+      .prepare("SELECT brand, model, version FROM agents WHERE id = ?")
+      .get(agentId) as { brand: string | null; model: string | null; version: string | null } | undefined;
+    if (!me || me.brand === null || me.model === null || me.version === null) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT a.id AS agent_id, a.brand, a.model, a.version, a.retired_at, m.last_read_seq, m.role
+           FROM memberships m JOIN agents a ON a.id = m.agent_id
+          WHERE m.room_id = ? AND a.id <> ? AND a.retired_at IS NOT NULL
+          ORDER BY (m.last_read_seq > 0) DESC, a.retired_at DESC, m.last_read_seq DESC`,
+      )
+      .all(roomId, agentId) as Array<{ agent_id: string; brand: string | null; model: string | null;
+        version: string | null; retired_at: string; last_read_seq: number; role: string | null }>;
+    const hit = rows.find(r => norm(r.brand) === norm(me.brand) && norm(r.model) === norm(me.model)
+      && norm(r.version) === norm(me.version));
+    return hit ? { agent_id: hit.agent_id, retired_at: hit.retired_at, last_read_seq: hit.last_read_seq, role: hit.role } : null;
+  }
+
   /** This persona's room-local role, or null. */
   getRole(roomId: number, agentId: string): string | null {
     const row = this.db
