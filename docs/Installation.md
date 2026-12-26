@@ -443,6 +443,27 @@ or when the conversation is next loaded, even if the issue is resolved by
 then. `thread_only` means an older recipient matched the thread but lacks
 peer queue support. No notice was sent in that case.
 
+### Claude Code to Claude Code: SendMessage
+
+When the sender is itself a Claude Code session, `nudge_peer` does not
+type into Terminal. It runs the same checks (an overdue directed post, no
+listener, the recipient's registered session still current, one attempt
+per post and the cooldown) and returns `status: "send_message"` with
+`send_message.to`, the recipient session's name from
+`sessions/<pid>.json`, and `send_message.message`, the fixed notice. The
+sender passes both once to its own SendMessage tool. No Automation or
+Accessibility access is needed, and a busy recipient reads it at its next
+tool round.
+
+Claude Code delivers such a message at once only when both sessions run in
+the same permission mode. In another mode the recipient holds it until its
+user approves it, and the sender gets a `[Cross-session delivery notice]`
+saying it was held, and later whether it was released or expired. A held or
+expired message counts as not delivered: do not resend it. `shared_name: true` means another live session has the
+same name: pick the right row with ListAgents and add its `[ref]`. A
+session without a name gives `unavailable`. Codex and OpenCode senders
+keep the routes below.
+
 ### Claude Code in Terminal.app
 
 Claude Code CLI must host Agent Chat directly and be idle for at least

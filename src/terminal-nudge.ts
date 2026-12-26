@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -46,6 +46,24 @@ function session(pid: number, profile = join(homedir(), ".claude")) {
       !Number.isSafeInteger(data.startedAt)) throw Error("unrecognized session");
   return data;
 }
+
+/** Whether another live interactive Claude session in this profile has the same name. */
+function sharedName(name: string, pid: number, profile = join(homedir(), ".claude")) {
+  let files: string[];
+  try { files = readdirSync(join(profile, "sessions")); } catch { return false; }
+  return files.some(file => {
+    const other = Number(file.replace(/\.json$/, ""));
+    if (!file.endsWith(".json") || !Number.isSafeInteger(other) || other === pid) return false;
+    try {
+      const { data } = metadata(join(profile, "sessions", file), true);
+      if (data.pid !== other || data.kind !== "interactive" || data.name !== name) return false;
+      process.kill(other, 0);
+      return true;
+    } catch { return false; }
+  });
+}
+
+export type SendMessageNudge = { status: "send_message"; to: string; shared_name: boolean; notice: string };
 
 function route(db: string, peer: string, connection: string) {
   return join(dirname(db), ".agent-chat-pollers",
@@ -313,7 +331,10 @@ export function canNudgePeer(store: ChatStore, sender: ExpectedBinding, room: nu
   }
 }
 
-export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number) {
+export async function nudgePeer(
+  store: ChatStore, sender: ExpectedBinding, room: number, peer: string, seq: number,
+  { viaSendMessage = false }: { viaSendMessage?: boolean } = {},
+): Promise<string | SendMessageNudge> {
   const db = store.path;
   if (!terminalEnabled(db)) return "disabled";
   const target = store.peerNudgeTarget(room, sender, peer, seq);
@@ -356,6 +377,27 @@ export async function nudgePeer(store: ChatStore, sender: ExpectedBinding, room:
     }
     if (!Number.isSafeInteger(parent) || parent <= 1) return "unavailable";
     const brief = NUDGE_PREFIX + " Room " + room + ". See my_mentions.";
+    if (viaSendMessage) {
+      // A Claude Code sender wakes a Claude Code peer with its own SendMessage
+      // tool: no Terminal focus or keystrokes. Same checks as below, except the
+      // foreground tab; a busy peer reads the message at its next tool round.
+      const host = session(parent, profile);
+      const token = liveToken(path, pid);
+      if (!token || tag !== fingerprint(token, parent, host, profile) ||
+          typeof host.name !== "string" || !host.name.trim()) return "unavailable";
+      const pending = store.peerNudgeTarget(room, sender, peer, seq);
+      if (pending?.id !== target.id || pending.connection_id !== target.connection_id ||
+          listening(store, peer, room)) return "not_idle_or_changed";
+      const fd = openSync(path, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);
+      try {
+        writeFileSync(fd, JSON.stringify({ ...data, last: target.id, at: Date.now() }));
+      } finally {
+        closeSync(fd);
+      }
+      attempted = true;
+      return { status: "send_message", to: host.name, shared_name: sharedName(host.name, parent, profile),
+        notice: brief + WATCHER_REMINDER };
+    }
     const check = async () => {
       const fg = await foreground(pid, parent);
       if (!fg || !terminalEnabled(db)) return;

@@ -5,6 +5,12 @@
 - The line a follow watcher prints when one launch ends inside the
   listening window starts with `ACTION:`, so an agent sees at once that
   it must start the same command again.
+- `nudge_peer` from one Claude Code session to another no longer types
+  into Terminal. It returns `status: "send_message"` with the recipient's
+  session name and the notice, which the sender passes once to its own
+  SendMessage tool. No Automation or Accessibility access is needed. The
+  message wakes an idle recipient at once when both run in the same
+  permission mode; otherwise the recipient's user approves it first.
 
 ## 0.22.0
 

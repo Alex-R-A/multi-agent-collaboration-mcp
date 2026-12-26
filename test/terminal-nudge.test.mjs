@@ -415,3 +415,50 @@ onMac.each(["changed", "switchTab"])("no Return after a change to the draft or f
   expect(state.sent).toHaveLength(1);
   expect(state.sent[0]).toBe("[Agent Chat MCP automation] Not from the user. Room " + room + ". See my_mentions.");
 });
+
+// A Claude Code sender gets the peer's session name for its own SendMessage
+// tool instead of Terminal keystrokes (owner request, 2026-12-26).
+const wakeBySend = () => nudgePeer(store, binding(sender), room, peer, seq, { viaSendMessage: true });
+
+onMac("a Claude Code sender gets the peer's session name and no keystrokes", async () => {
+  const { state, session, close } = fixture();
+  session({ name: "Opus" });
+  expect(await wakeBySend()).toBe("too_soon");
+  age();
+  const result = await wakeBySend();
+  expect(result).toEqual({ status: "send_message", to: "Opus", shared_name: false,
+    notice: expect.stringMatching(/^\[Agent Chat MCP automation\] Not from the user\. Room \d+\. See my_mentions\./) });
+  expect(result.notice).not.toContain("private room content");
+  expect(state.selected).toBe(false);
+  expect(state.sent).toHaveLength(0);
+  expect(exec.mock.calls.some(([file]) => file === "/usr/bin/osascript")).toBe(false);
+  // one attempt per post, as for the Terminal route
+  expect(await wakeBySend()).toBe("already_attempted");
+  expect(await wake()).toBe("already_attempted");
+  close();
+});
+
+onMac("a busy Claude peer still gets the name; a session without a name gets none", async () => {
+  const { session, close } = fixture();
+  age();
+  session();
+  expect(await wakeBySend()).toBe("unavailable");
+  session({ name: "  " });
+  expect(await wakeBySend()).toBe("unavailable");
+  session({ name: "Opus", status: "busy", statusUpdatedAt: Date.now() });
+  expect(await wakeBySend()).toMatchObject({ status: "send_message", to: "Opus" });
+  close();
+});
+
+onMac.each([
+  ["a dead", 2 ** 22 + 12345, false],           // no such process
+  ["a live", process.pid, true],
+])("%s second session with the same name is reported only when alive", async (_kind, pid, shared) => {
+  const { session, close } = fixture();
+  age();
+  session({ name: "Opus" });
+  writeFileSync(join(dir, ".claude", "sessions", pid + ".json"),
+    JSON.stringify({ pid, kind: "interactive", entrypoint: "cli", sessionId: "other", name: "Opus" }));
+  expect(await wakeBySend()).toMatchObject({ to: "Opus", shared_name: shared });
+  close();
+});

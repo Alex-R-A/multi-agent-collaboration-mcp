@@ -2408,8 +2408,10 @@ server.registerTool(
       "Works only on a Mac where the user switched nudges on. That is their permission, so do not ask again. If a rule you were given forbids nudges, do not nudge. " +
       "Check pending_work, progress and listener state first. " +
       "Use your own unread directed post, at least 120 seconds old. It queues one fixed notice in a " +
-      "poller-verified Codex thread without --resume, or focuses an idle Claude Code tab in Terminal, types the notice and presses Return. " +
-      "Either can start a paid turn. Codex may deliver later. Concurrent typing risks submitting a Claude draft. " +
+      "poller-verified Codex thread without --resume. For a Claude Code peer: a Claude Code caller gets status send_message with the " +
+      "peer's session name and the notice, to send once with its own SendMessage tool; another caller gets the idle Claude Code tab " +
+      "focused in Terminal, the notice typed and Return pressed. " +
+      "Each can start a paid turn. Codex may deliver later. Concurrent typing risks submitting a Claude draft. " +
       "Never retry an unconfirmed attempt. For your own wait use nudge_me_once.",
     inputSchema: z.object({
       room: roomRef,
@@ -2426,7 +2428,23 @@ server.registerTool(
           (!unregisterTerminal || !codexThread(extra._meta?.threadId))) {
         return fail("Cannot verify the sending Codex thread. Use a dedicated Agent Chat connection.");
       }
-      const status = await nudgePeer(store, expectedBinding()!, roomId, agent_id, seq);
+      const result = await nudgePeer(store, expectedBinding()!, roomId, agent_id, seq,
+        { viaSendMessage: clientInfo?.name === "claude-code" });
+      if (typeof result === "object") {
+        return ok({
+          status: result.status, room_id: roomId, seq,
+          send_message: { to: result.to, message: result.notice },
+          shared_name: result.shared_name,
+          next: (result.shared_name
+            ? "Another live Claude session has the same name. Call ListAgents and use the row whose name matches, with its [ref]. "
+            : "") +
+            "Call your SendMessage tool now with send_message.to as `to` and send_message.message as `message`, once. " +
+            "If the send fails, or a [Cross-session delivery notice] says that session held it or let it expire, it was not " +
+            "delivered: do not repeat, check replies and pending_work. " +
+            "An idle session in the same permission mode wakes at once; in another mode its user must approve the message.",
+        });
+      }
+      const status = result;
       if (status === "verification_failed" || status === "unconfirmed") {
         recordIssue("terminal_nudge", { room_id: roomId, status });
       }
