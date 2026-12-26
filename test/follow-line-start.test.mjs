@@ -108,3 +108,24 @@ test.each([[false, "catch_up room "], [true, "A message directed at you is unrea
     expect(line.slice(0, START)).toContain(`${instruction}${room}`);
     expect(line.slice(0, START)).toContain("still running, do not restart it.");
   }, 30_000);
+
+test("a watcher of all rooms with many unread rooms still says what to do first", async () => {
+  const store = new ChatStore(db);
+  for (let i = 0; i < 14; i += 1) {
+    const name = `room-number-${i}`;
+    await call("create_room", { name });
+    const id = (await call("join_room", { room: name })).room_id;
+    store.postMessage(id, mkMember(store, id, `peer${i}`), "hello", "text", [me], null, null);
+  }
+  const { poller_launch: command } = await call("get_watcher_command", { follow: true, until_unix: now() + 3600 });
+  const child = spawn(command.command, command.args,
+    { env: { ...process.env, HOME: dir, AGENT_CHAT_DB: db }, stdio: ["ignore", "pipe", "ignore"] });
+  children.push(child);
+  let out = "";
+  child.stdout.on("data", (data) => { out += data; });
+  for (let i = 0; i < 150 && !out.includes("\n"); i += 1) await new Promise((r) => setTimeout(r, 100));
+  const line = out.split("\n")[0];
+  expect(JSON.parse(line).new_in_rooms.length).toBeGreaterThanOrEqual(14);
+  expect(line.length).toBeGreaterThan(500);
+  expect(line.slice(0, START)).toContain("still running, do not restart it.");
+}, 60_000);

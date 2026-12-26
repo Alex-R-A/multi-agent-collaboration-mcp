@@ -1339,14 +1339,15 @@ try {
             JSON.stringify({
               has_updates: true,
               follow: true,
-              new_in_rooms: fresh.map(r => ({ room_id: r.room_id, newest_seq: r.seq })),
               // A line reader may show only the start of a line (measured under
               // Claude Code's Monitor: 500 characters), so every --follow line
-              // says what to do before its other fields.
+              // says what to do before its other fields, including the room
+              // list, which grows with the number of rooms watched.
               next: (args.mentionsOnly
                 ? `A message directed at you is unread in room ${rooms}. Read it with my_mentions or catch_up, then mark_read. `
                 : `catch_up room ${rooms} until \`remaining\` is 0. `) +
                 "This watcher is still running, do not restart it. " + READ_ACK,
+              new_in_rooms: fresh.map(r => ({ room_id: r.room_id, newest_seq: r.seq })),
               reminder: "Each message is reported once per launch.",
               watch_scope: scope,
               agent: args.agent,
@@ -1472,11 +1473,14 @@ try {
     heartbeat(performance.now());
     const remaining = remainingMs();
     if (remaining <= 0) continue;
+    // The seen file is refreshed on the 5 s ticks too, not only once per
+    // probe, so a long --interval does not make a killed watcher look gone
+    // for longer than it was.
     const ownerAlive = await sleepWhileOwnerAlive(
       Math.min(args.intervalSeconds * 1000, remaining),
       owner,
       untilMs,
-      heartbeat,
+      (now: number) => { heartbeat(now); touchSeen(); },
     );
     if (!ownerAlive) {
       argumentError(

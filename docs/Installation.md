@@ -253,8 +253,9 @@ its per-launch timeout.
   gets a `delivery_warnings` line. Before that, in the normal gap
   between reading a wake and restarting, nothing is said. A seat that never
   ran a watcher hears it only in `reply_wait`; `catch_up` stays silent for
-  it. An untagged post that no other member's watcher wakes says so in
-  `delivery_warnings`.
+  it. Your own armed nudge also silences `no_watcher`, and `reply_wait`
+  comes only on a post to a present peer. An untagged post that no other
+  member's watcher wakes says so in `delivery_warnings`.
 - A duplicate watcher exits 2 by default. Set `ok_if_running: true` in
   `get_watcher_command` or add `--ok-if-running` to the command to accept
   a live matching watcher with a fresh lock. On `already_watching:true`,

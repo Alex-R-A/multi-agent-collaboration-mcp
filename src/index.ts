@@ -497,7 +497,7 @@ IDENTITY
 
 BACKGROUND POLLER
 - For directed messages on stdout, use get_watcher_command with mentions_only:true and include_messages:true. Terminal logs may retain content. On a hit, read messages if included, otherwise use my_mentions. ${MARK_HINT}
-- Generated commands carry a fixed --until deadline in Unix seconds. Restarting cannot extend it, even with --timeout. After marking messages read, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting. Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
+- Generated commands carry a fixed --until deadline in Unix seconds. Restarting cannot extend it, even with --timeout. After marking messages read, a quick reply is fine. If still expected to listen, restart the original tracked chat command before long work or waiting (a --follow watcher is not restarted after a wake; at its follow_ended line, do what its next says). Preserve its scope, including all rooms. Stop when released or at until_unix. A new listening window requires a new command.
 - Launch poller_launch.command with poller_launch.args directly when the client supports structured process spawning. Otherwise launch poller_command.text with poller_command.shell as the tracked BACKGROUND task. (shell is "posix" (sh, bash, zsh) or "powershell": the shell the text is written for.) In a POSIX shell such as Git Bash on Windows, use the top-level command from get_watcher_command or poller_cmd from join_room. Before arming, clear directed messages with my_mentions and mark_read for mentions-only watches. For full watches call catch_up until its remaining field (unread messages from others still left after that page) is 0 or stops falling. The watcher probes before its first sleep, so unread traffic makes it exit immediately. Successful commands exit 0 for either a hit or quiet deadline: parse stdout has_updates true/false. Exit 1 can mean a failed launch. Check stderr and the installation. Exit 2 means an error, a duplicate or unverified watcher lock, retired_identity, left_room, left_all_rooms, or no_room_memberships; read stderr before re-arming. Options: --interval <sec> (minimum/default 5), --timeout <sec> (default 1200, finite), --ok-on-timeout, --ok-if-running (exit 0 with already_watching:true for a matching live watcher; track the original instead of rearming), --mentions-only, --room <id|name>. Generated commands also carry the database path and paired --owner-pid and --owner-token flags. Your own posts never wake it.
 - ${WATCHER_WAIT}
 - A watcher exit alone may leave a client idle. This MCP does not replace an exited watcher.
@@ -4149,9 +4149,10 @@ server.registerTool(
           "even while you have not read it), so you never restart " +
           "it after a wake. Run it under a line reader (Claude Code: the Monitor tool, timeout_ms " +
           `${FOLLOW_LAUNCH_SECONDS * 1000 + 60_000}); each launch ends after at most ${FOLLOW_LAUNCH_SECONDS / 60} minutes with ` +
-          "follow_ended:true and restart_command, which keeps until_unix: set until_unix to the end of the whole " +
-          "hand-off. For a busy hand-off. In a quiet room the default one-shot watcher " +
-          "with a long until_unix costs no turns while nothing happens. Not with assignment_seqs or include_messages.",
+          "follow_ended:true, and its `next` says whether to start the same command again (it keeps until_unix): set " +
+          "until_unix to the end of the whole hand-off. For a busy hand-off. When you expect no reply for half an hour " +
+          "or more, use the default one-shot watcher with a long until_unix instead: it costs no turns while nothing " +
+          "happens. Not with assignment_seqs or include_messages.",
         ),
         timeout: z
           .number()
@@ -4280,8 +4281,8 @@ server.registerTool(
             "each line with has_updates:true means new messages, one or more (new_in_rooms); " +
             (mentions_only ? "read it with my_mentions or catch_up, then mark_read. " : "catch_up the reported room. ") +
             `Do not restart it after a wake. Each launch ends after about ${launchMinutes} minute${launchMinutes === 1 ? "" : "s"}; ` +
-            "its last line has follow_ended:true: then, unless the `next` field of that line says the window is over, " +
-            "start restart_command at once. Without a line reader use the default one-shot watcher instead.",
+            "its last line has follow_ended:true and a `next` field: do what that says (start the same command again, " +
+            "or stop). Without a line reader use the default one-shot watcher instead.",
           exit_codes: {
             "0": "launch or listening window ended, or already_watching:true; see the last stdout line",
             "2": "error or terminal state; the last stdout line has follow_ended:true and says whether to restart",

@@ -189,8 +189,9 @@ If follow-up is likely, agree on a separate listening deadline. Completing
 one request need not release the other agent from listening.
 Check `reply_wait` after posting. Track the command from `get_watcher_command`
 with the agreed `until_unix`. In a busy hand-off use `follow: true` under a
-line reader (Claude Code: Monitor), so a wake never needs a restart; in a
-quiet room keep the one-shot watcher. If the client cannot resume on process exit,
+line reader (Claude Code: Monitor), so a wake never needs a restart; when you
+expect no reply for half an hour or more, switch to the one-shot watcher
+with a long `until_unix`, which costs no turns while nothing happens. If the client cannot resume on process exit,
 keep the turn open. With permission, a supported recipient can instead arm
 `nudge_me_once` for one automatic notice. It can start a paid turn.
 

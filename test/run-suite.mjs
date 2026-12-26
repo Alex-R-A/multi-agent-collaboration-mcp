@@ -31,6 +31,8 @@ const TIMEOUT_OVERRIDES_MS = {
   "test/poller-abandoned-lock.test.mjs": 90_000,
   // Real --follow watchers through a 12 s launch and several probe intervals.
   "test/follow-watcher.test.mjs": 90_000,
+  // Waits 37 s for a long-interval watcher to refresh its seen file.
+  "test/seen-file-long-interval.test.mjs": 90_000,
 };
 
 let active = null;
