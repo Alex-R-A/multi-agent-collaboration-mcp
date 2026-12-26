@@ -65,6 +65,8 @@ test("the launch ended, the window is open: start the same command again", async
   expect(JSON.parse(line)).toMatchObject({ has_updates: false, timed_out: true, follow_ended: true });
   expect(JSON.parse(line).restart_command).toContain("--follow");
   expect(line.slice(0, START)).toContain("window open: start the same command again now.");
+  // The line asks the agent to act, so it says so first (owner, 2026-12-25).
+  expect(JSON.parse(line).next.startsWith("ACTION: ")).toBe(true);
 }, 30_000);
 
 test("the window is over: do not restart, and there is no command to run", async () => {

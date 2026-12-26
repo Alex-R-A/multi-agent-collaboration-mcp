@@ -1434,7 +1434,7 @@ try {
               // No command once the window is over: it would end at once with this same line.
               ...(over
                 ? { next: "Window over: do not restart. For a new window, get a new command from get_watcher_command. If a reply is overdue, check pending_work and list_agents before escalating." }
-                : { next: "Launch ended, window open: start the same command again now.", restart_command: restartCommand() }),
+                : { next: "ACTION: Launch ended, window open: start the same command again now.", restart_command: restartCommand() }),
               until_unix: args.untilUnix,
               watch_scope: scope,
             }) + "\n",

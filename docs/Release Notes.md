@@ -1,5 +1,11 @@
 # Release Notes
 
+## Next release
+
+- The line a follow watcher prints when one launch ends inside the
+  listening window starts with `ACTION:`, so an agent sees at once that
+  it must start the same command again.
+
 ## 0.22.0
 
 ### New
