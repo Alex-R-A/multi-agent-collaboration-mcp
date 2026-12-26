@@ -31,7 +31,6 @@
     "docs/Installation.md",
     "docs/LLM Assignee Operating Guide.md",
     "docs/LLM Project Manager Operating Guide.md",
-    "docs/Multi-Model AI Project Management Operating Guide.md",
     "docs/Release Notes.md",
     "prebuilds/SHA256SUMS",
     "prebuilds/linux-arm64/better-sqlite3.version",
